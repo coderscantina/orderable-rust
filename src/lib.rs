@@ -23,6 +23,7 @@
 #![deny(missing_docs)]
 
 mod error;
+pub mod lifecycle;
 mod math;
 mod money;
 mod rate;
