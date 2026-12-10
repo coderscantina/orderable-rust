@@ -1,6 +1,6 @@
 # 0007: API and wire details settled during implementation
 
-Status: Proposed
+Status: Adopted by Mike on 2026-12-11, amended by the decisions he settled that day (see [Amendments](#amendments-settled-2026-12-11)).
 
 ## Problem
 
@@ -18,7 +18,7 @@ Adopt the following as implemented. The [pricing contract](../contracts/pricing.
 
 Money, currency and errors:
 
-- Extra public API: `Money::try_cmp` (the contract's "cmp helpers"), `Money::require_currency`, `Money::mul_i64`, `Rate::is_zero`, `Ord for Rate` by numeric value, `Display for Currency`, and `Hash` on `Currency`, `Money` and `Rate`. `Money` has no `PartialOrd`.
+- Extra public API: `Money::try_cmp` (the contract's "cmp helpers"), `Money::require_currency`, `Rate::is_zero`, `Ord for Rate` by numeric value, `Display for Currency`, and `Hash` on `Currency`, `Money` and `Rate`. `Money` has no `PartialOrd`.
 - Serde shapes: `Currency` as `{"code":"EUR","exponent":2}` validated through `Currency::new`, `Money` as `{"minor":1250,"currency":{...}}`, both rejecting unknown fields.
 - `Error` has sixteen fieldless variants, including `InvalidLine` (empty line key), `InvalidDiscount` (empty key, percent above 100%, unknown target line) and `DuplicateDiscountKey`.
 
@@ -27,13 +27,13 @@ Pricing:
 - Duplicate tax ids within one policy's rule list return `InvalidTaxPolicy`.
 - `SplitBases` portions with a zero share still appear with zero amounts. The `"untaxed"` portion comes last and only when `untaxed > 0`.
 - `DiscountTarget::Lines(vec![])` is valid and targets nothing. `LineDiscount` entries exist only for positive amounts.
-- Output amounts are plain `i64` minor units; the currency lives once on `Quote`. `Quote` checks per-portion tax id uniqueness, tax base and amount ranges, and unique discount and portion keys per line, which keeps `tax_totals()` infallible.
+- Output accessors return `Money`; the wire format stores plain `i64` minor units with the currency once on `Quote`. `Quote` checks per-portion tax id uniqueness, tax base and amount ranges, and unique discount and portion keys per line, which keeps `tax_totals()` infallible.
 
 Serde, diff and refunds:
 
 - `QuoteChange` is internally tagged by `"kind"` with snake_case variant names and the fields `previous`, `current`, `line_key`, `total` and `path`.
 - Diff order: currency, rounding, total, then lines by key; within a line `discount.*`, `portion.*` (charged gross, discount, taxes), `quantity`, `total`. A portion on one side only reports each of its values with `None` on the missing side.
-- Refund plans use `Money` for every amount. Unknown keys in `already_refunded` are rejected, repeated history entries are summed, an empty request gives a zero plan, plan lines follow quote line order, and `tax_totals` includes zero-amount tax ids of refunded lines.
+- Refund plans use `Money` for every amount, and `tax_totals()` returns `RefundTaxTotal { id, amount }` entries. Unknown keys in `already_refunded` are rejected, repeated history entries are summed, an empty request gives a zero plan, plan lines follow quote line order, and `tax_totals` includes zero-amount tax ids of refunded lines.
 - Only `Quote` re-validates invariants on deserialize. Every quote type rejects unknown fields.
 
 Lifecycle:
@@ -42,6 +42,18 @@ Lifecycle:
 - Evidence is checked first in every state. `ConfirmApproval` with a wrong reference returns `EvidenceMismatch`. Guards then run in the order mode, claim, amount. `OverSettlement` covers every "would exceed its limit" guard; non-positive amounts, wrong currencies and out-of-range amounts return `InvalidTransition`.
 - Readings of the attempt table: a same-id `Paid` outcome on `Authorized` is invalid; a `Paid` state without a `provider_tx_id` (free, invoice) compensates a matching provider charge; `VerifiedOutcome` on `Failed` or `Cancelled` is invalid while `VerifiedLatePayment` compensates in any mode; provider-mode rows refuse `Invoice` and `Free` states; a provider `Pending` outcome resets `settled` to zero; amount sums run in `i128`.
 - Serde: fieldless enums as snake_case strings, data enums internally tagged by `"type"` (unit variants included). Lifecycle types accept unknown fields.
+
+## Amendments settled 2026-12-11
+
+Mike settled the open questions and the API findings of the [publish gate audit](../evidence/m05-publish-gate.md) before 0.1.0:
+
+1. `Error` and `TransitionError` are `#[non_exhaustive]`. State, event and effect enums stay exhaustive, so a new state breaks a consumer's build instead of being ignored.
+2. `Money`'s checked operations are `checked_add`, `checked_sub` and `checked_mul`, matching std naming.
+3. Lifecycle items live only at `orderable::lifecycle::<Item>`; the submodules are private.
+4. Quote accessors return `Money`. The `Quote` JSON is unchanged: integer minor units, the currency once at the top, `schema_version` 1. `QuoteChange` values stay `i64` in Rust and JSON. The inner quote types (`QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`) carry the quote currency, so they serialize as before but deserialize only inside a `Quote`.
+5. `AllocationPlan::tax_totals()` returns a named `RefundTaxTotal`, which can gain fields without breaking.
+6. Refund steps round each portion's paid gross and each tax amount, and derive net as gross minus tax, so even splits refund even amounts.
+7. First consumer parity: split-base tax uses the exact seat fraction like V1, and percent discounts round the discounted price half-up like V1. Details in the [pricing contract](../contracts/pricing.md) and [decision 0004](0004-discount-stacking-caps-and-rounding-scope.md).
 
 ## Rejected alternatives
 
@@ -55,23 +67,7 @@ Lifecycle:
 ## Consequences
 
 - Everything listed above is part of the 0.1.0 semver surface: method names and signatures, error variants and which guard returns which, JSON field names, tags and ordering of diff output. Changing any of it after publish needs a breaking release (0.2.0 while on 0.x), and a `schema_version` bump where it touches the `Quote` wire format.
-- Adding a variant to `Error` or `TransitionError` is a breaking change while neither is `#[non_exhaustive]` (see open questions).
-- The two one-cent parity rows stay asserted at the contract value until Mike decides (see open questions).
-
-## Open questions
-
-### Should `Error` and `TransitionError` be `#[non_exhaustive]` before 0.1.0?
-
-Recommendation: yes, both, and nothing else. Error enums are the type most likely to grow (a fifth tax policy, a net-pricing input or a lifecycle overflow case would each add a variant), and `#[non_exhaustive]` makes that a compatible change inside 0.1.x instead of a forced 0.2.0. The cost to consumers is one wildcard arm when they match exhaustively, and most consumers map errors to a message or HTTP status anyway. State, event and effect enums should stay exhaustive, because exhaustive matching on them is how a consumer is forced to handle a new state.
-
-### How to resolve the two one-cent first consumer parity rows?
-
-`capped_percent_two_ticket_types` and `first_applicable_voucher_wins` (see [m02 parity](../evidence/m02-tax-policies-and-pricing-engine.md#parity)) match V1 on totals and discounts but differ by one cent of tax, and so net, on one portion. V1 scales each tax source by `discounted / full` in floats and rounds tax per seat from a fractional base; the contract splits the line discount over portions in whole cents first.
-
-- Option A: change the contract to split the discount per seat, like V1.
-- Option B: keep the contract and add both rows to the intended differences in decision 0004 and the pricing contract.
-
-Recommendation: B. V1's bases in both rows are fractional (for example `5332.8` per line), so even a whole-cent per-seat split can only approximate them, and matching V1 exactly would need fractional bases, which the no-float rule forbids. Whether option A matches these two rows at all is unverified. The contract's rule keeps every portion in whole cents with `discount`, `charged_gross`, tax and net reconciling exactly, and the customer-facing totals and discounts already match V1. The difference is one cent of tax split, which is the same class of difference already accepted for absolute vouchers.
+- Adding a variant to `Error` or `TransitionError` is a compatible change.
 
 ## Affected contracts
 

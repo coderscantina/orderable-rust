@@ -22,15 +22,10 @@ None. Kickoff decisions `0001` through `0006` were adopted by Mike on 2026-12-10
 2. **Absolute vouchers.** Passed as `Fixed` discounts, an intended difference from V1 recorded in [decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md).
 3. **Refunds by amount.** Out of v0.1. Refunds are by line quantity only; amount refunds need a decision record when a consumer asks for them.
 
-Raised during implementation, open since 2026-12-10, recorded in [decision 0007](../decisions/0007-api-and-wire-details-settled-during-implementation.md) (Proposed):
-
-4. **Adopt 0007.** The API, wire and error details the implementation settled where the contracts were silent. Recommendation: adopt.
-5. **`#[non_exhaustive]` on `Error` and `TransitionError`.** Recommendation: yes for both before 0.1.0, keep state, event and effect enums exhaustive.
-6. **Two one-cent parity rows** (`capped_percent_two_ticket_types`, `first_applicable_voucher_wins`). Recommendation: keep the contract and record them as intended differences, since V1 taxes from fractional-cent bases.
-7. **Pre-0.1.0 API shape** from the [m05 audit](../evidence/m05-publish-gate.md): quote types return `i64` while refund types return `Money`; `AllocationPlan::tax_totals()` returns tuples; lifecycle items have two public paths; `Money::add`/`sub` versus std's `checked_*` names. Recommendation: settle all four before publishing, since each is breaking afterwards: `Money` on refund stays, named `TaxTotal` type, private lifecycle submodules, rename to `checked_add`/`checked_sub`/`checked_mul`.
-8. **Per-seat refund rounding.** Refunding one of three 100.00 seats can return 100.01 because net and tax round separately. Recommendation: round gross and tax per step and derive net as their difference, so even splits refund even amounts; this changes the refund rule in the pricing contract.
+Raised during implementation and settled by Mike on 2026-12-11: [decision 0007](../decisions/0007-api-and-wire-details-settled-during-implementation.md) is adopted with amendments (non-exhaustive error enums, `checked_*` money ops, flat `lifecycle` paths, `Money` accessors, `RefundTaxTotal`, gross-and-tax refund steps), and first consumer parity now uses V1's exact seat fraction for split-base tax and V1's half-cent discount rounding ([decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md)). All 16 parity scenarios pass; 3 are intended differences.
 
 ## Known gaps
 
 - MSRV 1.99 is unverified: only rustc 1.100 is installed. The newest feature used is let chains (1.88).
 - `Cargo.toml` has no `repository` until the git remote exists.
+- A refund step's derived net can in theory be one minor unit below zero when taxes come close to the whole portion gross (extract rates near or above 100%). The pricing contract states it; no realistic rate reaches it.
