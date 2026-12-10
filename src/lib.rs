@@ -34,7 +34,10 @@ mod tax;
 pub use error::Error;
 pub use money::{Currency, Money};
 pub use pricing::{Discount, DiscountKind, DiscountTarget, Line, Rounding, quote};
-pub use quote::{LineDiscount, Portion, Quote, QuoteLine};
+pub use quote::{
+    AllocationPlan, LineDiscount, Portion, Quote, QuoteChange, QuoteLine, RefundLine, RefundedLine,
+    allocate_refund, diff,
+};
 pub use rate::Rate;
 pub use tax::{
     SplitPortion, TaxComponent, TaxMethod, TaxPolicy, TaxPolicyKind, TaxRule, TaxSummary,

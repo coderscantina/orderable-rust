@@ -1,6 +1,13 @@
-//! The immutable, validated result of [`quote()`](crate::quote()).
+//! The immutable, validated result of [`quote()`](crate::quote()), how two
+//! quotes differ and how refunds allocate against a frozen quote.
+
+mod diff;
+mod refund;
 
 use std::collections::{BTreeMap, BTreeSet};
+
+pub use diff::{QuoteChange, diff};
+pub use refund::{AllocationPlan, RefundLine, RefundedLine, allocate_refund};
 
 use crate::math::to_i64;
 use crate::{Currency, Error, Rate, Rounding, TaxComponent, TaxMethod, TaxSummary};
@@ -27,6 +34,27 @@ pub(crate) fn sum_minor(amounts: impl IntoIterator<Item = i64>) -> Result<i64, E
 ///
 /// assert_eq!((order.total(), order.tax_total(), order.net()), (10_000, 1_667, 8_333));
 /// # Ok::<(), Error>(())
+/// ```
+///
+/// With the `serde` feature, a quote serializes as JSON with
+/// `"schema_version": 1`, integer minor units and string rates.
+/// Deserializing rejects any other schema version and re-checks every
+/// invariant, so a tampered snapshot fails to load.
+///
+/// ```
+/// # #[cfg(feature = "serde")] {
+/// # use orderable::*;
+/// # let eur = Currency::new("EUR", 2).unwrap();
+/// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20").unwrap(), method: TaxMethod::Extract, label: "20% VAT".into() };
+/// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[]).unwrap();
+/// let json = serde_json::to_string(&order).unwrap();
+/// assert!(json.starts_with(r#"{"schema_version":1,"currency":{"code":"EUR","exponent":2}"#));
+/// assert_eq!(serde_json::from_str::<Quote>(&json).unwrap(), order);
+///
+/// let tampered = json.replace(r#""total":10000"#, r#""total":9000"#);
+/// assert!(serde_json::from_str::<Quote>(&tampered).is_err());
+/// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quote {
@@ -244,6 +272,8 @@ impl Quote {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct QuoteLine {
     pub(crate) key: String,
     pub(crate) quantity: u32,
@@ -420,6 +450,8 @@ impl QuoteLine {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct Portion {
     pub(crate) key: String,
     pub(crate) charged_gross: i64,
@@ -563,6 +595,8 @@ impl Portion {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct LineDiscount {
     pub(crate) key: String,
     pub(crate) amount: i64,
@@ -599,6 +633,69 @@ impl LineDiscount {
     /// ```
     pub fn amount(&self) -> i64 {
         self.amount
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde_impl {
+    use serde::de::Error as _;
+    use serde::ser::SerializeStruct;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::{Quote, QuoteLine};
+    use crate::{Currency, Rounding};
+
+    /// The only wire format version this crate reads and writes.
+    const SCHEMA_VERSION: u32 = 1;
+
+    impl Serialize for Quote {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut state = serializer.serialize_struct("Quote", 8)?;
+            state.serialize_field("schema_version", &SCHEMA_VERSION)?;
+            state.serialize_field("currency", &self.currency)?;
+            state.serialize_field("rounding", &self.rounding)?;
+            state.serialize_field("total", &self.total)?;
+            state.serialize_field("net", &self.net)?;
+            state.serialize_field("tax_total", &self.tax_total)?;
+            state.serialize_field("discount_total", &self.discount_total)?;
+            state.serialize_field("lines", &self.lines)?;
+            state.end()
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "Quote", deny_unknown_fields)]
+    struct Repr {
+        schema_version: u32,
+        currency: Currency,
+        rounding: Rounding,
+        total: i64,
+        net: i64,
+        tax_total: i64,
+        discount_total: i64,
+        lines: Vec<QuoteLine>,
+    }
+
+    impl<'de> Deserialize<'de> for Quote {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let repr = Repr::deserialize(deserializer)?;
+            if repr.schema_version != SCHEMA_VERSION {
+                return Err(D::Error::custom(format_args!(
+                    "unsupported schema_version {}, expected {SCHEMA_VERSION}",
+                    repr.schema_version
+                )));
+            }
+            Quote::from_parts(
+                repr.currency,
+                repr.rounding,
+                repr.total,
+                repr.net,
+                repr.tax_total,
+                repr.discount_total,
+                repr.lines,
+            )
+            .map_err(D::Error::custom)
+        }
     }
 }
 
