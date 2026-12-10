@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::math::{allocate, apply_percent, to_i64};
+use crate::math::{allocate, percent_off, to_i64};
 use crate::quote::{LineDiscount, Portion, Quote, QuoteLine, sum_minor};
 use crate::{Currency, Error, Money, Rate, TaxPolicy};
 
@@ -109,7 +109,8 @@ pub struct Discount {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscountKind {
-    /// A share of the eligible value, at most 1 (100%).
+    /// A share of the eligible value, at most 1 (100%). The discounted price
+    /// rounds half up, so a discount of an exact half minor unit rounds down.
     Percent(Rate),
     /// A fixed amount, zero or positive, in the quote currency, split across
     /// the targeted lines by eligible value.
@@ -326,7 +327,7 @@ fn apply_discount(
             let total_eligible = sum_minor(weights.iter().map(|(_, eligible)| *eligible))?;
             let applied = match kind {
                 DiscountKind::Fixed(amount) => amount.minor(),
-                DiscountKind::Percent(rate) => apply_percent(total_eligible, *rate)?,
+                DiscountKind::Percent(rate) => percent_off(total_eligible, *rate)?,
             };
             allocate(applied.min(total_eligible), &weights)?
         }
@@ -352,9 +353,9 @@ fn apply_discount(
 fn per_unit_off(eligible: i64, quantity: u32, rate: Rate) -> Result<i64, Error> {
     let quantity = i64::from(quantity);
     let (low, high_count) = (eligible / quantity, eligible % quantity);
-    let off_low = apply_percent(low, rate)?.min(low);
+    let off_low = percent_off(low, rate)?;
     let off_high = if high_count > 0 {
-        apply_percent(low + 1, rate)?.min(low + 1)
+        percent_off(low + 1, rate)?
     } else {
         0
     };
@@ -652,6 +653,21 @@ mod tests {
             ),
             Err(Error::QuoteInvariant)
         );
+    }
+
+    #[test]
+    fn percent_discounts_round_down_at_an_exact_half_cent() {
+        let ten = discount("d", DiscountKind::Percent(Rate::percent("10").unwrap()));
+        let capped = Line {
+            discount_base_cap: Some(Money::new(14_405, eur())),
+            ..line("a", 1, 20_000)
+        };
+        for rounding in [Rounding::PerUnit, Rounding::PerLine] {
+            for priced in [line("a", 1, 14_405), capped.clone()] {
+                let off = quote(eur(), rounding, &[priced], std::slice::from_ref(&ten));
+                assert_eq!(off.map(|q| q.discount_total()), Ok(1_440), "{rounding:?}");
+            }
+        }
     }
 
     #[test]

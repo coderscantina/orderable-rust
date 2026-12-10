@@ -45,6 +45,15 @@ pub(crate) fn extract_tax(base: i64, rate: Rate) -> Result<i64, Error> {
     )?)
 }
 
+/// Percent discount on `base`: `base - round_half_up(base * (1 - rate))`, so
+/// the discounted price rounds half up and the discount rounds down at an
+/// exact half. Requires `rate <= 1`.
+pub(crate) fn percent_off(base: i64, rate: Rate) -> Result<i64, Error> {
+    let (product, scale_pow) = scaled(base, rate);
+    let kept = round_half_up(i128::from(base) * scale_pow - product, scale_pow)?;
+    to_i64(i128::from(base) - kept)
+}
+
 /// Tax on the exact fraction `share * paid / unit` of a price, rounded half up
 /// once: `share * paid * mantissa / (unit * (10^scale + extra))`, where `extra`
 /// is the mantissa when extracting and `0` for a percent. Requires
@@ -165,6 +174,15 @@ mod tests {
         assert_eq!(extract_tax(9, rate("0.2")), Ok(2));
         assert_eq!(apply_percent(-15, rate("0.1")), Ok(-2));
         assert_eq!(extract_tax(i64::MAX, rate("0")), Ok(0));
+    }
+
+    #[test]
+    fn percent_off_rounds_down_at_an_exact_half() {
+        assert_eq!(percent_off(14_405, rate("0.1")), Ok(1_440));
+        assert_eq!(percent_off(3_333, rate("0.1")), Ok(333));
+        assert_eq!(percent_off(9_999, rate("0.1")), Ok(1_000));
+        assert_eq!(percent_off(5, rate("1")), Ok(5));
+        assert_eq!(percent_off(i64::MAX, rate("0.5")), Ok(i64::MAX / 2));
     }
 
     #[test]

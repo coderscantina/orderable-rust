@@ -719,3 +719,38 @@ fn logged_in_without_discount_ignores_voucher() {
         },
     );
 }
+
+/// 144.05 at 10% off is 129.645 per seat. V1 rounds the seat price half up to
+/// 129.65, so the discount rounds down to 14.40.
+#[test]
+fn half_cent_percent_discount() {
+    let night_tour = tour(
+        "night",
+        2,
+        14_405,
+        None,
+        0,
+        &[("standard", 14_405, vat("tax_1", "20"))],
+    );
+    assert_parity(
+        Rounding::PerUnit,
+        &[night_tour],
+        &[percent_off("partner", "10")],
+        Priced {
+            total: 25_930,
+            net: 21_608,
+            tax: 4_322,
+            discount: 2_880,
+            lines: vec![PricedLine {
+                key: "night",
+                total: 25_930,
+                net: 21_608,
+                tax: 4_322,
+                discount: 2_880,
+                discounts: vec![("partner", 2_880)],
+                portions: vec![("standard", 25_930, 2_880, 4_322, 21_608)],
+            }],
+            tax_totals: vec![("tax_1", 25_930, 4_322)],
+        },
+    );
+}

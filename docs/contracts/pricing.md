@@ -173,6 +173,8 @@ Discounts are processed in declared order. For each line, track:
 - `remaining_cap`: starts at `min(unit_gross, cap) * quantity` (or `remaining_gross` if uncapped).
 - The line's current eligible value is `eligible = min(remaining_gross, remaining_cap)`.
 
+A percent discount on an amount `b` is `percent_off(b) = b - round_half_up(b * (10^s - m), 10^s)`: the discounted price rounds half up, so the discount rounds down at an exact half minor unit (`144.05` at 10% off is `129.65`, `14.40` off), matching V1. Since the rate is at most `1`, the discount never exceeds `b`. With a `discount_base_cap`, `b` is the capped eligible value.
+
 For each discount:
 
 1. Select lines where `eligible > 0`, targeted by `discount.target`, and (`discount.stacks` or the line has not yet received a positive discount).
@@ -183,15 +185,14 @@ For each discount:
      - Allocate `applied` across selected lines weighted by each line's `eligible` via `allocate()`.
    - **`DiscountKind::Percent(rate)` in `Rounding::PerLine`**:
      - `total_eligible = sum(eligible)` across selected lines.
-     - `raw_off = round_half_up(total_eligible * m, 10^s)`.
-     - `applied = min(raw_off, total_eligible)`.
+     - `applied = percent_off(total_eligible)`.
      - Allocate `applied` across selected lines weighted by each line's `eligible` via `allocate()`.
    - **`DiscountKind::Percent(rate)` in `Rounding::PerUnit`**:
      - Computed per unit on each selected line so `quantity * discounted_unit_price` matches the displayed per-seat price (first consumer parity).
      - For a selected line with `quantity = q`:
        - Spread `eligible` evenly over `q` units: `low = eligible / q`, `high_count = eligible % q` units at `low + 1`, and `q - high_count` units at `low`. (When no prior uneven fixed discount touched the line, `high_count == 0` and every unit has identical eligible base `min(unit_gross, cap)`.)
-       - `unit_off_low = min(round_half_up(low * m, 10^s), low)`
-       - `unit_off_high = min(round_half_up((low + 1) * m, 10^s), low + 1)` (if `high_count > 0`)
+       - `unit_off_low = percent_off(low)`
+       - `unit_off_high = percent_off(low + 1)` (if `high_count > 0`)
        - `line_off = unit_off_low * (q - high_count) + unit_off_high * high_count`.
 3. For each line with `share > 0`, decrement `remaining_gross -= share`, `remaining_cap -= share`, and record `LineDiscount { key, amount }` (`key` is the discount's key). A zero share records nothing, so a line's `discounts` only lists positive amounts, in discount order.
 
@@ -355,7 +356,7 @@ The first consumer, a tour ticketing platform, prices tours with V1 today. In `R
 
 - A tour's gross unit price splits into VAT shares from the tour's configuration plus an untaxed rest (`price - sum(shares)`), modelled as `SplitBases` with extraction.
 - A discounted split base shrinks each portion in proportion to `discounted / full`. Portion gross and discount are whole cents (the pre-tax portion allocation above); each seat's tax comes from the exact fraction `share * discounted_seat / full_seat`, rounded once per seat, as V1 does.
-- Percent discounts apply per seat. The consumer passes one winning discount: a partner discount replaces vouchers, never both.
+- Percent discounts apply per seat, and a seat price at an exact half cent rounds up (the discount rounds down). The consumer passes one winning discount: a partner discount replaces vouchers, never both.
 - A per-seat deductible caps the discountable base (`discount_base_cap`), so the line cap is `cap * seats`.
 - Group tours price one unit per slot whatever the seat count (`quantity = 1`).
 - Invoice totals group taxes by tax id across lines (`Quote::tax_totals()`).
@@ -379,6 +380,7 @@ All amounts in EUR minor units (`exponent = 2`).
 | Split base, 10% off | Same, `10%` discount | `total = 10800`, portions `5400/600` and `5400/600`, `taxes = [900, 491]`, `net = 9409` |
 | Rounding scope (tax) | `3 x 3`, `20% extract` | `PerUnit`: `tax = 3`; `PerLine`: `tax = 2` |
 | Rounding scope (percent discount) | `3 x 3333`, `10%` off | `PerUnit`: `discount = 999`, `total = 9000`; `PerLine`: `discount = 1000`, `total = 8999` |
+| Half-cent percent discount | `2 x 14405`, `20% extract`, `10%` off, `PerUnit` | `discount = 2880` (`1440` per seat), `total = 25930`, `tax = 4322` |
 | Tour per seat | `2 x 12100`, `SplitBases(100 untaxed, [6000 @ 20%, 6000 @ 10%])`, `PerUnit` | `standard = 12000 (tax 2000)`, `reduced = 12000 (tax 1090)`, `untaxed = 200` |
 | Deductible cap (percent) | `1 x 12000`, cap `10000`, `20%` off | `discount = 2000`, `total = 10000` |
 | Deductible cap (fixed) | `1 x 12000`, cap `10000`, fixed `11000` off | `discount = 10000`, `total = 2000` (capped, fixing V1 bug) |

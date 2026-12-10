@@ -24,6 +24,7 @@ Three discount rules differed between the first consumer's V1 shop and V2:
   - In `Rounding::PerLine`, percent discounts round once on the eligible total across targeted lines and allocate by largest remainder with smaller-key ties (V2 rule).
 - All line discounts are allocated proportionally across tax portions by largest remainder before tax is calculated.
 - `SplitBases` taxes in `Rounding::PerUnit` follow V1 (rule B): each portion keeps its whole-cent `charged_gross` and `discount`, and each seat's tax comes from the exact fraction `share * discounted_seat / full_seat` of the seat price, rounded half up once per seat, in integers. This settles the two one-cent rows `capped_percent_two_ticket_types` and `first_applicable_voucher_wins`, which now equal V1. Taxing the whole-cent portion gross instead moved one cent of tax on those rows. Added by Mike on 2026-12-11.
+- A percent discount is the amount minus the discounted price rounded half up (`b - round_half_up(b * (1 - rate))`), in both rounding scopes and on capped bases. At an exact half minor unit the discount rounds down, as V1's discounted seat price rounds up (`144.05` at 10% off is `129.65`). Other amounts are unchanged. Added by Mike on 2026-12-11.
 - Absolute vouchers are passed as `Fixed` discounts, not converted to a percent as V1 did (`discount / gross * 100` is usually not a finite decimal). Results can differ from V1 by a minor unit per line; this is an intended difference excluded from parity. Added by Mike on 2026-12-10.
 
 ## Rejected alternatives
