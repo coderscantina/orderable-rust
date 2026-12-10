@@ -2,9 +2,6 @@
 //!
 //! Formulas follow the "Exact arithmetic" section of the pricing contract.
 
-// The pricing engine (milestone 02) is the first caller; drop this once it lands.
-#![allow(dead_code)]
-
 use crate::{Error, Rate};
 
 /// Divides `numerator` by a positive `denominator`, rounding half up away from

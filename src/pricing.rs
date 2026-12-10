@@ -1,0 +1,626 @@
+//! Pricing input and the `quote()` engine.
+
+use std::collections::BTreeSet;
+
+use crate::math::{allocate, apply_percent, to_i64};
+use crate::quote::{LineDiscount, Portion, Quote, QuoteLine, sum_minor};
+use crate::{Currency, Error, Money, Rate, TaxPolicy};
+
+/// Where percent discounts and taxes round.
+///
+/// ```
+/// use orderable::Rounding;
+///
+/// assert_ne!(Rounding::PerUnit, Rounding::PerLine);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rounding {
+    /// Round per unit, so `quantity * unit price` matches the displayed unit
+    /// price. `3 x 33.33` at 10% off is `9.99` off.
+    PerUnit,
+    /// Round once on the line, or for percent discounts once on the eligible
+    /// total of the targeted lines. `3 x 33.33` at 10% off is `10.00` off.
+    PerLine,
+}
+
+/// One priced line: a quantity of a gross unit price under a tax policy.
+///
+/// ```
+/// use orderable::{Currency, Line, Money, Rate, TaxMethod, TaxPolicy, TaxRule};
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let line = Line {
+///     key: "tour-1".into(),
+///     quantity: 2,
+///     unit_gross: Money::new(12_000, eur),
+///     tax: TaxPolicy::Inclusive(TaxRule {
+///         id: "vat_20".into(),
+///         rate: Rate::percent("20")?,
+///         method: TaxMethod::Extract,
+///         label: "20% VAT".into(),
+///     }),
+///     discount_base_cap: Some(Money::new(10_000, eur)),
+/// };
+/// assert_eq!(line.quantity, 2);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// Non-empty key, unique within the quote.
+    pub key: String,
+    /// Number of units, at least 1. Group tours pass 1 with the slot price.
+    pub quantity: u32,
+    /// Gross price of one unit, zero or positive, in the quote currency.
+    pub unit_gross: Money,
+    /// How the line is taxed.
+    pub tax: TaxPolicy,
+    /// Maximum discountable gross per unit, for both percent and fixed
+    /// discounts. Zero or positive, in the quote currency.
+    pub discount_base_cap: Option<Money>,
+}
+
+/// A discount applied to lines in the order discounts are passed.
+///
+/// ```
+/// use orderable::{Discount, DiscountKind, DiscountTarget, Rate};
+///
+/// let partner = Discount {
+///     key: "partner-10".into(),
+///     kind: DiscountKind::Percent(Rate::percent("10")?),
+///     target: DiscountTarget::All,
+///     stacks: false,
+/// };
+/// assert!(!partner.stacks);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discount {
+    /// Non-empty key, unique among the discounts.
+    pub key: String,
+    /// Percent or fixed amount.
+    pub kind: DiscountKind,
+    /// Lines the discount may apply to.
+    pub target: DiscountTarget,
+    /// When `false`, skips lines that already received a positive discount
+    /// from an earlier discount.
+    pub stacks: bool,
+}
+
+/// How much a [`Discount`] takes off.
+///
+/// ```
+/// use orderable::{Currency, DiscountKind, Money, Rate};
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let percent = DiscountKind::Percent(Rate::percent("10")?);
+/// let fixed = DiscountKind::Fixed(Money::new(500, eur));
+/// assert_ne!(percent, fixed);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscountKind {
+    /// A share of the eligible value, at most 1 (100%).
+    Percent(Rate),
+    /// A fixed amount, zero or positive, in the quote currency, split across
+    /// the targeted lines by eligible value.
+    Fixed(Money),
+}
+
+/// Which lines a [`Discount`] may apply to.
+///
+/// ```
+/// use orderable::DiscountTarget;
+///
+/// let some = DiscountTarget::Lines(vec!["tour-1".into()]);
+/// assert_ne!(some, DiscountTarget::All);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscountTarget {
+    /// Every line.
+    All,
+    /// The lines with these keys. Every key must name a line.
+    Lines(Vec<String>),
+}
+
+impl DiscountTarget {
+    fn includes(&self, key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Lines(keys) => keys.iter().any(|k| k == key),
+        }
+    }
+}
+
+/// Prices `lines` in `currency`, applies `discounts` in order and returns a
+/// validated [`Quote`].
+///
+/// Discounts are taken off the gross before tax and split across a line's
+/// tax portions by largest remainder. Every amount in the input must be in
+/// `currency`.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidLine`], [`Error::DuplicateLineKey`],
+/// [`Error::InvalidQuantity`], [`Error::NegativeAmount`],
+/// [`Error::CurrencyMismatch`], [`Error::InvalidTaxPolicy`],
+/// [`Error::InvalidDiscount`] or [`Error::DuplicateDiscountKey`] for invalid
+/// input, [`Error::ConflictingTaxRule`] when one tax id has two rates or
+/// methods, [`Error::QuoteInvariant`] when taxes exceed a portion's charged
+/// gross, and [`Error::Overflow`] when an amount does not fit in `i64`.
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(3_333, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let partner = Discount { key: "partner".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
+///
+/// let per_unit = quote(eur, Rounding::PerUnit, &[line.clone()], &[partner.clone()])?;
+/// assert_eq!((per_unit.discount_total(), per_unit.total()), (999, 9_000));
+///
+/// let per_line = quote(eur, Rounding::PerLine, &[line], &[partner])?;
+/// assert_eq!((per_line.discount_total(), per_line.total()), (1_000, 8_999));
+/// # Ok::<(), Error>(())
+/// ```
+pub fn quote(
+    currency: Currency,
+    rounding: Rounding,
+    lines: &[Line],
+    discounts: &[Discount],
+) -> Result<Quote, Error> {
+    validate_lines(currency, lines)?;
+    validate_discounts(currency, lines, discounts)?;
+
+    let mut states = lines
+        .iter()
+        .map(LineState::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    for discount in discounts {
+        apply_discount(rounding, discount, lines, &mut states)?;
+    }
+
+    let lines = lines
+        .iter()
+        .zip(states)
+        .map(|(line, state)| price_line(rounding, line, state))
+        .collect::<Result<Vec<_>, _>>()?;
+    Quote::from_parts(
+        currency,
+        rounding,
+        sum_minor(lines.iter().map(QuoteLine::total))?,
+        sum_minor(lines.iter().map(QuoteLine::net))?,
+        sum_minor(lines.iter().map(QuoteLine::tax_total))?,
+        sum_minor(lines.iter().map(QuoteLine::discount_total))?,
+        lines,
+    )
+}
+
+/// Returns the minor units of `amount` if it is in `currency` and not
+/// negative.
+pub(crate) fn non_negative(amount: Money, currency: Currency) -> Result<i64, Error> {
+    let minor = amount.require_currency(currency)?.minor();
+    if minor < 0 {
+        return Err(Error::NegativeAmount);
+    }
+    Ok(minor)
+}
+
+fn validate_lines(currency: Currency, lines: &[Line]) -> Result<(), Error> {
+    let mut keys = BTreeSet::new();
+    for line in lines {
+        if line.key.is_empty() {
+            return Err(Error::InvalidLine);
+        }
+        if !keys.insert(line.key.as_str()) {
+            return Err(Error::DuplicateLineKey);
+        }
+        if line.quantity == 0 {
+            return Err(Error::InvalidQuantity);
+        }
+        non_negative(line.unit_gross, currency)?;
+        if let Some(cap) = line.discount_base_cap {
+            non_negative(cap, currency)?;
+        }
+        line.tax.validate(currency)?;
+    }
+    Ok(())
+}
+
+fn validate_discounts(
+    currency: Currency,
+    lines: &[Line],
+    discounts: &[Discount],
+) -> Result<(), Error> {
+    let mut keys = BTreeSet::new();
+    for discount in discounts {
+        if discount.key.is_empty() {
+            return Err(Error::InvalidDiscount);
+        }
+        if !keys.insert(discount.key.as_str()) {
+            return Err(Error::DuplicateDiscountKey);
+        }
+        match &discount.kind {
+            DiscountKind::Percent(rate) => {
+                let one = 10u128.pow(u32::from(rate.scale()));
+                if u128::from(rate.mantissa()) > one {
+                    return Err(Error::InvalidDiscount);
+                }
+            }
+            DiscountKind::Fixed(amount) => {
+                non_negative(*amount, currency)?;
+            }
+        }
+        if let DiscountTarget::Lines(targets) = &discount.target
+            && !targets
+                .iter()
+                .all(|target| lines.iter().any(|line| &line.key == target))
+        {
+            return Err(Error::InvalidDiscount);
+        }
+    }
+    Ok(())
+}
+
+/// Discount progress of one line while discounts apply in order.
+struct LineState {
+    remaining_gross: i64,
+    remaining_cap: i64,
+    discounts: Vec<LineDiscount>,
+}
+
+impl LineState {
+    fn new(line: &Line) -> Result<Self, Error> {
+        let quantity = i64::from(line.quantity);
+        let unit_gross = line.unit_gross.minor();
+        let unit_cap = line
+            .discount_base_cap
+            .map_or(unit_gross, |cap| cap.minor().min(unit_gross));
+        Ok(Self {
+            remaining_gross: unit_gross.checked_mul(quantity).ok_or(Error::Overflow)?,
+            // unit_cap <= unit_gross, so this fits whenever the line gross does.
+            remaining_cap: unit_cap * quantity,
+            discounts: Vec::new(),
+        })
+    }
+
+    fn eligible(&self) -> i64 {
+        self.remaining_gross.min(self.remaining_cap)
+    }
+}
+
+fn apply_discount(
+    rounding: Rounding,
+    discount: &Discount,
+    lines: &[Line],
+    states: &mut [LineState],
+) -> Result<(), Error> {
+    let selected: Vec<usize> = (0..lines.len())
+        .filter(|&i| {
+            states[i].eligible() > 0
+                && discount.target.includes(&lines[i].key)
+                && (discount.stacks || states[i].discounts.is_empty())
+        })
+        .collect();
+
+    let shares = match (&discount.kind, rounding) {
+        (DiscountKind::Percent(rate), Rounding::PerUnit) => selected
+            .iter()
+            .map(|&i| per_unit_off(states[i].eligible(), lines[i].quantity, *rate))
+            .collect::<Result<Vec<_>, _>>()?,
+        (kind, _) => {
+            let weights: Vec<(&str, i64)> = selected
+                .iter()
+                .map(|&i| (lines[i].key.as_str(), states[i].eligible()))
+                .collect();
+            let total_eligible = sum_minor(weights.iter().map(|(_, eligible)| *eligible))?;
+            let applied = match kind {
+                DiscountKind::Fixed(amount) => amount.minor(),
+                DiscountKind::Percent(rate) => apply_percent(total_eligible, *rate)?,
+            };
+            allocate(applied.min(total_eligible), &weights)?
+        }
+    };
+
+    for (&i, share) in selected.iter().zip(shares) {
+        if share > 0 {
+            let state = &mut states[i];
+            state.remaining_gross -= share;
+            state.remaining_cap -= share;
+            state.discounts.push(LineDiscount {
+                key: discount.key.clone(),
+                amount: share,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Percent off `eligible` spread evenly over `quantity` units, rounded per
+/// unit. Units differ by at most one minor unit, so two roundings cover any
+/// quantity.
+fn per_unit_off(eligible: i64, quantity: u32, rate: Rate) -> Result<i64, Error> {
+    let quantity = i64::from(quantity);
+    let (low, high_count) = (eligible / quantity, eligible % quantity);
+    let off_low = apply_percent(low, rate)?.min(low);
+    let off_high = if high_count > 0 {
+        apply_percent(low + 1, rate)?.min(low + 1)
+    } else {
+        0
+    };
+    to_i64(
+        i128::from(off_low) * i128::from(quantity - high_count)
+            + i128::from(off_high) * i128::from(high_count),
+    )
+}
+
+fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<QuoteLine, Error> {
+    let quantity = i64::from(line.quantity);
+    let (shares, units) = match rounding {
+        Rounding::PerUnit => {
+            let mut shares = line.tax.split(line.unit_gross.minor())?;
+            for share in &mut shares {
+                // Each share is at most the unit gross, and the line gross fits.
+                share.gross *= quantity;
+            }
+            (shares, line.quantity)
+        }
+        Rounding::PerLine => {
+            let gross = line.unit_gross.minor() * quantity;
+            (line.tax.split(gross)?, 1)
+        }
+    };
+
+    let discount_total = sum_minor(state.discounts.iter().map(LineDiscount::amount))?;
+    let weights: Vec<(&str, i64)> = shares
+        .iter()
+        .map(|share| (share.key, share.gross))
+        .collect();
+    let portion_discounts = allocate(discount_total, &weights)?;
+
+    let portions = shares
+        .iter()
+        .zip(portion_discounts)
+        .map(|(share, discount)| {
+            let charged_gross = share.gross - discount;
+            let taxes = line.tax.components(share.rules, charged_gross, units)?;
+            let tax_total = sum_minor(taxes.iter().map(|tax| tax.amount))?;
+            Ok(Portion {
+                key: share.key.to_owned(),
+                charged_gross,
+                discount,
+                net: charged_gross
+                    .checked_sub(tax_total)
+                    .ok_or(Error::Overflow)?,
+                tax_total,
+                taxes,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    Ok(QuoteLine {
+        key: line.key.clone(),
+        quantity: line.quantity,
+        total: sum_minor(portions.iter().map(Portion::charged_gross))?,
+        net: sum_minor(portions.iter().map(Portion::net))?,
+        tax_total: sum_minor(portions.iter().map(Portion::tax_total))?,
+        discount_total,
+        discounts: state.discounts,
+        portions,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TaxMethod, TaxRule};
+
+    fn eur() -> Currency {
+        Currency::new("EUR", 2).unwrap()
+    }
+
+    fn rule(id: &str, percent: &str) -> TaxRule {
+        TaxRule {
+            id: id.into(),
+            rate: Rate::percent(percent).unwrap(),
+            method: TaxMethod::Extract,
+            label: id.into(),
+        }
+    }
+
+    fn line(key: &str, quantity: u32, unit: i64) -> Line {
+        Line {
+            key: key.into(),
+            quantity,
+            unit_gross: Money::new(unit, eur()),
+            tax: TaxPolicy::Inclusive(rule("vat_20", "20")),
+            discount_base_cap: None,
+        }
+    }
+
+    fn discount(key: &str, kind: DiscountKind) -> Discount {
+        Discount {
+            key: key.into(),
+            kind,
+            target: DiscountTarget::All,
+            stacks: false,
+        }
+    }
+
+    fn price(lines: &[Line], discounts: &[Discount]) -> Result<Quote, Error> {
+        quote(eur(), Rounding::PerLine, lines, discounts)
+    }
+
+    #[test]
+    fn rejects_invalid_lines() {
+        let usd = Currency::new("USD", 2).unwrap();
+        let cases = [
+            (line("", 1, 100), Error::InvalidLine),
+            (line("a", 0, 100), Error::InvalidQuantity),
+            (line("a", 1, -1), Error::NegativeAmount),
+            (
+                Line {
+                    unit_gross: Money::new(100, usd),
+                    ..line("a", 1, 100)
+                },
+                Error::CurrencyMismatch,
+            ),
+            (
+                Line {
+                    discount_base_cap: Some(Money::new(-1, eur())),
+                    ..line("a", 1, 100)
+                },
+                Error::NegativeAmount,
+            ),
+        ];
+        for (bad, error) in cases {
+            assert_eq!(
+                price(std::slice::from_ref(&bad), &[]),
+                Err(error),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            price(&[line("a", 1, 1), line("a", 1, 1)], &[]),
+            Err(Error::DuplicateLineKey)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_tax_policies() {
+        let split = |untaxed: i64, keys: &[&str]| TaxPolicy::SplitBases {
+            untaxed: Money::new(untaxed, eur()),
+            portions: keys
+                .iter()
+                .map(|key| crate::SplitPortion {
+                    key: (*key).into(),
+                    share: Money::new(0, eur()),
+                    rule: rule("vat_20", "20"),
+                })
+                .collect(),
+        };
+        let policies = [
+            TaxPolicy::OriginalBase(vec![]),
+            TaxPolicy::OrderedRemaining(vec![]),
+            TaxPolicy::Inclusive(rule("", "20")),
+            TaxPolicy::OriginalBase(vec![rule("a", "1"), rule("a", "2")]),
+            split(0, &[""]),
+            split(0, &["untaxed"]),
+            split(0, &["x", "x"]),
+            split(0, &["x"]),
+        ];
+        for policy in policies {
+            let bad = Line {
+                tax: policy.clone(),
+                ..line("a", 1, 100)
+            };
+            assert_eq!(
+                price(&[bad], &[]),
+                Err(Error::InvalidTaxPolicy),
+                "{policy:?}"
+            );
+        }
+        assert_eq!(
+            price(
+                &[Line {
+                    tax: split(0, &["x"]),
+                    ..line("a", 1, 0)
+                }],
+                &[]
+            )
+            .map(|q| q.total()),
+            Ok(0)
+        );
+        assert_eq!(
+            price(
+                &[Line {
+                    tax: split(-1, &[]),
+                    ..line("a", 1, 0)
+                }],
+                &[]
+            ),
+            Err(Error::NegativeAmount)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_discounts() {
+        let lines = [line("a", 1, 100)];
+        let cases = [
+            (
+                discount("", DiscountKind::Fixed(Money::new(1, eur()))),
+                Error::InvalidDiscount,
+            ),
+            (
+                discount("d", DiscountKind::Percent(Rate::parse("1.01").unwrap())),
+                Error::InvalidDiscount,
+            ),
+            (
+                discount("d", DiscountKind::Fixed(Money::new(-1, eur()))),
+                Error::NegativeAmount,
+            ),
+            (
+                discount(
+                    "d",
+                    DiscountKind::Fixed(Money::new(1, Currency::new("USD", 2).unwrap())),
+                ),
+                Error::CurrencyMismatch,
+            ),
+            (
+                Discount {
+                    target: DiscountTarget::Lines(vec!["missing".into()]),
+                    ..discount("d", DiscountKind::Fixed(Money::new(1, eur())))
+                },
+                Error::InvalidDiscount,
+            ),
+        ];
+        for (bad, error) in cases {
+            assert_eq!(
+                price(&lines, std::slice::from_ref(&bad)),
+                Err(error),
+                "{bad:?}"
+            );
+        }
+        let full = discount("d", DiscountKind::Percent(Rate::parse("1").unwrap()));
+        assert_eq!(
+            price(&lines, std::slice::from_ref(&full)).map(|q| q.total()),
+            Ok(0)
+        );
+        assert_eq!(
+            price(&lines, &[full.clone(), full]),
+            Err(Error::DuplicateDiscountKey)
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_tax_ids_and_excess_tax() {
+        let other = Line {
+            tax: TaxPolicy::Inclusive(rule("vat_20", "10")),
+            ..line("b", 1, 100)
+        };
+        assert_eq!(
+            price(&[line("a", 1, 100), other], &[]),
+            Err(Error::ConflictingTaxRule)
+        );
+
+        let mut heavy = rule("heavy", "150");
+        heavy.method = TaxMethod::Percent;
+        let bad = Line {
+            tax: TaxPolicy::Inclusive(heavy),
+            ..line("a", 1, 100)
+        };
+        assert_eq!(price(&[bad], &[]), Err(Error::QuoteInvariant));
+    }
+
+    #[test]
+    fn huge_quantities_overflow_without_panicking() {
+        assert_eq!(
+            price(&[line("a", u32::MAX, i64::MAX / 2)], &[]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            price(&[line("a", 1, i64::MAX), line("b", 1, 1)], &[]),
+            Err(Error::Overflow)
+        );
+    }
+}

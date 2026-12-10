@@ -1,0 +1,615 @@
+//! The immutable, validated result of [`quote()`](crate::quote()).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::math::to_i64;
+use crate::{Currency, Error, Rate, Rounding, TaxComponent, TaxMethod, TaxSummary};
+
+/// Sums minor units exactly, returning [`Error::Overflow`] if the total does
+/// not fit in `i64`.
+pub(crate) fn sum_minor(amounts: impl IntoIterator<Item = i64>) -> Result<i64, Error> {
+    to_i64(amounts.into_iter().map(i128::from).sum())
+}
+
+/// A priced order. Every amount is in minor units of [`Quote::currency`].
+///
+/// A `Quote` always satisfies its invariants: totals reconcile to the minor
+/// unit across lines, portions and taxes, no amount is negative and one tax
+/// id never carries two rates or methods.
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+///
+/// assert_eq!((order.total(), order.tax_total(), order.net()), (10_000, 1_667, 8_333));
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    currency: Currency,
+    rounding: Rounding,
+    total: i64,
+    net: i64,
+    tax_total: i64,
+    discount_total: i64,
+    lines: Vec<QuoteLine>,
+}
+
+impl Quote {
+    /// Builds a quote from its parts and checks every invariant of the
+    /// pricing contract. Fails with [`Error::ConflictingTaxRule`] when one tax
+    /// id has two rates or methods and [`Error::QuoteInvariant`] for anything
+    /// else. Used by the pricing engine and by deserialization.
+    pub(crate) fn from_parts(
+        currency: Currency,
+        rounding: Rounding,
+        total: i64,
+        net: i64,
+        tax_total: i64,
+        discount_total: i64,
+        lines: Vec<QuoteLine>,
+    ) -> Result<Self, Error> {
+        let mut keys = BTreeSet::new();
+        let mut rules = BTreeMap::new();
+        for line in &lines {
+            ensure(!line.key.is_empty() && keys.insert(line.key.as_str()))?;
+            line.check(&mut rules)?;
+        }
+        ensure(
+            sum(lines.iter().map(|l| l.total)) == i128::from(total)
+                && sum(lines.iter().map(|l| l.net)) == i128::from(net)
+                && sum(lines.iter().map(|l| l.tax_total)) == i128::from(tax_total)
+                && sum(lines.iter().map(|l| l.discount_total)) == i128::from(discount_total),
+        )?;
+        Ok(Self {
+            currency,
+            rounding,
+            total,
+            net,
+            tax_total,
+            discount_total,
+            lines,
+        })
+    }
+
+    /// Returns the currency of every amount in the quote.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.currency(), eur);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn currency(&self) -> Currency {
+        self.currency
+    }
+
+    /// Returns the rounding scope the quote was priced with.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// let order = quote(eur, Rounding::PerLine, &[line], &[])?;
+    /// assert_eq!(order.rounding(), Rounding::PerLine);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn rounding(&self) -> Rounding {
+        self.rounding
+    }
+
+    /// Returns the charged gross of all lines.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.total(), 10_000);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn total(&self) -> i64 {
+        self.total
+    }
+
+    /// Returns the total without taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.net(), 8_333);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn net(&self) -> i64 {
+        self.net
+    }
+
+    /// Returns the sum of all taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.tax_total(), 1_667);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn tax_total(&self) -> i64 {
+        self.tax_total
+    }
+
+    /// Returns the sum of all discounts.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// let off = Discount { key: "promo".into(), kind: DiscountKind::Fixed(Money::new(500, eur)), target: DiscountTarget::All, stacks: false };
+    /// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+    /// assert_eq!(order.discount_total(), 500);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn discount_total(&self) -> i64 {
+        self.discount_total
+    }
+
+    /// Returns the priced lines in input order.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].key(), "tour");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn lines(&self) -> &[QuoteLine] {
+        &self.lines
+    }
+
+    /// Groups every tax component by tax id, sorted by id, summing base and
+    /// amount. Distinct ids with the same rate stay separate rows. The label
+    /// is the first one seen in line and portion order.
+    ///
+    /// ```
+    /// use orderable::*;
+    ///
+    /// let eur = Currency::new("EUR", 2)?;
+    /// let line = |key: &str, id: &str| Line {
+    ///     key: key.into(),
+    ///     quantity: 1,
+    ///     unit_gross: Money::new(10_000, eur),
+    ///     tax: TaxPolicy::Inclusive(TaxRule { id: id.into(), rate: Rate::percent("20").unwrap(), method: TaxMethod::Extract, label: id.into() }),
+    ///     discount_base_cap: None,
+    /// };
+    /// let order = quote(eur, Rounding::PerUnit, &[line("a", "vat_a"), line("b", "vat_b")], &[])?;
+    ///
+    /// let ids: Vec<_> = order.tax_totals().iter().map(|t| (t.id().to_owned(), t.amount())).collect();
+    /// assert_eq!(ids, [("vat_a".to_owned(), 1_667), ("vat_b".to_owned(), 1_667)]);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn tax_totals(&self) -> Vec<TaxSummary> {
+        let mut totals: BTreeMap<&str, TaxSummary> = BTreeMap::new();
+        let taxes = self
+            .lines
+            .iter()
+            .flat_map(|line| &line.portions)
+            .flat_map(|portion| &portion.taxes);
+        for tax in taxes {
+            let summary = totals.entry(&tax.id).or_insert_with(|| TaxSummary {
+                id: tax.id.clone(),
+                rate: tax.rate,
+                method: tax.method,
+                base: 0,
+                amount: 0,
+                label: tax.label.clone(),
+            });
+            // Bases and amounts of one id never exceed the quote total, which
+            // fits in i64, so these never saturate.
+            summary.base = summary.base.saturating_add(tax.base);
+            summary.amount = summary.amount.saturating_add(tax.amount);
+        }
+        totals.into_values().collect()
+    }
+}
+
+/// One priced line of a [`Quote`]. Amounts are minor units of the quote
+/// currency.
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+///
+/// let priced = &order.lines()[0];
+/// assert_eq!((priced.quantity(), priced.total(), priced.tax_total()), (2, 10_000, 1_666));
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteLine {
+    pub(crate) key: String,
+    pub(crate) quantity: u32,
+    pub(crate) total: i64,
+    pub(crate) net: i64,
+    pub(crate) tax_total: i64,
+    pub(crate) discount_total: i64,
+    pub(crate) discounts: Vec<LineDiscount>,
+    pub(crate) portions: Vec<Portion>,
+}
+
+impl QuoteLine {
+    fn check<'a>(&'a self, rules: &mut BTreeMap<&'a str, (Rate, TaxMethod)>) -> Result<(), Error> {
+        ensure(self.quantity >= 1)?;
+        let mut discount_keys = BTreeSet::new();
+        for discount in &self.discounts {
+            ensure(discount.amount >= 0 && discount_keys.insert(discount.key.as_str()))?;
+        }
+        let mut portion_keys = BTreeSet::new();
+        for portion in &self.portions {
+            ensure(!portion.key.is_empty() && portion_keys.insert(portion.key.as_str()))?;
+            portion.check(rules)?;
+        }
+        let discounts = sum(self.discounts.iter().map(|d| d.amount));
+        ensure(
+            sum(self.portions.iter().map(|p| p.charged_gross)) == i128::from(self.total)
+                && discounts == i128::from(self.discount_total)
+                && sum(self.portions.iter().map(|p| p.discount)) == discounts
+                && sum(self.portions.iter().map(|p| p.tax_total)) == i128::from(self.tax_total)
+                && sum(self.portions.iter().map(|p| p.net)) == i128::from(self.net),
+        )
+    }
+
+    /// Returns the line key.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].key(), "tour");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the number of units.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].quantity(), 2);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn quantity(&self) -> u32 {
+        self.quantity
+    }
+
+    /// Returns the charged gross of the line after discounts.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].total(), 10_000);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn total(&self) -> i64 {
+        self.total
+    }
+
+    /// Returns the line total without taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].net(), 8_334);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn net(&self) -> i64 {
+        self.net
+    }
+
+    /// Returns the sum of the line's taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].tax_total(), 1_666);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn tax_total(&self) -> i64 {
+        self.tax_total
+    }
+
+    /// Returns the sum of the line's discounts.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].discount_total(), 0);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn discount_total(&self) -> i64 {
+        self.discount_total
+    }
+
+    /// Returns the positive discounts the line received, in discount order.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// let off = Discount { key: "promo".into(), kind: DiscountKind::Fixed(Money::new(500, eur)), target: DiscountTarget::All, stacks: false };
+    /// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+    /// assert_eq!(order.lines()[0].discounts()[0].key(), "promo");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn discounts(&self) -> &[LineDiscount] {
+        &self.discounts
+    }
+
+    /// Returns the tax portions of the line in policy order.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].key(), "gross");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn portions(&self) -> &[Portion] {
+        &self.portions
+    }
+}
+
+/// The part of a line taxed by one set of rules. Amounts are minor units of
+/// the quote currency.
+///
+/// [`TaxPolicy::SplitBases`](crate::TaxPolicy::SplitBases) produces one
+/// portion per split key plus `"untaxed"`; every other policy produces a
+/// single `"gross"` portion.
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let off = Discount { key: "promo".into(), kind: DiscountKind::Fixed(Money::new(1_200, eur)), target: DiscountTarget::All, stacks: false };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+///
+/// let portion = &order.lines()[0].portions()[0];
+/// assert_eq!((portion.charged_gross(), portion.discount(), portion.tax_total()), (10_800, 1_200, 1_800));
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Portion {
+    pub(crate) key: String,
+    pub(crate) charged_gross: i64,
+    pub(crate) discount: i64,
+    pub(crate) net: i64,
+    pub(crate) tax_total: i64,
+    pub(crate) taxes: Vec<TaxComponent>,
+}
+
+impl Portion {
+    fn check<'a>(&'a self, rules: &mut BTreeMap<&'a str, (Rate, TaxMethod)>) -> Result<(), Error> {
+        let mut ids = BTreeSet::new();
+        for tax in &self.taxes {
+            ensure(
+                !tax.id.is_empty()
+                    && ids.insert(tax.id.as_str())
+                    && tax.sequence >= 1
+                    && (0..=self.charged_gross).contains(&tax.base)
+                    && tax.amount >= 0,
+            )?;
+            let rule = (tax.rate, tax.method);
+            if *rules.entry(&tax.id).or_insert(rule) != rule {
+                return Err(Error::ConflictingTaxRule);
+            }
+        }
+        ensure(
+            self.charged_gross >= 0
+                && self.discount >= 0
+                && self.net >= 0
+                && sum(self.taxes.iter().map(|t| t.amount)) == i128::from(self.tax_total)
+                && i128::from(self.charged_gross) - i128::from(self.tax_total)
+                    == i128::from(self.net),
+        )
+    }
+
+    /// Returns the portion key.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].key(), "gross");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the gross charged for this portion after its discount share.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].charged_gross(), 12_000);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn charged_gross(&self) -> i64 {
+        self.charged_gross
+    }
+
+    /// Returns this portion's share of the line discount.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].discount(), 0);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn discount(&self) -> i64 {
+        self.discount
+    }
+
+    /// Returns the charged gross without taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].net(), 10_000);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn net(&self) -> i64 {
+        self.net
+    }
+
+    /// Returns the sum of this portion's taxes.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].tax_total(), 2_000);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn tax_total(&self) -> i64 {
+        self.tax_total
+    }
+
+    /// Returns the taxes on this portion in rule order.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// assert_eq!(order.lines()[0].portions()[0].taxes()[0].id(), "vat_20");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn taxes(&self) -> &[TaxComponent] {
+        &self.taxes
+    }
+}
+
+/// The share of one discount a line received. The amount is in minor units of
+/// the quote currency and always positive on a priced quote.
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let off = Discount { key: "partner-10".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+///
+/// let discount = &order.lines()[0].discounts()[0];
+/// assert_eq!((discount.key(), discount.amount()), ("partner-10", 1_200));
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineDiscount {
+    pub(crate) key: String,
+    pub(crate) amount: i64,
+}
+
+impl LineDiscount {
+    /// Returns the discount key.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let off = Discount { key: "partner-10".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+    /// assert_eq!(order.lines()[0].discounts()[0].key(), "partner-10");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the amount taken off the line.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let off = Discount { key: "partner-10".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
+    /// assert_eq!(order.lines()[0].discounts()[0].amount(), 1_200);
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn amount(&self) -> i64 {
+        self.amount
+    }
+}
+
+fn sum(amounts: impl Iterator<Item = i64>) -> i128 {
+    amounts.map(i128::from).sum()
+}
+
+fn ensure(condition: bool) -> Result<(), Error> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::QuoteInvariant)
+    }
+}
