@@ -1,0 +1,7 @@
+.demo/
+.claude/worktrees/
+.sources/
+target/
+.env
+sources/
+docs/research/

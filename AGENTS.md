@@ -1,0 +1,26 @@
+# Orderable agent guide
+
+`orderable` is a small, framework-agnostic Rust crate (MIT, crates.io) for exact order pricing and pure payment lifecycle state transitions. It modernizes Mike's PHP library neon-orderable without turning into a payments platform. Its first consumer is a tour ticketing platform on Laravel Rust.
+
+## Start here
+
+Read [docs/README.md](docs/README.md) and follow its reading order. The [technical briefing](docs/technical-briefing.md) owns scope and architecture, the [milestone index](docs/milestones/README.md) owns sequence and status, and the [development workflow](docs/development-workflow.md) owns how you take, change and hand back work. Read [docs/STATUS.md](docs/STATUS.md) before starting.
+
+## Rules that apply to every task
+
+- Work from an assigned milestone or brief. Before editing, state the files you own, the public API you add or change and the check that proves it.
+- Stay inside your file ownership. Shared files (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `docs/milestones/README.md`) coordinate through the integrator.
+- The core stays pure: no I/O, no async, no database, HTTP, framework or payment provider code. `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`.
+- Money is `i64` minor units with `i128` intermediate arithmetic. No floats anywhere, including `serde`.
+- Every public item has a doc comment with a compiling example. Every new public item is a semver decision; write a decision record when a change adds public API, wire format or dependencies the contracts don't already describe.
+- Scope changes, new dependencies and crates.io publishes go to Mike. Routine choices inside the contracts are yours.
+- A subagent in its own worktree commits its checked task to its task branch. Everything else waits until Mike asks for a commit.
+- Hand back with the [completion report](docs/development-workflow.md#completion-report).
+
+## Checks
+
+None live yet. Once [milestone 01](docs/milestones/01-crate-foundation-and-core-types.md) scaffolds `Cargo.toml`, run `cargo fmt --check`, `cargo clippy --all-targets --no-default-features -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --no-default-features`, `cargo test --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`.
+
+## Writing
+
+Plain words, sentence case headings, straight quotes, no em dashes. Gitmoji commits with a lowercase plain-language subject, for example `✨ split a discount across tax portions`.

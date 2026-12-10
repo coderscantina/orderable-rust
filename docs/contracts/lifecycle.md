@@ -1,0 +1,137 @@
+# Lifecycle contract
+
+Owns the pure, deterministic state machines in `orderable::lifecycle`: payment `Attempt`, outbound provider `Operation`, and `Cancellation`. Code and tests follow these transition tables.
+
+Nothing in this module performs I/O, touches a database, spawns async work, holds locks or talks to a payment provider. The consumer owns persistence, transactions, unique indexes, idempotency key storage, carts/drafts, seat holds and provider HTTP calls. Every transition has the shape:
+
+```rust
+fn transition(state: &State, event: Event) -> Result<(State, Vec<Effect>), TransitionError>
+```
+
+Consumers apply the state transition inside their own transaction (using conditional updates or row locks) and execute returned `Effect` values outside the transaction (or via their own outbox).
+
+## Shared value types
+
+- **`ExpectedPayment`**: `{ amount: Money, account: String, reference: String }` persisted on the attempt when started.
+- **`VerifiedEvidence`**: `{ amount: Money, account: String, reference: String, provider_tx_id: String, outcome: ProviderOutcome }` built by the consumer only after authenticating and verifying a provider response or webhook.
+- **`ProviderOutcome`**: `Pending`, `RequiresAction`, `Authorized`, `Paid`, `Failed`, `Cancelled`.
+
+Evidence verification rule: whenever an event carries `VerifiedEvidence`, the transition verifies `evidence.amount == expected.amount` (which checks both minor units and currency), `evidence.account == expected.account`, and `evidence.reference == expected.reference`. Any mismatch returns `Err(TransitionError::EvidenceMismatch)` and changes nothing.
+
+## Payment attempt (`orderable::lifecycle::attempt`)
+
+Models one payment attempt for an order or checkout.
+
+### Modes (`AttemptMode`)
+
+- `Immediate`: charges immediately (cards, Sofort, PayPal immediate). Order finalizes on `Paid`.
+- `Authorize`: authorizes first, then settles via one final `Capture` (full or partial) or unwinds via `Void`/expiry.
+- `Invoice`: offline invoice. Order is created unpaid at submission; staff record full or partial settlements.
+- `Free`: zero-amount checkout (`amount == 0`). Starts directly in `Paid`.
+
+### States (`AttemptState`)
+
+- `Pending { mode, expected, settled: Money }` (`settled` tracks invoice settlements; `0` for non-invoice modes)
+- `RequiresAction { mode, expected }`
+- `Unknown { mode, expected }`
+- `Authorized { expected, provider_tx_id: String, claim: Option<AttemptClaim> }` (`AttemptClaim` holds `{ operation_id, kind: ClaimKind }` where `ClaimKind` is `Capture | Void | Cancellation | Expiry`)
+- `Paid { mode, expected, captured: Money, refunded: Money, provider_tx_id: Option<String> }` (`provider_tx_id` is `None` for `Free` and `Invoice`, otherwise the transaction that paid or was captured)
+- `Failed { mode, expected }`
+- `Cancelled { mode, expected }`
+
+`AttemptState::start(mode, expected) -> Result<(AttemptState, Vec<AttemptEffect>), TransitionError>`:
+- `Free` requires `expected.amount.minor() == 0` -> returns `Paid` + `[FinalizeOrder]`.
+- `Invoice` requires `expected.amount.minor() > 0` -> returns `Pending` + `[CreateUnpaidOrder]`.
+- `Immediate` / `Authorize` require `expected.amount.minor() > 0` -> returns `Pending` + `[StartProviderOperation]`.
+
+### Transition table
+
+| From | Event | Guard | To | Effects |
+| --- | --- | --- | --- | --- |
+| `Pending(Invoice)` | `RecordSettlement { amount, reference }` | `amount > 0`, same currency, `settled + amount < expected.amount` | `Pending(Invoice)` with updated `settled` | `[]` |
+| `Pending(Invoice)` | `RecordSettlement { amount, reference }` | `amount > 0`, same currency, `settled + amount == expected.amount` | `Paid { captured: expected.amount, refunded: 0, provider_tx_id: None }` | `[MarkOrderPaid]` |
+| `Pending(Invoice)` | `RecordSettlement { amount, reference }` | `settled + amount > expected.amount` | error `OverSettlement` | none |
+| `Pending(Invoice)` | `CancelInvoice { new_amount_due }` | `new_amount_due == 0` | `Cancelled` | if `settled > 0`: `[RecordManualRefund { amount: settled }]` else `[]` |
+| `Pending(Invoice)` | `CancelInvoice { new_amount_due }` | `0 < new_amount_due < expected.amount`, `settled >= new_amount_due` | `Paid { expected.amount: new_amount_due, captured: settled, refunded: settled - new_amount_due, provider_tx_id: None }` | `[MarkOrderPaid]`, plus `[RecordManualRefund { amount: settled - new_amount_due }]` when `settled > new_amount_due` |
+| `Pending(Invoice)` | `CancelInvoice { new_amount_due }` | `0 < new_amount_due < expected.amount`, `settled < new_amount_due` | `Pending(Invoice)` with `expected.amount = new_amount_due`, `settled` unchanged | `[]` |
+| `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedOutcome(evidence)` | evidence matches `expected`; `Authorized` only allowed for `Authorize` mode | maps `evidence.outcome` to `Pending`, `RequiresAction`, `Authorized { provider_tx_id, claim: None }`, `Paid { captured: expected.amount, refunded: 0, provider_tx_id: Some(..) }`, `Failed`, `Cancelled` | on `Paid`: `[FinalizeOrder]`; on `Authorized`: `[CreateProvisionalOrder]`; on `Failed`/`Cancelled`: `[ReleaseAttempt]` |
+| `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedOutcomeWithoutResources(evidence)` | evidence matches `expected`, outcome is `Paid` or `Authorized` (holds expired and could not be reacquired) | `Cancelled` | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
+| `RequiresAction` | `ConfirmApproval { reference }` | `reference == expected.reference` | `RequiresAction` | `[StartConfirmOperation]` |
+| `Pending`, `RequiresAction` (provider modes) | `SendAmbiguous` | none | `Unknown` | `[ScheduleReconciliation]` |
+| `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedCancel` | consumer verified no provider charge exists | `Cancelled` | `[ReleaseAttempt]` |
+| `Authorized` | `VerifiedOutcome(evidence)` | evidence matches `expected`, outcome `Authorized`, `evidence.provider_tx_id == provider_tx_id` | unchanged (duplicate delivery) | `[]` |
+| `Authorized`, `Paid` | `VerifiedOutcome(evidence)` | evidence matches `expected`, outcome `Paid` or `Authorized`, `evidence.provider_tx_id` differs from the state's `provider_tx_id` | unchanged (second charge) | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
+| `Paid` | `VerifiedOutcome(evidence)` | evidence matches `expected`, outcome `Paid` or `Authorized`, `Some(evidence.provider_tx_id) == provider_tx_id` | unchanged (duplicate or out-of-order delivery) | `[]` |
+| `Authorized { claim: None }` | `AcquireClaim { operation_id, kind }` | none | `Authorized { claim: Some(...) }` | `[]` |
+| `Authorized { claim: Some(c) }` | `CaptureSucceeded { operation_id, captured }` | `c.operation_id == operation_id`, `c.kind == Capture`, `0 < captured <= expected.amount` | `Paid { captured, refunded: 0, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
+| `Authorized { claim: Some(c) }` | `VoidSucceeded { operation_id }` | `c.operation_id == operation_id`, `c.kind` in `{Void, Cancellation, Expiry}` | `Cancelled` | `[UnwindProvisionalOrder]`, or `[]` when `c.kind == Cancellation` (the cancellation already applied the order change) |
+| `Authorized { claim: Some(c) }` | `ExpiryFoundCaptured { captured }` | `c.kind == Expiry`, `0 < captured <= expected.amount` | `Paid { captured, refunded: 0, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
+| `Authorized { claim: Some(c) }` | `ClaimedOperationFailed { operation_id }` | `c.operation_id == operation_id` | `Authorized { claim: None }` if `c.kind != Cancellation`, else keep claim (cancellation claim is never released, retry void under same claim) | `[]` |
+| `Paid` | `RecordRefund { amount }` | `amount > 0`, same currency, `refunded + amount <= captured` | `Paid` with `refunded += amount` | `[]` |
+| `Failed`, `Cancelled` | `VerifiedLatePayment(evidence)` | evidence matches `expected`, outcome is `Paid` or `Authorized` | unchanged (`Failed` or `Cancelled`) | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
+
+Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`. In particular, an `Authorized` outcome in `Immediate` mode is invalid; the consumer sends `VerifiedOutcomeWithoutResources` to void it.
+
+Compensation is idempotent by `provider_tx_id`. `StartCompensationRefund` and `StartCompensationVoid` carry `provider_tx_id` as their idempotency key, and a duplicate webhook re-emits an identical effect. The consumer creates at most one compensation operation per `(provider_tx_id, effect kind)` (unique index) and drops repeats, so a duplicate delivery never starts a second refund, and an authorization followed by a capture of the same transaction still gets refunded.
+
+## Outbound operation (`orderable::lifecycle::operation`)
+
+Models one outbound financial call to a provider or an audited offline entry.
+
+### Kinds (`OperationKind`)
+
+`Payment`, `Authorization`, `Confirm`, `Capture`, `Void`, `CancelAttempt`, `Refund`, `Settlement`.
+
+### States (`OperationState`)
+
+`Queued`, `Sending`, `Pending`, `Succeeded`, `Failed`, `Unknown`.
+
+### Transition table
+
+| From | Event | Guard | To | Effects |
+| --- | --- | --- | --- | --- |
+| `Queued` | `Dispatch` | none | `Sending` | `[PersistBeforeSend]` |
+| `Sending` | `ProviderAccepted` | none | `Pending` | `[]` |
+| `Sending` | `ProviderSucceeded` | none | `Succeeded` | `[]` |
+| `Sending` | `ProviderFailed` | none | `Failed` | `[]` |
+| `Sending` | `TimeoutOrAmbiguous` | none | `Unknown` | `[ScheduleReconciliation]` |
+| `Pending`, `Unknown` | `ReconcileSucceeded` | consumer holds verified provider evidence | `Succeeded` | `[]` |
+| `Pending`, `Unknown` | `ReconcileFailed` | consumer holds verified provider evidence (a lookup finding nothing while the call may still be in flight is not failure evidence) | `Failed` | `[]` |
+| `Unknown` | `OperatorResolved { succeeded }` | audited operator action | `Succeeded` if `succeeded` else `Failed` | `[]` |
+
+`Dispatch` on any state other than `Queued` returns `Err(TransitionError::AlreadyDispatched)`, so a timed-out charge or refund is never blindly resent. Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
+
+## Cancellation (`orderable::lifecycle::cancellation`)
+
+Models the financial side of a full or partial order cancellation. The consumer computes `obligations_total` (the money to void or refund) with `allocate_refund` against the frozen `Quote`, which also enforces quantity limits.
+
+### States (`CancellationState`)
+
+- `Recorded { obligations_total: Money }` (plan recorded, not yet applied)
+- `Applied { obligations_total: Money, obligations_settled: Money }` (business cancellation applied; void or refund operations tracked)
+- `Settled { obligations_total: Money }` (terminal; every financial obligation succeeded)
+
+### Transition table
+
+| From | Event | Guard | To | Effects |
+| --- | --- | --- | --- | --- |
+| `Recorded` | `Apply` | `obligations_total >= 0` | `Settled` if `obligations_total == 0`, else `Applied { obligations_settled: 0 }` | `[ApplyOrderCancellation]`, plus `[QueueObligationOperations]` when `obligations_total > 0` |
+| `Applied` | `ObligationSucceeded { amount }` | `amount > 0`, same currency, `obligations_settled + amount <= obligations_total` | `Settled` if `obligations_settled + amount == obligations_total`, else `Applied` with `obligations_settled += amount` | if `Settled`: `[MarkCancellationSettled]` else `[]` |
+
+Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
+
+Precondition, checked by the consumer in the same transaction before sending `Apply`: no capture operation is `Pending` or `Unknown`, and if the attempt is `Authorized` and the cancellation is full, the consumer holds a `Cancellation` claim on it. A partial cancellation of an `Authorized` attempt captures the kept amount under a `Capture` claim and records the cancellation with `obligations_total == 0` (dropped lines are never charged, so nothing is refunded); its `Apply` emits `ApplyOrderCancellation` and settles immediately. A failed void or refund is visible on its `Operation`; retrying it is a new operation the consumer queues, and the cancellation stays `Applied` until the money settles.
+
+## Safety invariants (tested via proptest and unit tests)
+
+1. A callback or return with mismatched `amount`, `currency`, `account` or `reference` never transitions an `Attempt`.
+2. A timeout or ambiguous send always produces `Unknown`, never `Failed`.
+3. An `Operation` in `Sending`, `Pending`, `Unknown`, `Succeeded` or `Failed` never accepts `Dispatch`.
+4. A verified late payment or authorization on `Failed` or `Cancelled` never transitions to `Paid` or `Authorized`; it emits a compensation refund or void effect.
+5. `Paid.refunded` never exceeds `Paid.captured`.
+6. A claim taken by `Cancellation` on `Authorized` is never released on `ClaimedOperationFailed`.
+7. A duplicate verified outcome with the same `provider_tx_id` never emits a finalize effect twice, and repeated compensation effects for one `provider_tx_id` and outcome are identical.
+
+## Serialization
+
+When `feature = "serde"` is enabled, lifecycle states, events, effects and value types derive `Serialize` and `Deserialize` with snake_case tags and integer minor units for all `Money` fields. `TransitionError` does not. Deserialization does no cross-field validation: lifecycle states are plain enums, and every transition checks the guards it relies on, so a stored state that breaks an invariant fails its next transition instead of producing a wrong one. No floats appear anywhere in serialized output.

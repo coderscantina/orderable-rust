@@ -1,0 +1,310 @@
+# Pricing contract
+
+Owns the exact arithmetic, tax policies, discount rules, quote invariants, refund allocation math, quote diff semantics and `serde` wire format for `orderable`. Code and tests follow this document.
+
+## Money, currency and rates
+
+### Currency
+
+- `code`: exactly three ASCII uppercase letters stored inline as `[u8; 3]` (for example `"EUR"`, `"USD"`, `"JPY"`, `"BHD"`). Lowercase or any other input returns `Err(Error::InvalidCurrency)`; there is no canonicalization.
+- `exponent`: `u8` in `0..=4`. Values above `4` return `Err(Error::InvalidCurrency)`.
+- `Currency` and `Money` are `Copy`.
+- No embedded ISO currency table in v0.1. The consumer supplies `Currency::new("EUR", 2)`.
+
+### Money
+
+- Stored as `minor: i64` paired with `currency: Currency`.
+- Every binary operation (`add`, `sub`, `cmp` helpers) checks `self.currency == other.currency` and returns `Err(Error::CurrencyMismatch)` on mismatch.
+- Arithmetic uses checked `i64` / `i128` operations and returns `Err(Error::Overflow)` on overflow. Never panics, never wraps, never accepts floats.
+
+### Rate
+
+- Represents an exact non-negative decimal fraction (for example `0.2` for 20%, `0.0925` for 9.25%).
+- Stored internally as normalized `(mantissa: u64, scale: u8)` with no trailing fractional zeros (`"0.200"` normalizes to `"0.2"`, `"0.00"` normalizes to `"0"`).
+- The normalized mantissa must be below `10^18` and the scale at most `18` (after the `percent` shift), otherwise `Err(Error::InvalidRate)`. This keeps `base * mantissa` and `10^scale + mantissa` inside `i128` for any `i64` base.
+- Constructors:
+  - `Rate::parse("0.0925")`: exact fraction.
+  - `Rate::percent("9.25")`: shifts decimal two places left (`"9.25"` -> `0.0925`).
+- Input grammar: ASCII digits with optional single `.` followed by one or more ASCII digits (`/^\d+(\.\d+)?$/`). Rejects negative signs (`"-5"`), scientific notation (`"1e3"`), commas (`"0,2"`), leading/trailing whitespace and empty strings with `Err(Error::InvalidRate)`.
+- `Display` formats the normalized decimal string (never scientific notation).
+
+## Exact arithmetic
+
+All intermediate products use `i128` (returning `Err(Error::Overflow)` if an intermediate overflows `i128` or a final result does not fit in `i64`).
+
+### Half-up rounding (away from zero)
+
+For numerator `n: i128` and positive denominator `d: i128`:
+
+- Let `q = n.abs() / d` and `r = n.abs() % d`.
+- If `r * 2 >= d`, round magnitude up to `q + 1`, else `q`.
+- Restore the sign of `n`.
+
+Exact formulas for a base `b: i128` and rate `(m, s)` where `scale_pow = 10_i128.pow(s)`:
+
+- **Percent** (`b * rate`): `round_half_up(b * m, scale_pow)`.
+- **Extract** (`b - b / (1 + rate)` = `b * rate / (1 + rate)`): `round_half_up(b * m, scale_pow + m)`.
+
+Both formulas are exact in integer arithmetic with zero intermediate truncation error.
+
+### Largest-remainder allocation
+
+`allocate(total: i64, weights: &[(String, i64)]) -> Result<Vec<(String, i64)>, Error>`:
+
+- Requires `total >= 0` and every `weight >= 0`.
+- Let `sum = sum(weights)` in `i128`.
+- If `sum == 0`: if `total == 0`, every share is `0`; otherwise return `Err(Error::InvalidAllocation)`.
+- For each entry `(key, weight)`:
+  - `product = (total as i128) * (weight as i128)`
+  - `floor_share = product / sum`
+  - `remainder = product % sum`
+- Let `leftover = total - sum(floor_share)`.
+- Sort indices by `remainder` descending, breaking ties by `key` ascending (byte/lexicographical `Ord` on `&str`, matching `strcmp`).
+- Add `1` minor unit to the first `leftover` entries.
+- Invariant: `sum(shares) == total`, every share `>= 0`, deterministic regardless of input ordering.
+
+## Tax policies
+
+### TaxRule and TaxMethod
+
+- `TaxMethod`:
+  - `Extract`: tax included in gross base (`base * r / (1 + r)`).
+  - `Percent`: tax computed as a percentage of base (`base * r`).
+- `TaxRule`:
+  - `id: String` (non-empty stable identifier, for example `"vat_20"`, `"vat_10"`, `"pis"`). Used to group tax totals across lines; two rules with the same rate and different `id` never merge.
+  - `rate: Rate`.
+  - `method: TaxMethod`.
+  - `label: String` (display metadata only, never used in arithmetic or equality grouping).
+
+### Closed TaxPolicy enum
+
+1. **`Inclusive(TaxRule)`** (`policy = "inclusive"`):
+   - Single portion `"gross"` equal to the line gross.
+   - Applies the rule once to the portion's discounted gross (sequence `1`).
+2. **`OriginalBase(Vec<TaxRule>)`** (`policy = "original_base"`):
+   - Requires non-empty rules.
+   - Single portion `"gross"`.
+   - Each rule applies independently to the same original discounted gross (sequence `1..=n`). Covers Brazil (for example 9.25% + 5% on gross).
+3. **`OrderedRemaining(Vec<TaxRule>)`** (`policy = "ordered_remaining"`):
+   - Requires non-empty rules.
+   - Single portion `"gross"`.
+   - Rules run in order (sequence `1..=n`); each rule's base is `remaining`, and after computing `tax_i`, `remaining -= tax_i`. Covers Georgia (extract VAT, then profit tax on remainder).
+4. **`SplitBases { untaxed: Money, portions: Vec<SplitPortion> }`** (`policy = "split_bases"`):
+   - Each `SplitPortion` has `key: String`, `share: Money` (`>= 0`, same currency), and `rule: TaxRule`.
+   - `untaxed >= 0` in the same currency. Portion keys must be non-empty, unique, and must not equal `"untaxed"`.
+   - At least one of `untaxed > 0` or a portion with `share > 0` is required when line gross `> 0`.
+   - The `share` values plus `untaxed` define a reference price. Any gross amount (unit or line) is split across portion keys (and `"untaxed"` when `untaxed > 0`) via `allocate(gross, weights)`.
+   - The `"untaxed"` portion produces zero tax components. Each named portion applies its `TaxRule` (sequence `1`).
+   - Covers the first consumer's split VAT (multiple VAT shares plus untaxed remainder inside one tour price).
+
+For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(tax_components.amount) > charged_gross`, return `Err(Error::QuoteInvariant)`.
+
+## Line inputs and discounts
+
+### Line
+
+- `key: String`: non-empty, unique within the quote.
+- `quantity: u32`: must be `>= 1`. (Group tours pass `quantity = 1` with the slot price.)
+- `unit_gross: Money`: must be `>= 0`, matching the quote currency.
+- `tax: TaxPolicy`: validated against the quote currency.
+- `discount_base_cap: Option<Money>`: optional per-unit deductible cap (`>= 0`, same currency). When `Some(cap)`, the maximum discountable gross per unit is `min(unit_gross, cap)`, and per line is `min(unit_gross, cap) * quantity`. Caps **both** percent and fixed discounts (see [decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md)).
+
+### Discount
+
+- `key: String`: non-empty, unique within the discounts slice.
+- `kind: DiscountKind`:
+  - `Percent(Rate)`: rate must be `<= 1` (`100%`).
+  - `Fixed(Money)`: amount must be `>= 0`, matching quote currency.
+- `target: DiscountTarget`: `All` or `Lines(Vec<String>)`.
+- `stacks: bool`: when `false`, skips any line that already received a positive discount from an earlier discount in the list. When `true`, applies to remaining eligible value on targeted lines.
+
+### Discount calculation and rounding scope
+
+Discounts are processed in declared order. For each line, track:
+- `remaining_gross`: starts at `unit_gross * quantity`.
+- `remaining_cap`: starts at `min(unit_gross, cap) * quantity` (or `remaining_gross` if uncapped).
+- The line's current eligible value is `eligible = min(remaining_gross, remaining_cap)`.
+
+For each discount:
+
+1. Select lines where `eligible > 0`, targeted by `discount.target`, and (`discount.stacks` or the line has not yet received a positive discount).
+2. Compute discount shares per selected line:
+   - **`DiscountKind::Fixed(amount)`**:
+     - `total_eligible = sum(eligible)` across selected lines.
+     - `applied = min(amount.minor, total_eligible)`.
+     - Allocate `applied` across selected lines weighted by each line's `eligible` via `allocate()`.
+   - **`DiscountKind::Percent(rate)` in `Rounding::PerLine`**:
+     - `total_eligible = sum(eligible)` across selected lines.
+     - `raw_off = round_half_up(total_eligible * m, 10^s)`.
+     - `applied = min(raw_off, total_eligible)`.
+     - Allocate `applied` across selected lines weighted by each line's `eligible` via `allocate()`.
+   - **`DiscountKind::Percent(rate)` in `Rounding::PerUnit`**:
+     - Computed per unit on each selected line so `quantity * discounted_unit_price` matches the displayed per-seat price (first consumer parity).
+     - For a selected line with `quantity = q`:
+       - Spread `eligible` evenly over `q` units: `low = eligible / q`, `high_count = eligible % q` units at `low + 1`, and `q - high_count` units at `low`. (When no prior uneven fixed discount touched the line, `high_count == 0` and every unit has identical eligible base `min(unit_gross, cap)`.)
+       - `unit_off_low = min(round_half_up(low * m, 10^s), low)`
+       - `unit_off_high = min(round_half_up((low + 1) * m, 10^s), low + 1)` (if `high_count > 0`)
+       - `line_off = unit_off_low * (q - high_count) + unit_off_high * high_count`.
+3. For each line with `share > 0`, decrement `remaining_gross -= share`, `remaining_cap -= share`, and record `LineDiscount { key, amount }` (`key` is the discount's key).
+
+### Pre-tax portion allocation and tax rounding
+
+For each line:
+
+1. Compute undiscounted portion gross amounts:
+   - In `Rounding::PerUnit`: split `unit_gross` via `tax.split(unit_gross)`, then multiply each portion by `quantity`.
+   - In `Rounding::PerLine`: split `unit_gross * quantity` via `tax.split(line_gross)`.
+   - Assert `sum(portions) == line_gross`.
+2. Allocate `line_discount_total` across those portions via `allocate(line_discount_total, portions)`.
+3. For each portion, `charged = portion_gross - portion_discount`.
+4. Compute tax components on `charged`:
+   - In `Rounding::PerLine`: apply the policy directly to `charged`.
+   - In `Rounding::PerUnit`: spread `charged` evenly across `quantity` units (`low = charged / q`, `high_count = charged % q` at `low + 1`), compute tax for `low` multiplied by `(q - high_count)` plus tax for `low + 1` multiplied by `high_count`, summing matching components. Only two tax computations ever run regardless of quantity.
+
+## Quote invariants and tax totals
+
+Every `Quote` guarantees on construction and deserialization:
+
+- `schema_version == 1`.
+- `lines` have unique non-empty keys.
+- Every monetary field shares `quote.currency`.
+- For each `Portion`: `charged_gross >= 0`, `discount >= 0`, `tax_total == sum(taxes.amount)`, `net == charged_gross - tax_total >= 0`.
+- For each `QuoteLine`: `quantity >= 1`, `total == sum(portions.charged_gross)`, `discount_total == sum(discounts.amount) == sum(portions.discount)`, `tax_total == sum(portions.tax_total)`, `net == sum(portions.net)`.
+- For `Quote`: `total == sum(lines.total)`, `discount_total == sum(lines.discount_total)`, `tax_total == sum(lines.tax_total)`, `net == sum(lines.net)`.
+- Each `TaxComponent` is `{ id, policy: TaxPolicyKind, rate, base, method, sequence, amount, label }`. `TaxPolicyKind` is the fieldless kind of the line's policy (`Inclusive`, `OriginalBase`, `OrderedRemaining`, `SplitBases`; serialized snake_case).
+- No two components share an `id` with a different `rate` or `method`. `quote()` and `Quote` deserialization return `Err(Error::ConflictingTaxRule)` otherwise.
+- `quote.tax_totals() -> Vec<TaxSummary>` is infallible. It groups all `TaxComponent` entries across all lines and portions by `TaxComponent::id` (sorted by `id`), summing `base` and `amount`, carrying `rate`, `method` and the first `label` in line and portion order. Distinct IDs with identical rates remain separate rows.
+
+## Quote diffing
+
+`diff(previous: &Quote, current: &Quote) -> Vec<QuoteChange>` compares two quotes deterministically and returns a sorted list of structured changes by path:
+
+- `CurrencyChanged { previous, current }`
+- `RoundingChanged { previous, current }`
+- `TotalChanged { previous, current }`
+- `LineAdded { line_key, total }`
+- `LineRemoved { line_key, total }`
+- `LineChanged { line_key, path, previous: Option<i64>, current: Option<i64> }` (covering `quantity`, `total`, `discount.<key>`, `portion.<key>.charged_gross`, `portion.<key>.discount`, `portion.<key>.tax.<id>`). Values are a count for `quantity` and minor units in the quote currency otherwise; `None` means the discount, portion or tax is absent on that side.
+
+An empty `Vec` means no currency, rounding, amount, quantity or discount changed. Labels, rates and tax bases are not compared; use `==` for full equality.
+
+## Refund and partial-capture allocation
+
+`allocate_refund(quote: &Quote, already_refunded: &[RefundLine], request: &[RefundLine]) -> Result<AllocationPlan, Error>` computes exact gross, net and per-tax-id amounts for a full or partial refund by line quantity against a frozen `Quote`. Partial capture by dropped lines uses the same function. `RefundLine` is `{ line_key: String, quantity: u32 }`; `already_refunded` is every line previously refunded or dropped.
+
+- Validation: for a line with quantity `q`, let `K` be the total quantity in `already_refunded` for that line and `k` the requested quantity. Unknown keys, duplicate keys in `request`, and `k == 0` return `Err(Error::InvalidRefund)`. `K + k > q` returns `Err(Error::OverRefund)`.
+- Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded net is `cum(net, K + k) - cum(net, K)` and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion gross is refunded net plus refunded tax. Line and plan totals are sums.
+- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id).
+- Invariant: `cum(a, q) == a` and `cum` never decreases, so every step is non-negative, the result does not depend on how the quantity was split across refunds, and once a line is fully refunded the refunded gross, net and per-tax-id amounts equal the frozen quote to the exact minor unit.
+
+## Serde wire format
+
+Enabled via `feature = "serde"` (off by default). JSON representation of `Quote`:
+
+```json
+{
+  "schema_version": 1,
+  "currency": { "code": "EUR", "exponent": 2 },
+  "rounding": "per_unit",
+  "total": 10800,
+  "net": 9409,
+  "tax_total": 1391,
+  "discount_total": 1200,
+  "lines": [
+    {
+      "key": "tour-1",
+      "quantity": 1,
+      "total": 10800,
+      "net": 9409,
+      "tax_total": 1391,
+      "discount_total": 1200,
+      "discounts": [
+        { "key": "partner-10", "amount": 1200 }
+      ],
+      "portions": [
+        {
+          "key": "standard",
+          "charged_gross": 5400,
+          "discount": 600,
+          "net": 4500,
+          "tax_total": 900,
+          "taxes": [
+            {
+              "id": "vat_20",
+              "policy": "split_bases",
+              "rate": "0.2",
+              "base": 5400,
+              "method": "extract",
+              "sequence": 1,
+              "amount": 900,
+              "label": "20% VAT"
+            }
+          ]
+        },
+        {
+          "key": "reduced",
+          "charged_gross": 5400,
+          "discount": 600,
+          "net": 4909,
+          "tax_total": 491,
+          "taxes": [
+            {
+              "id": "vat_10",
+              "policy": "split_bases",
+              "rate": "0.1",
+              "base": 5400,
+              "method": "extract",
+              "sequence": 1,
+              "amount": 491,
+              "label": "10% VAT"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+Rules:
+- All money fields serialize as plain `i64` minor units (never floats); `currency` appears once on `Quote` (and on standalone `Money` when serialized directly).
+- `Rate` serializes as a normalized decimal string.
+- Deserializing `Quote` validates `schema_version == 1` and re-runs all mathematical invariants, returning a serde error on any tampering or mismatch.
+
+## First consumer parity rules
+
+The first consumer, a tour ticketing platform, prices tours with V1 today. In `Rounding::PerUnit`, `orderable` reproduces these rules cent for cent:
+
+- A tour's gross unit price splits into VAT shares from the tour's configuration plus an untaxed rest (`price - sum(shares)`), modelled as `SplitBases` with extraction.
+- A discounted split base shrinks each portion in proportion to `discounted / full` (the pre-tax portion allocation above).
+- Percent discounts apply per seat. The consumer passes one winning discount: a partner discount replaces vouchers, never both.
+- A per-seat deductible caps the discountable base (`discount_base_cap`), so the line cap is `cap * seats`.
+- Group tours price one unit per slot whatever the seat count (`quantity = 1`).
+- Invoice totals group taxes by tax id across lines (`Quote::tax_totals()`).
+
+Intended differences, excluded from parity (see [decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md)):
+
+- `discount_base_cap` also caps fixed discounts. V1 ignored the cap there.
+- Absolute vouchers are passed as `Fixed` discounts. V1 converted them to a percent (`discount / gross * 100`), which a finite `Rate` can't represent exactly, so results can differ from V1 by a minor unit per line.
+
+## Test vectors
+
+All amounts in EUR minor units (`exponent = 2`).
+
+| Case | Input | Expected |
+| --- | --- | --- |
+| Inclusive 20% | `1 x 10000`, `Inclusive(20% extract)` | `total = 10000`, `tax = 1667`, `net = 8333` |
+| Brazil original base | `1 x 10000`, `OriginalBase([9.25% percent, 5% percent])` | `taxes = [925, 500]`, `net = 8575` |
+| Georgia seeded | `1 x 10000`, `OrderedRemaining([0% extract, 25% percent])` | `taxes = [0, 2500]`, `net = 7500` |
+| Georgia V1 legacy | `1 x 10000`, `OrderedRemaining([10% extract, 25% percent])` | `taxes = [909, 2273]`, `net = 6818` |
+| Split base | `1 x 12000`, `SplitBases(0, [6000 @ 20% extract, 6000 @ 10% extract])` | `taxes = [1000, 545]`, `net = 10455` |
+| Split base, 10% off | Same, `10%` discount | `total = 10800`, portions `5400/600` and `5400/600`, `taxes = [900, 491]`, `net = 9409` |
+| Rounding scope (tax) | `3 x 3`, `20% extract` | `PerUnit`: `tax = 3`; `PerLine`: `tax = 2` |
+| Rounding scope (percent discount) | `3 x 3333`, `10%` off | `PerUnit`: `discount = 999`, `total = 9000`; `PerLine`: `discount = 1000`, `total = 8999` |
+| Tour per seat | `2 x 12100`, `SplitBases(100 untaxed, [6000 @ 20%, 6000 @ 10%])`, `PerUnit` | `standard = 12000 (tax 2000)`, `reduced = 12000 (tax 1090)`, `untaxed = 200` |
+| Deductible cap (percent) | `1 x 12000`, cap `10000`, `20%` off | `discount = 2000`, `total = 10000` |
+| Deductible cap (fixed) | `1 x 12000`, cap `10000`, fixed `11000` off | `discount = 10000`, `total = 2000` (capped, fixing V1 bug) |
+| Stacking + clipping | `a = 10000`, `b = 5000`, `PerLine`; `[fixed 3000 all, 10% a non-stack, 10% all stack, fixed 999999 b stack]` | `a` discounts `[2000, 800]` total `7200`; `b` discounts `[1000, 400, 3600]` total `0`; quote `7200` |
+| Deterministic tie break | `c = 500`, `b = 500`, `a = 500`, fixed `2` off | `c = 0`, `b = 1`, `a = 1` (smaller key wins regardless of input order) |
+| Per-unit uneven split | `3 x 1000` at `20% extract`, fixed `1` off, `PerUnit` | `charged = 2999`, `discount = 1`, `tax = 501` (units `999, 1000, 1000` each round to `167`) |
+| Same-rate distinct IDs | `1 x 10000` (`id = "vat_a"`, 20%) + `1 x 10000` (`id = "vat_b"`, 20%) | `tax_totals()` returns two distinct rows, never merged |
