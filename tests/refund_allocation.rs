@@ -114,6 +114,25 @@ fn rounding_carries_across_steps_without_drift() {
 }
 
 #[test]
+fn even_splits_refund_even_gross() {
+    // Three 100.00 seats at 20% VAT: tax rounds per seat to 16.67, so the
+    // portion holds 300.00 gross, 50.01 tax and 249.99 net.
+    let seats = Line {
+        key: "seats".into(),
+        quantity: 3,
+        unit_gross: money(10_000),
+        tax: TaxPolicy::Inclusive(rule("vat_20", "20", TaxMethod::Extract)),
+        discount_base_cap: None,
+    };
+    let quote = quote(eur(), Rounding::PerUnit, &[seats], &[]).unwrap();
+    let plan = allocate_refund(&quote, &[], &[refund("seats", 1)]).unwrap();
+    assert_eq!(
+        (plan.gross(), plan.tax_total(), plan.net()),
+        (money(10_000), money(1_667), money(8_333))
+    );
+}
+
+#[test]
 fn invalid_requests_are_rejected() {
     let quote = tour();
     let invalid = [

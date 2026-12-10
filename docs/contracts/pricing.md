@@ -262,7 +262,7 @@ Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant na
 `allocate_refund(quote: &Quote, already_refunded: &[RefundLine], request: &[RefundLine]) -> Result<AllocationPlan, Error>` computes exact gross, net and per-tax-id amounts for a full or partial refund by line quantity against a frozen `Quote`. Partial capture by dropped lines uses the same function. `RefundLine` is `{ line_key: String, quantity: u32 }`; `already_refunded` is every line previously refunded or dropped.
 
 - Validation: for a line with quantity `q`, let `K` be the total quantity in `already_refunded` for that line and `k` the requested quantity. Unknown keys, duplicate keys in `request`, and `k == 0` return `Err(Error::InvalidRefund)`. `K + k > q` returns `Err(Error::OverRefund)`.
-- Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded net is `cum(net, K + k) - cum(net, K)` and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion gross is refunded net plus refunded tax. Line and plan totals are sums.
+- Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded gross is `cum(charged_gross, K + k) - cum(charged_gross, K)` (the portion's gross after discount, what was paid) and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion net is refunded gross minus refunded tax. Line and plan totals are sums. An even split refunds even amounts: one of three 100.00 seats refunds exactly 100.00 gross.
 - `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id). Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[(String, Money)]`. Every amount in the plan and on `RefundedLine` is `Money` in the quote currency, since the plan carries no currency of its own.
 - Input handling:
   - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History that already exceeds any line's quantity returns `OverRefund`, whether or not that line is requested.
@@ -270,7 +270,7 @@ Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant na
   - `RefundedLine`s follow quote line order, not request order.
   - `tax_totals` lists every tax id that appears on a refunded line, including ids whose step amount is `0`.
 - `RefundLine`, `RefundedLine` and `AllocationPlan` have no serde derives.
-- Invariant: `cum(a, q) == a` and `cum` never decreases, so every step is non-negative, the result does not depend on how the quantity was split across refunds, and once a line is fully refunded the refunded gross, net and per-tax-id amounts equal the frozen quote to the exact minor unit.
+- Invariant: `cum(a, q) == a` and `cum` never decreases, so every gross and tax step is non-negative, the result does not depend on how the quantity was split across refunds, and once a line is fully refunded the refunded gross, net and per-tax-id amounts equal the frozen quote to the exact minor unit. Net is derived, so a step's net can only go below zero when a portion's taxes round up past its gross by a minor unit, which needs taxes close to the whole portion gross.
 
 ## Serde wire format
 

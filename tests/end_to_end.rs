@@ -231,7 +231,7 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
         line_key: "tour-adult".into(),
         quantity,
     };
-    // Each frozen portion net and tax amount refunds a third, rounded half
+    // Each frozen portion gross and tax amount refunds a third, rounded half
     // up, so one seat returns 100.01 and the last two return 199.99.
     let plan = allocate_refund(&order, &[], &[seat(1)]).unwrap();
     assert_eq!(amounts(&plan), (10_001, 8_928, 1_073));

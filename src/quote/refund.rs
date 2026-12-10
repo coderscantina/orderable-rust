@@ -243,11 +243,13 @@ impl AllocationPlan {
 ///
 /// `already_refunded` lists every quantity refunded or dropped before, in any
 /// split; `request` is this step. For a line of quantity `q` with `K` units
-/// already refunded and `k` requested, each frozen portion net and tax amount
-/// `a` refunds `round_half_up(a * (K + k), q) - round_half_up(a * K, q)`.
-/// Steps are never negative, do not depend on how earlier refunds were split,
-/// and once a line is fully refunded they add up to its frozen amounts to the
-/// minor unit.
+/// already refunded and `k` requested, each frozen portion charged gross and
+/// tax amount `a` refunds `round_half_up(a * (K + k), q) - round_half_up(a * K, q)`,
+/// and the net is the refunded gross minus the refunded taxes. An even split
+/// refunds even amounts: one of three 100.00 seats refunds exactly 100.00.
+/// Gross and tax steps are never negative, do not depend on how earlier
+/// refunds were split, and once a line is fully refunded they add up to its
+/// frozen amounts to the minor unit.
 ///
 /// Returns [`Error::InvalidRefund`] for an unknown line key in either list, a
 /// line repeated in `request` or a requested quantity of zero, and
@@ -319,9 +321,9 @@ pub fn allocate_refund(
             to_i64(cumulative(after)? - cumulative(before)?)
         };
 
-        let (mut net, mut tax_total) = (0, 0);
+        let (mut gross, mut tax_total) = (0, 0);
         for portion in &line.portions {
-            net = sum_minor([net, step(portion.net)?])?;
+            gross = sum_minor([gross, step(portion.charged_gross)?])?;
             for tax in &portion.taxes {
                 let amount = step(tax.amount)?;
                 tax_total = sum_minor([tax_total, amount])?;
@@ -332,17 +334,17 @@ pub fn allocate_refund(
         lines.push(RefundedLine {
             line_key: line.key.clone(),
             quantity,
-            gross: Money::new(sum_minor([net, tax_total])?, currency),
-            net: Money::new(net, currency),
+            gross: Money::new(gross, currency),
+            net: Money::new(gross - tax_total, currency),
             tax_total: Money::new(tax_total, currency),
         });
     }
 
-    let net = sum_minor(lines.iter().map(|line| line.net.minor()))?;
+    let gross = sum_minor(lines.iter().map(|line| line.gross.minor()))?;
     let tax_total = sum_minor(lines.iter().map(|line| line.tax_total.minor()))?;
     Ok(AllocationPlan {
-        gross: Money::new(sum_minor([net, tax_total])?, currency),
-        net: Money::new(net, currency),
+        gross: Money::new(gross, currency),
+        net: Money::new(gross - tax_total, currency),
         tax_total: Money::new(tax_total, currency),
         tax_totals: tax_totals
             .into_iter()
