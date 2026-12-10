@@ -141,6 +141,11 @@ fn invalid_requests_are_rejected() {
         ),
         Err(Error::OverRefund)
     );
+    assert_eq!(
+        allocate_refund(&quote, &[refund("tour", 3)], &[]),
+        Err(Error::OverRefund),
+        "history beyond the quantity of an unrequested line"
+    );
 }
 
 #[test]

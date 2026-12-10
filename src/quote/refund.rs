@@ -1,7 +1,7 @@
 //! Refund and partial-capture allocation by line quantity against a frozen
 //! quote.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::{Quote, sum_minor};
 use crate::math::{round_half_up, to_i64};
@@ -251,7 +251,7 @@ impl AllocationPlan {
 ///
 /// Returns [`Error::InvalidRefund`] for an unknown line key in either list, a
 /// line repeated in `request` or a requested quantity of zero, and
-/// [`Error::OverRefund`] when `K + k` exceeds the line quantity.
+/// [`Error::OverRefund`] when `K` or `K + k` exceeds the line quantity.
 ///
 /// ```
 /// use orderable::*;
@@ -274,20 +274,27 @@ pub fn allocate_refund(
     already_refunded: &[RefundLine],
     request: &[RefundLine],
 ) -> Result<AllocationPlan, Error> {
-    let keys: BTreeSet<&str> = quote.lines.iter().map(|line| line.key.as_str()).collect();
+    let quantities: BTreeMap<&str, u32> = quote
+        .lines
+        .iter()
+        .map(|line| (line.key.as_str(), line.quantity))
+        .collect();
 
     let mut refunded: BTreeMap<&str, u64> = BTreeMap::new();
     for entry in already_refunded {
-        if !keys.contains(entry.line_key.as_str()) {
+        let Some(&quantity) = quantities.get(entry.line_key.as_str()) else {
             return Err(Error::InvalidRefund);
-        }
+        };
         let units = refunded.entry(&entry.line_key).or_default();
         *units = units.saturating_add(u64::from(entry.quantity));
+        if *units > u64::from(quantity) {
+            return Err(Error::OverRefund);
+        }
     }
     let mut requested: BTreeMap<&str, u32> = BTreeMap::new();
     for entry in request {
         if entry.quantity == 0
-            || !keys.contains(entry.line_key.as_str())
+            || !quantities.contains_key(entry.line_key.as_str())
             || requested.insert(&entry.line_key, entry.quantity).is_some()
         {
             return Err(Error::InvalidRefund);

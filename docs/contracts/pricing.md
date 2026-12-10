@@ -56,7 +56,7 @@ Owns the exact arithmetic, tax policies, discount rules, quote invariants, refun
 | `DuplicateDiscountKey` | Two discounts share a key. |
 | `QuoteInvariant` | A quote breaks an invariant, for example taxes above a portion's charged gross. |
 | `InvalidRefund` | A refund request or history names an unknown line, a request repeats a line, or a request asks for quantity `0`. |
-| `OverRefund` | A request asks for more than the line's remaining quantity. |
+| `OverRefund` | A request asks for more than the line's remaining quantity, or the history already exceeds a line's quantity. |
 
 `quote()` validates every line (in order) before any discount, and reports the first failure.
 
@@ -257,7 +257,7 @@ Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant na
 - Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded net is `cum(net, K + k) - cum(net, K)` and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion gross is refunded net plus refunded tax. Line and plan totals are sums.
 - `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id). Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[(String, Money)]`. Every amount in the plan and on `RefundedLine` is `Money` in the quote currency, since the plan carries no currency of its own.
 - Input handling:
-  - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History is only checked against a line's quantity when that line is requested (`OverRefund`).
+  - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History that already exceeds any line's quantity returns `OverRefund`, whether or not that line is requested.
   - An empty `request` returns a plan with no lines, zero totals and empty `tax_totals`.
   - `RefundedLine`s follow quote line order, not request order.
   - `tax_totals` lists every tax id that appears on a refunded line, including ids whose step amount is `0`.
