@@ -14,6 +14,8 @@ use crate::{Currency, Error, Money, Rate, TaxPolicy};
 /// assert_ne!(Rounding::PerUnit, Rounding::PerLine);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum Rounding {
     /// Round per unit, so `quantity * unit price` matches the displayed unit
     /// price. `3 x 33.33` at 10% off is `9.99` off.

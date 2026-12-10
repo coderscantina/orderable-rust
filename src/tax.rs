@@ -22,6 +22,8 @@ const UNTAXED: &str = "untaxed";
 /// assert_ne!(TaxMethod::Extract, TaxMethod::Percent);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum TaxMethod {
     /// The tax is included in a gross base: `base * rate / (1 + rate)`.
     Extract,
@@ -140,6 +142,8 @@ pub enum TaxPolicy {
 /// assert_ne!(TaxPolicyKind::Inclusive, TaxPolicyKind::SplitBases);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum TaxPolicyKind {
     /// [`TaxPolicy::Inclusive`].
     Inclusive,
@@ -336,6 +340,8 @@ fn validate_rules(rules: &[TaxRule]) -> Result<(), Error> {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct TaxComponent {
     pub(crate) id: String,
     pub(crate) policy: TaxPolicyKind,
@@ -497,6 +503,8 @@ impl TaxComponent {
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct TaxSummary {
     pub(crate) id: String,
     pub(crate) rate: Rate,
