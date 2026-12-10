@@ -4,9 +4,19 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Exact order pricing and pure payment lifecycle state machines"
+description = "Exact integer order pricing with tax policies, discounts and refunds, plus pure payment lifecycle state machines"
+documentation = "https://docs.rs/orderable"
+readme = "README.md"
 keywords = ["pricing", "tax", "money", "payments", "checkout"]
 categories = ["finance"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/Cargo.toml",
+]
 
 [features]
 serde = ["dep:serde"]

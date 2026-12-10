@@ -9,9 +9,17 @@ use crate::{Currency, Error, Money, Rate, TaxPolicy};
 /// Where percent discounts and taxes round.
 ///
 /// ```
-/// use orderable::Rounding;
+/// use orderable::*;
 ///
-/// assert_ne!(Rounding::PerUnit, Rounding::PerLine);
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(3_333, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let off = Discount { key: "promo".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
+///
+/// let discount = |rounding| quote(eur, rounding, &[line.clone()], &[off.clone()]).map(|q| q.discount_total());
+/// assert_eq!(discount(Rounding::PerUnit)?, 999);
+/// assert_eq!(discount(Rounding::PerLine)?, 1_000);
+/// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
