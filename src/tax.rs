@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::slice;
 
-use crate::math::{allocate, apply_percent, extract_tax, to_i64};
+use crate::math::{allocate, apply_percent, extract_tax, fraction_tax, to_i64};
 use crate::pricing::non_negative;
 use crate::{Currency, Error, Money, Rate};
 
@@ -45,6 +45,11 @@ impl TaxMethod {
             Self::Extract => extract_tax(base, rate),
             Self::Percent => apply_percent(base, rate),
         }
+    }
+
+    /// Applies the rate to the exact base `share * paid / unit`.
+    fn apply_fraction(self, share: i64, paid: i64, unit: i64, rate: Rate) -> Result<i64, Error> {
+        fraction_tax(share, paid, unit, rate, self == Self::Extract)
     }
 }
 
@@ -267,40 +272,79 @@ impl TaxPolicy {
         charged: i64,
         units: u32,
     ) -> Result<Vec<TaxComponent>, Error> {
-        let units = i64::from(units);
-        let (low, high_count) = (charged / units, charged % units);
-        let low_taxes = self.unit_taxes(rules, low)?;
-        // high_count > 0 means low < charged, so low + 1 cannot overflow.
-        let high_taxes = if high_count > 0 {
-            self.unit_taxes(rules, low + 1)?
+        let seats = Seats::new(charged, units);
+        let low = self.unit_taxes(rules, seats.low)?;
+        // A high unit exists only when low < charged, so low + 1 cannot overflow.
+        let high = if seats.high_count > 0 {
+            self.unit_taxes(rules, seats.low + 1)?
         } else {
-            low_taxes.clone()
+            low.clone()
         };
-        let combine = |low: i64, high: i64| {
-            to_i64(
-                i128::from(low) * i128::from(units - high_count)
-                    + i128::from(high) * i128::from(high_count),
-            )
-        };
-
-        let policy = self.kind();
         rules
             .iter()
-            .zip(low_taxes.into_iter().zip(high_taxes))
+            .zip(low.into_iter().zip(high))
             .zip(1u32..)
             .map(|((rule, (low, high)), sequence)| {
-                Ok(TaxComponent {
-                    id: rule.id.clone(),
-                    policy,
-                    rate: rule.rate,
-                    base: combine(low.0, high.0)?,
-                    method: rule.method,
+                Ok(self.component(
+                    rule,
                     sequence,
-                    amount: combine(low.1, high.1)?,
-                    label: rule.label.clone(),
-                })
+                    seats.combine(low.0, high.0)?,
+                    seats.combine(low.1, high.1)?,
+                ))
             })
             .collect()
+    }
+
+    /// Taxes one [`TaxPolicy::SplitBases`] portion per unit. `share` is the
+    /// portion's share of `unit_gross` and the line `discount` spreads evenly
+    /// over `units`. Each unit's base is the exact fraction
+    /// `share * (unit_gross - unit_discount) / unit_gross`, rounded once per
+    /// unit, so only two tax computations run whatever the unit count. The
+    /// reported base is the portion's whole-unit `charged` gross.
+    pub(crate) fn split_components(
+        &self,
+        rules: &[TaxRule],
+        share: i64,
+        unit_gross: i64,
+        discount: i64,
+        units: u32,
+        charged: i64,
+    ) -> Result<Vec<TaxComponent>, Error> {
+        let seats = Seats::new(discount, units);
+        rules
+            .iter()
+            .zip(1u32..)
+            .map(|(rule, sequence)| {
+                let tax = |unit_discount: i64| {
+                    rule.method.apply_fraction(
+                        share,
+                        unit_gross - unit_discount,
+                        unit_gross,
+                        rule.rate,
+                    )
+                };
+                let low = tax(seats.low)?;
+                let high = if seats.high_count > 0 {
+                    tax(seats.low + 1)?
+                } else {
+                    low
+                };
+                Ok(self.component(rule, sequence, charged, seats.combine(low, high)?))
+            })
+            .collect()
+    }
+
+    fn component(&self, rule: &TaxRule, sequence: u32, base: i64, amount: i64) -> TaxComponent {
+        TaxComponent {
+            id: rule.id.clone(),
+            policy: self.kind(),
+            rate: rule.rate,
+            base,
+            method: rule.method,
+            sequence,
+            amount,
+            label: rule.label.clone(),
+        }
     }
 
     /// Returns `(base, amount)` per rule for one unit of `base`.
@@ -316,6 +360,33 @@ impl TaxPolicy {
                 Ok((rule_base, amount))
             })
             .collect()
+    }
+}
+
+/// A non-negative amount spread evenly over units: `high_count` units carry
+/// `low + 1` and the rest `low`.
+struct Seats {
+    units: i64,
+    low: i64,
+    high_count: i64,
+}
+
+impl Seats {
+    fn new(amount: i64, units: u32) -> Self {
+        let units = i64::from(units);
+        Self {
+            units,
+            low: amount / units,
+            high_count: amount % units,
+        }
+    }
+
+    /// Sums a per-unit value for the low and the high units.
+    fn combine(&self, low: i64, high: i64) -> Result<i64, Error> {
+        to_i64(
+            i128::from(low) * i128::from(self.units - self.high_count)
+                + i128::from(high) * i128::from(self.high_count),
+        )
     }
 }
 

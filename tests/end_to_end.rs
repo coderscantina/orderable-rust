@@ -121,8 +121,9 @@ fn split_base_tour_with_capped_partner_discount() {
         ]
     );
 
-    // Taxes round per seat. 125.00 over three seats is 41.67, 41.67 and
-    // 41.66: at 20% that extracts 6.95, 6.95 and 6.94, at 10% 3.79 each.
+    // Taxes round per seat on the exact share of the seat price. Each seat
+    // pays 100.00 of 120.00, so a 50.00 share carries 41.666...: at 20% that
+    // extracts 6.94 per seat, at 10% 3.79.
     let taxes: Vec<_> = order
         .tax_totals()
         .iter()
@@ -132,7 +133,7 @@ fn split_base_tour_with_capped_partner_discount() {
         taxes,
         [
             ("vat_10".to_owned(), 12_500, 1_137),
-            ("vat_20".to_owned(), 12_500, 2_084),
+            ("vat_20".to_owned(), 12_500, 2_082),
         ]
     );
 }
@@ -233,12 +234,12 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
     // Each frozen portion net and tax amount refunds a third, rounded half
     // up, so one seat returns 100.01 and the last two return 199.99.
     let plan = allocate_refund(&order, &[], &[seat(1)]).unwrap();
-    assert_eq!(amounts(&plan), (10_001, 8_927, 1_074));
+    assert_eq!(amounts(&plan), (10_001, 8_928, 1_073));
     assert_eq!(
         plan.tax_totals(),
         [
             ("vat_10".to_owned(), money(379)),
-            ("vat_20".to_owned(), money(695)),
+            ("vat_20".to_owned(), money(694)),
         ]
     );
 
@@ -285,8 +286,8 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
         amounts(&rest),
         (
             order.total() - 10_001,
-            order.net() - 8_927,
-            order.tax_total() - 1_074
+            order.net() - 8_928,
+            order.tax_total() - 1_073
         )
     );
     assert_eq!(

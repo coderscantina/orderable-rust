@@ -45,6 +45,37 @@ pub(crate) fn extract_tax(base: i64, rate: Rate) -> Result<i64, Error> {
     )?)
 }
 
+/// Tax on the exact fraction `share * paid / unit` of a price, rounded half up
+/// once: `share * paid * mantissa / (unit * (10^scale + extra))`, where `extra`
+/// is the mantissa when extracting and `0` for a percent. Requires
+/// `0 <= share <= unit` and `0 <= paid <= unit`; a zero `unit` gives `0`.
+pub(crate) fn fraction_tax(
+    share: i64,
+    paid: i64,
+    unit: i64,
+    rate: Rate,
+    extract: bool,
+) -> Result<i64, Error> {
+    if unit == 0 {
+        return Ok(0);
+    }
+    let mantissa = i128::from(rate.mantissa());
+    let scale_pow = 10i128.pow(u32::from(rate.scale()));
+    let den = if extract {
+        scale_pow + mantissa
+    } else {
+        scale_pow
+    };
+    let unit = i128::from(unit);
+    // share * paid / unit = whole + rest / unit, and whole * mantissa / den =
+    // q + r / den, so the result is q + (r * unit + rest * mantissa) / (unit * den).
+    // Every intermediate stays below 2^126.
+    let product = i128::from(share) * i128::from(paid);
+    let (whole, rest) = (product / unit, product % unit);
+    let (q, r) = (whole * mantissa / den, whole * mantissa % den);
+    to_i64(q + round_half_up(r * unit + rest * mantissa, unit * den)?)
+}
+
 /// Returns `base * mantissa` and `10^scale`. Both fit in `i128` because
 /// `|base| < 2^63`, `mantissa < 10^18` and `scale <= 18`.
 fn scaled(base: i64, rate: Rate) -> (i128, i128) {
@@ -134,6 +165,39 @@ mod tests {
         assert_eq!(extract_tax(9, rate("0.2")), Ok(2));
         assert_eq!(apply_percent(-15, rate("0.1")), Ok(-2));
         assert_eq!(extract_tax(i64::MAX, rate("0")), Ok(0));
+    }
+
+    #[test]
+    fn fraction_tax_rounds_the_exact_fraction_once() {
+        // 6000 of 12000 at 10800 paid is 5400, taxed exactly.
+        assert_eq!(
+            fraction_tax(6_000, 10_800, 12_000, rate("0.2"), true),
+            Ok(900)
+        );
+        assert_eq!(
+            fraction_tax(6_000, 10_800, 12_000, rate("0.1"), true),
+            Ok(491)
+        );
+        // 3333 of 10000 at 8000 paid is 2666.4, extracted at 20% is 444.4.
+        assert_eq!(
+            fraction_tax(3_333, 8_000, 10_000, rate("0.2"), true),
+            Ok(444)
+        );
+        assert_eq!(
+            fraction_tax(3_333, 8_000, 10_000, rate("0.25"), false),
+            Ok(667)
+        );
+        assert_eq!(fraction_tax(0, 0, 0, rate("0.2"), true), Ok(0));
+        assert_eq!(
+            fraction_tax(
+                i64::MAX,
+                i64::MAX,
+                i64::MAX,
+                rate("0.999999999999999999"),
+                false
+            ),
+            Ok(i64::MAX - 9)
+        );
     }
 
     #[test]

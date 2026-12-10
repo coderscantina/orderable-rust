@@ -79,6 +79,12 @@ Exact formulas for a base `b: i128` and rate `(m, s)` where `scale_pow = 10_i128
 
 Both formulas are exact in integer arithmetic with zero intermediate truncation error.
 
+A fractional base `b = share * paid / unit` (used by split-base taxes, see [Pre-tax portion allocation and tax rounding](#pre-tax-portion-allocation-and-tax-rounding)) rounds once, never twice:
+
+- **Percent**: `round_half_up(share * paid * m, unit * scale_pow)`.
+- **Extract**: `round_half_up(share * paid * m, unit * (scale_pow + m))`.
+- A zero `unit` gives `0`. The engine evaluates these without overflow for any `i64` inputs by first splitting `share * paid` by `unit` and the whole part times `m` by the denominator.
+
 ### Largest-remainder allocation
 
 Crate-internal `allocate<K: Ord>(total: i64, weights: &[(K, i64)]) -> Result<Vec<i64>, Error>`, returning one share per weight in input order (the engine passes `&str` keys):
@@ -133,9 +139,9 @@ Crate-internal `allocate<K: Ord>(total: i64, weights: &[(K, i64)]) -> Result<Vec
 
 Every `TaxRule::id` must be non-empty, and one policy's rule list must not repeat an id (`OriginalBase([vat, vat])` would double one tax base in `tax_totals()`). Both return `Err(Error::InvalidTaxPolicy)`. Across lines, the same id may repeat as long as its rate and method agree.
 
-`TaxPolicy::kind() -> TaxPolicyKind` returns the fieldless kind. `TaxComponent::base` is the summed base the rule was applied to across all units of the portion (in `Rounding::PerUnit`, the per-unit bases times their unit counts).
+`TaxPolicy::kind() -> TaxPolicyKind` returns the fieldless kind. `TaxComponent::base` is the summed base the rule was applied to across all units of the portion (in `Rounding::PerUnit`, the per-unit bases times their unit counts). A `SplitBases` portion in `Rounding::PerUnit` reports its `charged_gross` as the base, since its per-seat bases are fractions.
 
-For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(tax_components.amount) > charged_gross`, return `Err(Error::QuoteInvariant)`.
+For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(tax_components.amount) > charged_gross`, return `Err(Error::QuoteInvariant)`. For an extracting `SplitBases` portion this is only reachable with rates far above 100%, where the per-seat taxes of the exact fractional bases can round past the whole-cent `charged_gross`.
 
 ## Line inputs and discounts
 
@@ -201,7 +207,8 @@ For each line:
 3. For each portion, `charged = portion_gross - portion_discount`.
 4. Compute tax components on `charged`:
    - In `Rounding::PerLine`: apply the policy directly to `charged`.
-   - In `Rounding::PerUnit`: spread `charged` evenly across `quantity` units (`low = charged / q`, `high_count = charged % q` at `low + 1`), compute tax for `low` multiplied by `(q - high_count)` plus tax for `low + 1` multiplied by `high_count`, summing matching components. Only two tax computations ever run regardless of quantity.
+   - In `Rounding::PerUnit`, every policy except `SplitBases`: spread `charged` evenly across `quantity` units (`low = charged / q`, `high_count = charged % q` at `low + 1`), compute tax for `low` multiplied by `(q - high_count)` plus tax for `low + 1` multiplied by `high_count`, summing matching components. Only two tax computations ever run regardless of quantity.
+   - In `Rounding::PerUnit` with `SplitBases`: each unit's tax comes from the exact fraction of the discounted unit price that the portion holds, not from the whole-cent `charged`. With `u = unit_gross`, `s` the portion's share of `u` from step 1 (before multiplying by `quantity`) and the line discount `D` spread over seats (`low = D / q`, `high_count = D % q` seats at `low + 1`), a seat with discount `d` has the base `s * (u - d) / u`, rounded once per seat with the fractional formulas in [Exact arithmetic](#exact-arithmetic). The portion's tax is the low seat's tax times `(q - high_count)` plus the high seat's tax times `high_count`, so two computations run per rule whatever the quantity. `charged_gross` and `discount` stay the whole-cent values from steps 2 and 3, and the component `base` is `charged_gross`. This matches V1, which scales each tax source by `discounted / full` (decision 0004).
 
 ## Quote invariants and tax totals
 
@@ -347,7 +354,7 @@ Rules:
 The first consumer, a tour ticketing platform, prices tours with V1 today. In `Rounding::PerUnit`, `orderable` reproduces these rules cent for cent:
 
 - A tour's gross unit price splits into VAT shares from the tour's configuration plus an untaxed rest (`price - sum(shares)`), modelled as `SplitBases` with extraction.
-- A discounted split base shrinks each portion in proportion to `discounted / full` (the pre-tax portion allocation above).
+- A discounted split base shrinks each portion in proportion to `discounted / full`. Portion gross and discount are whole cents (the pre-tax portion allocation above); each seat's tax comes from the exact fraction `share * discounted_seat / full_seat`, rounded once per seat, as V1 does.
 - Percent discounts apply per seat. The consumer passes one winning discount: a partner discount replaces vouchers, never both.
 - A per-seat deductible caps the discountable base (`discount_base_cap`), so the line cap is `cap * seats`.
 - Group tours price one unit per slot whatever the seat count (`quantity = 1`).

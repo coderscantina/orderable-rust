@@ -23,6 +23,7 @@ Three discount rules differed between the first consumer's V1 shop and V2:
   - In `Rounding::PerUnit`, percent discounts round per unit (exact first consumer parity).
   - In `Rounding::PerLine`, percent discounts round once on the eligible total across targeted lines and allocate by largest remainder with smaller-key ties (V2 rule).
 - All line discounts are allocated proportionally across tax portions by largest remainder before tax is calculated.
+- `SplitBases` taxes in `Rounding::PerUnit` follow V1 (rule B): each portion keeps its whole-cent `charged_gross` and `discount`, and each seat's tax comes from the exact fraction `share * discounted_seat / full_seat` of the seat price, rounded half up once per seat, in integers. This settles the two one-cent rows `capped_percent_two_ticket_types` and `first_applicable_voucher_wins`, which now equal V1. Taxing the whole-cent portion gross instead moved one cent of tax on those rows. Added by Mike on 2026-12-11.
 - Absolute vouchers are passed as `Fixed` discounts, not converted to a percent as V1 did (`discount / gross * 100` is usually not a finite decimal). Results can differ from V1 by a minor unit per line; this is an intended difference excluded from parity. Added by Mike on 2026-12-10.
 
 ## Rejected alternatives
@@ -30,11 +31,14 @@ Three discount rules differed between the first consumer's V1 shop and V2:
 - **Always round percent discounts on the total (V2 rule)**: rejected because it breaks cent-for-cent parity with the shop's per-seat partner pricing on invoices.
 - **No `stacks` flag (always stack all passed discounts)**: rejected because opt-in stacking lets crates.io consumers apply a line-specific promo and a cart-wide non-stacking promo without manually pre-computing excluded line lists.
 - **Single discount per quote**: rejected as overly restrictive for general crates.io users.
+- **Tax the whole-cent split-base portion gross per seat**: rejected because it differs from V1 by a cent of tax whenever the discounted portion is not a whole number of cents per seat, while the exact fraction matches V1 in integers.
+- **Split the line discount per seat, then over portions (rule A)**: rejected because it changes portion gross and discount amounts and matched no more V1 parity rows than taxing the whole-cent portion gross.
 - **Cap only percent discounts (matching V1)**: rejected because ignoring `deductible` on fixed discounts was an unintentional V1 bug that would discount third-party entrance fees.
 
 ## Consequences
 
-- `Rounding::PerUnit` gives the first consumer exact cent-for-cent parity on both per-seat percent discounts and per-seat split-base VAT extraction.
+- `Rounding::PerUnit` gives the first consumer exact cent-for-cent parity on both per-seat percent discounts and per-seat split-base VAT extraction, including discounted split bases.
+- A split-base portion's tax is no longer a function of its `charged_gross` alone; its tax component reports `charged_gross` as the base.
 - Fixed discounts and percent discounts obey the exact same deductible cap invariant.
 - Both V1 and V2 rounding behaviors are first-class, documented and tested.
 

@@ -400,9 +400,8 @@ fn capped_percent() {
     );
 }
 
-/// V1 rounds tax per seat from a float-scaled source; the contract splits the
-/// line discount over portions in whole cents, then taxes per seat. That moves
-/// one cent of the adult entrance tax.
+/// Split-base tax per seat comes from the exact share of the discounted seat
+/// price, as in V1, not from the whole-cent portion gross.
 #[test]
 fn capped_percent_two_ticket_types() {
     let entrance = |share| ("entrance", share, vat("tax_5", "13"));
@@ -428,26 +427,21 @@ fn capped_percent_two_ticket_types() {
         &[percent_off("partner", "12.5")],
         Priced {
             total: 20_800,
-            // Pending decision: V1 gives 18551, contract gives 18550
-            net: 18_550,
-            // Pending decision: V1 gives 2249, contract gives 2250
-            tax: 2_250,
+            net: 18_551,
+            tax: 2_249,
             discount: 1_500,
             lines: vec![
                 PricedLine {
                     key: "adult",
                     total: 16_800,
-                    // Pending decision: V1 gives 15000, contract gives 14999
-                    net: 14_999,
-                    // Pending decision: V1 gives 1800, contract gives 1801
-                    tax: 1_801,
+                    net: 15_000,
+                    tax: 1_800,
                     discount: 1_000,
                     discounts: vec![("partner", 1_000)],
                     // V1 portion gross: 7550.5618, 4719.1011, 4530.3371.
                     portions: vec![
                         ("standard", 7_551, 449, 1_258, 6_293),
-                        // Pending decision: V1 gives tax 542, contract gives 543
-                        ("entrance", 4_719, 281, 543, 4_176),
+                        ("entrance", 4_719, 281, 542, 4_177),
                         ("untaxed", 4_530, 270, 0, 4_530),
                     ],
                 },
@@ -466,11 +460,7 @@ fn capped_percent_two_ticket_types() {
                     ],
                 },
             ],
-            tax_totals: vec![
-                ("tax_1", 9_329, 1_554),
-                // Pending decision: V1 gives 695, contract gives 696
-                ("tax_5", 6_052, 696),
-            ],
+            tax_totals: vec![("tax_1", 9_329, 1_554), ("tax_5", 6_052, 695)],
         },
     );
 }
@@ -670,9 +660,6 @@ fn partner_replaces_voucher() {
 
 /// V1 had three vouchers: one for another product, then 20%, then 30%. The
 /// first applicable one wins, so the consumer passes only the 20% voucher.
-/// V1 rounds tax per seat from a float-scaled source; the contract splits the
-/// line discount over portions in whole cents, then taxes per seat. That moves
-/// one cent of the standard tax.
 #[test]
 fn first_applicable_voucher_wins() {
     assert_parity(
@@ -681,33 +668,24 @@ fn first_applicable_voucher_wins() {
         &[percent_off("voucher", "20")],
         Priced {
             total: 16_000,
-            // Pending decision: V1 gives 14628, contract gives 14627
-            net: 14_627,
-            // Pending decision: V1 gives 1372, contract gives 1373
-            tax: 1_373,
+            net: 14_628,
+            tax: 1_372,
             discount: 4_000,
             lines: vec![PricedLine {
                 key: "cruise",
                 total: 16_000,
-                // Pending decision: V1 gives 14628, contract gives 14627
-                net: 14_627,
-                // Pending decision: V1 gives 1372, contract gives 1373
-                tax: 1_373,
+                net: 14_628,
+                tax: 1_372,
                 discount: 4_000,
                 discounts: vec![("voucher", 4_000)],
                 // V1 portion gross: 5332.8, 5332.8, 5334.4.
                 portions: vec![
-                    // Pending decision: V1 gives tax 888, contract gives 889
-                    ("standard", 5_333, 1_333, 889, 4_444),
+                    ("standard", 5_333, 1_333, 888, 4_445),
                     ("reduced", 5_333, 1_333, 484, 4_849),
                     ("untaxed", 5_334, 1_334, 0, 5_334),
                 ],
             }],
-            tax_totals: vec![
-                // Pending decision: V1 gives 888, contract gives 889
-                ("tax_1", 5_333, 889),
-                ("tax_2", 5_333, 484),
-            ],
+            tax_totals: vec![("tax_1", 5_333, 888), ("tax_2", 5_333, 484)],
         },
     );
 }

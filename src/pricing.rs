@@ -365,35 +365,43 @@ fn per_unit_off(eligible: i64, quantity: u32, rate: Rate) -> Result<i64, Error> 
 }
 
 fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<QuoteLine, Error> {
+    let unit_gross = line.unit_gross.minor();
     let quantity = i64::from(line.quantity);
-    let (shares, units) = match rounding {
-        Rounding::PerUnit => {
-            let mut shares = line.tax.split(line.unit_gross.minor())?;
-            for share in &mut shares {
-                // Each share is at most the unit gross, and the line gross fits.
-                share.gross *= quantity;
-            }
-            (shares, line.quantity)
-        }
-        Rounding::PerLine => {
-            let gross = line.unit_gross.minor() * quantity;
-            (line.tax.split(gross)?, 1)
-        }
+    // PerUnit splits one unit and scales each share by the quantity; PerLine
+    // splits the line gross as a single unit.
+    let (shares, units, scale) = match rounding {
+        Rounding::PerUnit => (line.tax.split(unit_gross)?, line.quantity, quantity),
+        Rounding::PerLine => (line.tax.split(unit_gross * quantity)?, 1, 1),
     };
+    let split_per_unit =
+        rounding == Rounding::PerUnit && matches!(line.tax, TaxPolicy::SplitBases { .. });
 
     let discount_total = sum_minor(state.discounts.iter().map(LineDiscount::amount))?;
+    // Each share is at most the unit gross, and the line gross fits.
     let weights: Vec<(&str, i64)> = shares
         .iter()
-        .map(|share| (share.key, share.gross))
+        .map(|share| (share.key, share.gross * scale))
         .collect();
     let portion_discounts = allocate(discount_total, &weights)?;
 
     let portions = shares
         .iter()
+        .zip(weights)
         .zip(portion_discounts)
-        .map(|(share, discount)| {
-            let charged_gross = share.gross - discount;
-            let taxes = line.tax.components(share.rules, charged_gross, units)?;
+        .map(|((share, (_, gross)), discount)| {
+            let charged_gross = gross - discount;
+            let taxes = if split_per_unit {
+                line.tax.split_components(
+                    share.rules,
+                    share.gross,
+                    unit_gross,
+                    discount_total,
+                    units,
+                    charged_gross,
+                )?
+            } else {
+                line.tax.components(share.rules, charged_gross, units)?
+            };
             let tax_total = sum_minor(taxes.iter().map(|tax| tax.amount))?;
             Ok(Portion {
                 key: share.key.to_owned(),
@@ -620,6 +628,30 @@ mod tests {
             ..line("a", 1, 100)
         };
         assert_eq!(price(&[bad], &[]), Err(Error::QuoteInvariant));
+
+        // Split-base tax comes from the exact share of the paid price, which
+        // a rate far above 100% can push past the whole-cent charged gross.
+        let portion = |key: &str| crate::SplitPortion {
+            key: key.into(),
+            share: Money::new(1, eur()),
+            rule: rule("heavy", "100000"),
+        };
+        let split = Line {
+            tax: TaxPolicy::SplitBases {
+                untaxed: Money::new(0, eur()),
+                portions: vec![portion("a"), portion("b"), portion("c")],
+            },
+            ..line("a", 1, 3)
+        };
+        assert_eq!(
+            quote(
+                eur(),
+                Rounding::PerUnit,
+                &[split],
+                &[discount("d", DiscountKind::Fixed(Money::new(1, eur())))]
+            ),
+            Err(Error::QuoteInvariant)
+        );
     }
 
     #[test]
