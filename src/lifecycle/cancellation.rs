@@ -2,7 +2,7 @@
 //! cancellation, `Recorded -> Applied -> Settled`.
 //!
 //! The consumer computes `obligations_total`, the money to void or refund,
-//! with `allocate_refund` against the frozen quote. Failed voids or refunds
+//! with [`allocate_refund`](crate::allocate_refund) against the frozen quote. Failed voids or refunds
 //! stay visible on their own operations; the cancellation waits in `Applied`
 //! until the money settles.
 //!

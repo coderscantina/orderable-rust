@@ -17,9 +17,17 @@ const UNTAXED: &str = "untaxed";
 /// How a [`TaxRule`] turns a base amount into tax.
 ///
 /// ```
-/// use orderable::TaxMethod;
+/// use orderable::*;
 ///
-/// assert_ne!(TaxMethod::Extract, TaxMethod::Percent);
+/// let eur = Currency::new("EUR", 2)?;
+/// let tax = |method| {
+///     let rule = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method, label: "20% VAT".into() };
+///     let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(rule), discount_base_cap: None };
+///     quote(eur, Rounding::PerUnit, &[line], &[]).map(|q| q.tax_total())
+/// };
+/// assert_eq!(tax(TaxMethod::Extract)?, 2_000);
+/// assert_eq!(tax(TaxMethod::Percent)?, 2_400);
+/// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
