@@ -16,7 +16,21 @@ Consumers apply the state transition inside their own transaction (using conditi
 - **`VerifiedEvidence`**: `{ amount: Money, account: String, reference: String, provider_tx_id: String, outcome: ProviderOutcome }` built by the consumer only after authenticating and verifying a provider response or webhook.
 - **`ProviderOutcome`**: `Pending`, `RequiresAction`, `Authorized`, `Paid`, `Failed`, `Cancelled`.
 
-Evidence verification rule: whenever an event carries `VerifiedEvidence`, the transition verifies `evidence.amount == expected.amount` (which checks both minor units and currency), `evidence.account == expected.account`, and `evidence.reference == expected.reference`. Any mismatch returns `Err(TransitionError::EvidenceMismatch)` and changes nothing.
+Evidence verification rule: whenever an event carries `VerifiedEvidence`, the transition verifies `evidence.amount == expected.amount` (which checks both minor units and currency), `evidence.account == expected.account`, and `evidence.reference == expected.reference`. Any mismatch returns `Err(TransitionError::EvidenceMismatch)` and changes nothing. The check runs first, in every state, for `VerifiedOutcome`, `VerifiedOutcomeWithoutResources` and `VerifiedLatePayment`, so mismatched evidence returns `EvidenceMismatch` even when the `(state, event)` pair is otherwise invalid.
+
+## Errors
+
+`TransitionError` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, not `#[non_exhaustive]`). A transition that returns an error changes nothing and emits no effects.
+
+| Variant | Returned when |
+| --- | --- |
+| `InvalidTransition` | The `(state, event)` pair is in no row, an amount is zero or negative, an amount's currency differs from the state's, `new_amount_due` is negative or not below `expected.amount`, a `start` amount breaks its mode's rule, or a verified outcome that needs compensation is neither `Paid` nor `Authorized`. |
+| `EvidenceMismatch` | Verified evidence does not match `expected`, or `ConfirmApproval` carries a reference other than `expected.reference`. |
+| `AlreadyDispatched` | `Dispatch` on an operation that is not `Queued`. |
+| `ClaimConflict` | `AcquireClaim` while a claim is held, or a claim event (`CaptureSucceeded`, `VoidSucceeded`, `ExpiryFoundCaptured`, `ClaimedOperationFailed`) on `Authorized` with no claim, another `operation_id` or a claim kind the row does not allow. |
+| `OverSettlement` | An amount would exceed its limit: an invoice settlement above `expected.amount`, a capture above `expected.amount`, a refund above `captured`, or an obligation above `obligations_total`. |
+
+Guard order: evidence first, then the state's mode, then the claim, then the amount. For example, `CaptureSucceeded` under another `operation_id` returns `ClaimConflict` whatever the amount, and `ConfirmApproval` on a `RequiresAction` state in `Invoice` mode returns `InvalidTransition` whatever the reference. Amount sums (`settled + amount`, `refunded + amount`, `obligations_settled + amount`) run in `i128`, so a corrupt stored total near `i64::MAX` returns an error instead of overflowing.
 
 ## Payment attempt (`orderable::lifecycle::attempt`)
 
@@ -71,6 +85,18 @@ Models one payment attempt for an order or checkout.
 | `Failed`, `Cancelled` | `VerifiedLatePayment(evidence)` | evidence matches `expected`, outcome is `Paid` or `Authorized` | unchanged (`Failed` or `Cancelled`) | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
 
 Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`. In particular, an `Authorized` outcome in `Immediate` mode is invalid; the consumer sends `VerifiedOutcomeWithoutResources` to void it.
+
+Readings of the table:
+
+- `AttemptState::start` with an amount that breaks its mode's rule (non-zero for `Free`, zero or negative otherwise) returns `InvalidTransition`.
+- Rows marked "provider modes", and `ConfirmApproval`, refuse states in `Invoice` or `Free` mode with `InvalidTransition`, so a tampered stored state such as `RequiresAction { mode: Invoice }` cannot move.
+- A provider `Pending` outcome lands in `Pending` with `settled` zero, since `settled` only tracks invoice settlements.
+- `RecordSettlement.reference` is carried for the consumer's audit trail and is not checked.
+- `Authorized` has no `mode` field; every state it leads to (`Paid` after a capture, `Cancelled` after a void) has `mode: Authorize`.
+- On `Authorized`, a `VerifiedOutcome` with the state's own `provider_tx_id` and outcome `Paid` is in no row and returns `InvalidTransition`; captures go through `CaptureSucceeded`. On `Authorized` and `Paid`, any outcome other than `Paid` or `Authorized` returns `InvalidTransition`, whatever its `provider_tx_id`.
+- On `Paid` with `provider_tx_id: None` (`Free`, `Invoice`), a matching `Paid` or `Authorized` provider outcome is a second charge: the state stays unchanged and the row emits compensation.
+- `VerifiedOutcome` on `Failed` or `Cancelled` returns `InvalidTransition`; only `VerifiedLatePayment` compensates there. Neither moves the state, so invariant 4 holds either way, but the consumer must send the right event.
+- `VerifiedLatePayment` is accepted on `Failed` or `Cancelled` in any mode, including `Invoice` and `Free`, because refunding an unexpected charge is always safe. On any other state it returns `InvalidTransition`.
 
 Compensation is idempotent by `provider_tx_id`. `StartCompensationRefund` and `StartCompensationVoid` carry `provider_tx_id` as their idempotency key, and a duplicate webhook re-emits an identical effect. The consumer creates at most one compensation operation per `(provider_tx_id, effect kind)` (unique index) and drops repeats, so a duplicate delivery never starts a second refund, and an authorization followed by a capture of the same transaction still gets refunded.
 
@@ -134,4 +160,11 @@ Precondition, checked by the consumer in the same transaction before sending `Ap
 
 ## Serialization
 
-When `feature = "serde"` is enabled, lifecycle states, events, effects and value types derive `Serialize` and `Deserialize` with snake_case tags and integer minor units for all `Money` fields. `TransitionError` does not. Deserialization does no cross-field validation: lifecycle states are plain enums, and every transition checks the guards it relies on, so a stored state that breaks an invariant fails its next transition instead of producing a wrong one. No floats appear anywhere in serialized output.
+When `feature = "serde"` is enabled, lifecycle states, events, effects and value types derive `Serialize` and `Deserialize` with snake_case tags and integer minor units for all `Money` fields. `TransitionError` does not.
+
+Tag shape:
+
+- Fieldless enums serialize as snake_case strings: `ProviderOutcome`, `AttemptMode`, `ClaimKind`, `OperationKind`, `OperationState`, `OperationEffect`, `CancellationEffect` (for example `"requires_action"`).
+- `AttemptState`, `AttemptEvent`, `AttemptEffect`, `OperationEvent`, `CancellationState` and `CancellationEvent` are internally tagged by a snake_case `"type"` key, including their unit variants: `{"type":"dispatch"}`, `{"type":"finalize_order"}`, `{"type":"paid","mode":"immediate",...}`. Events that wrap `VerifiedEvidence` put its fields next to the tag: `{"type":"verified_outcome","amount":{...},"account":"...","reference":"...","provider_tx_id":"...","outcome":"paid"}`.
+- `ExpectedPayment`, `VerifiedEvidence` and `AttemptClaim` are plain structs with their field names. `Money` keeps the pricing shape `{"minor":10000,"currency":{"code":"EUR","exponent":2}}`.
+- Unlike the quote types, lifecycle types do not reject unknown fields. Deserialization does no cross-field validation: lifecycle states are plain enums, and every transition checks the guards it relies on, so a stored state that breaks an invariant fails its next transition instead of producing a wrong one. No floats appear anywhere in serialized output.

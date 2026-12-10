@@ -26,7 +26,7 @@ The first consumer's V1 shop stored the gross value and raw tax arrays per order
 
 ## Consequences
 
-- Consumers get structured conflict diffs (`lines.<key>.total`, `lines.<key>.quantity`, etc.) to show buyers exactly what changed before charging.
+- Consumers get structured conflict diffs to show buyers exactly what changed before charging. A line change names the line by `line_key` and the value by a `path` inside that line (`total`, `quantity`, `discount.<key>`, `portion.<key>.tax.<id>`, etc.), so keys containing dots never collide.
 - Stored quotes stay valid across invoice rendering and partial refunds with zero drift.
 - Future breaking JSON changes bump `schema_version` cleanly.
 

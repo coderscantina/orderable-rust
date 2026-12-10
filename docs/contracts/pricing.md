@@ -10,12 +10,16 @@ Owns the exact arithmetic, tax policies, discount rules, quote invariants, refun
 - `exponent`: `u8` in `0..=4`. Values above `4` return `Err(Error::InvalidCurrency)`.
 - `Currency` and `Money` are `Copy`.
 - No embedded ISO currency table in v0.1. The consumer supplies `Currency::new("EUR", 2)`.
+- Public API: `Currency::new(code, exponent) -> Result<Currency, Error>`, `code() -> &str`, `exponent() -> u8`. Derives `Eq` and `Hash`. `Display` prints the code (`EUR`) and `Debug` shows the code as text.
+- Serde: `{"code":"EUR","exponent":2}`. Deserializing goes through `Currency::new`, so lowercase codes and exponents above `4` fail. Unknown fields are rejected.
 
 ### Money
 
 - Stored as `minor: i64` paired with `currency: Currency`.
-- Every binary operation (`add`, `sub`, `cmp` helpers) checks `self.currency == other.currency` and returns `Err(Error::CurrencyMismatch)` on mismatch.
+- Every binary operation (`add`, `sub`, `try_cmp`) checks `self.currency == other.currency` and returns `Err(Error::CurrencyMismatch)` on mismatch.
 - Arithmetic uses checked `i64` / `i128` operations and returns `Err(Error::Overflow)` on overflow. Never panics, never wraps, never accepts floats.
+- Public API: `const new(minor, currency)`, `const minor() -> i64`, `const currency() -> Currency`, `add(Money)`, `sub(Money)`, `mul_i64(i64)`, `try_cmp(Money) -> Result<Ordering, Error>`, `require_currency(Currency) -> Result<Money, Error>` (returns the amount unchanged when the currency matches, else `CurrencyMismatch`), `const is_zero()`, `const is_negative()`. Derives `Eq` and `Hash`. There is no `PartialOrd`: comparing amounts goes through `try_cmp` so a currency mismatch is an error, not an answer.
+- Serde: `{"minor":1250,"currency":{"code":"EUR","exponent":2}}` with `minor` as a JSON integer. Unknown fields are rejected.
 
 ### Rate
 
@@ -27,6 +31,34 @@ Owns the exact arithmetic, tax policies, discount rules, quote invariants, refun
   - `Rate::percent("9.25")`: shifts decimal two places left (`"9.25"` -> `0.0925`).
 - Input grammar: ASCII digits with optional single `.` followed by one or more ASCII digits (`/^\d+(\.\d+)?$/`). Rejects negative signs (`"-5"`), scientific notation (`"1e3"`), commas (`"0,2"`), leading/trailing whitespace and empty strings with `Err(Error::InvalidRate)`.
 - `Display` formats the normalized decimal string (never scientific notation).
+- `is_zero()` reports a zero rate. `Rate` implements `Ord` by numeric value across scales (`0.2 == 0.20`, `0.0925 < 0.1`) and derives `Hash`. The mantissa and scale are crate-internal.
+- Serde: the normalized decimal string (`"0.0925"`), parsed back through `Rate::parse`. JSON numbers are rejected.
+- `Rate` itself has no upper bound. Discounts reject rates above `1` (see [Discount](#discount)); tax rules accept any rate, and a tax that exceeds its portion's charged gross fails the quote invariants.
+
+## Errors
+
+`Error` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, not `#[non_exhaustive]`). Every pricing, money, rate, tax, quote and refund failure returns one of:
+
+| Variant | Returned when |
+| --- | --- |
+| `CurrencyMismatch` | Two amounts in one operation, or any line, tax split, cap or discount amount, use a currency other than the quote's. Checked before the sign of an amount. |
+| `InvalidCurrency` | A code is not three ASCII uppercase letters, or the exponent is above `4`. |
+| `InvalidRate` | A rate string breaks the grammar or the precision limits. |
+| `Overflow` | An intermediate overflows `i128` or a result does not fit `i64`. |
+| `InvalidAllocation` | Crate-internal allocation input is negative, or a positive total has all-zero weights. |
+| `InvalidTaxPolicy` | Empty rule list, empty or duplicate tax id in one policy, empty, duplicate or `"untaxed"` portion key, or a `SplitBases` policy with no positive weight for a positive gross. |
+| `ConflictingTaxRule` | One tax id appears with two different rates or methods in one quote. |
+| `InvalidLine` | A line has an empty key. |
+| `DuplicateLineKey` | Two lines share a key. |
+| `InvalidQuantity` | A line quantity is `0`. |
+| `NegativeAmount` | A unit gross, cap, split share, untaxed amount or fixed discount is negative. |
+| `InvalidDiscount` | A discount has an empty key, a percent above `1`, or a `Lines` target naming a line that does not exist. |
+| `DuplicateDiscountKey` | Two discounts share a key. |
+| `QuoteInvariant` | A quote breaks an invariant, for example taxes above a portion's charged gross. |
+| `InvalidRefund` | A refund request or history names an unknown line, a request repeats a line, or a request asks for quantity `0`. |
+| `OverRefund` | A request asks for more than the line's remaining quantity. |
+
+`quote()` validates every line (in order) before any discount, and reports the first failure.
 
 ## Exact arithmetic
 
@@ -49,7 +81,7 @@ Both formulas are exact in integer arithmetic with zero intermediate truncation 
 
 ### Largest-remainder allocation
 
-`allocate(total: i64, weights: &[(String, i64)]) -> Result<Vec<(String, i64)>, Error>`:
+Crate-internal `allocate<K: Ord>(total: i64, weights: &[(K, i64)]) -> Result<Vec<i64>, Error>`, returning one share per weight in input order (the engine passes `&str` keys):
 
 - Requires `total >= 0` and every `weight >= 0`.
 - Let `sum = sum(weights)` in `i128`.
@@ -95,7 +127,13 @@ Both formulas are exact in integer arithmetic with zero intermediate truncation 
    - At least one of `untaxed > 0` or a portion with `share > 0` is required when line gross `> 0`.
    - The `share` values plus `untaxed` define a reference price. Any gross amount (unit or line) is split across portion keys (and `"untaxed"` when `untaxed > 0`) via `allocate(gross, weights)`.
    - The `"untaxed"` portion produces zero tax components. Each named portion applies its `TaxRule` (sequence `1`).
+   - Portions appear on the line in declared order, followed by `"untaxed"` last and only when `untaxed > 0`. A named portion with `share == 0` still appears, with zero amounts and zero-amount tax components.
+   - A positive gross where every weight is `0` returns `Err(Error::InvalidTaxPolicy)`. A zero gross with all-zero weights prices to zero portions.
    - Covers the first consumer's split VAT (multiple VAT shares plus untaxed remainder inside one tour price).
+
+Every `TaxRule::id` must be non-empty, and one policy's rule list must not repeat an id (`OriginalBase([vat, vat])` would double one tax base in `tax_totals()`). Both return `Err(Error::InvalidTaxPolicy)`. Across lines, the same id may repeat as long as its rate and method agree.
+
+`TaxPolicy::kind() -> TaxPolicyKind` returns the fieldless kind. `TaxComponent::base` is the summed base the rule was applied to across all units of the portion (in `Rounding::PerUnit`, the per-unit bases times their unit counts).
 
 For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(tax_components.amount) > charged_gross`, return `Err(Error::QuoteInvariant)`.
 
@@ -108,6 +146,8 @@ For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(t
 - `unit_gross: Money`: must be `>= 0`, matching the quote currency.
 - `tax: TaxPolicy`: validated against the quote currency.
 - `discount_base_cap: Option<Money>`: optional per-unit deductible cap (`>= 0`, same currency). When `Some(cap)`, the maximum discountable gross per unit is `min(unit_gross, cap)`, and per line is `min(unit_gross, cap) * quantity`. Caps **both** percent and fixed discounts (see [decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md)).
+- Errors: empty key `InvalidLine`, repeated key `DuplicateLineKey`, `quantity == 0` `InvalidQuantity`, negative `unit_gross` or cap `NegativeAmount`, foreign currency `CurrencyMismatch`. `unit_gross * quantity` above `i64::MAX` returns `Overflow`.
+- `quote()` with no lines returns a valid zero quote.
 
 ### Discount
 
@@ -115,8 +155,10 @@ For every portion: `net = charged_gross - sum(tax_components.amount)`. If `sum(t
 - `kind: DiscountKind`:
   - `Percent(Rate)`: rate must be `<= 1` (`100%`).
   - `Fixed(Money)`: amount must be `>= 0`, matching quote currency.
-- `target: DiscountTarget`: `All` or `Lines(Vec<String>)`.
+- `target: DiscountTarget`: `All` or `Lines(Vec<String>)`. Every key in `Lines` must name a line of the quote. `Lines(vec![])` is valid and targets nothing.
 - `stacks: bool`: when `false`, skips any line that already received a positive discount from an earlier discount in the list. When `true`, applies to remaining eligible value on targeted lines.
+- Errors: empty key, percent above `1` or an unknown target line `InvalidDiscount`; repeated key `DuplicateDiscountKey`; negative fixed amount `NegativeAmount`; foreign currency `CurrencyMismatch`.
+- `Fixed` discounts use the same allocation in both rounding scopes; only `Percent` changes with `Rounding`.
 
 ### Discount calculation and rounding scope
 
@@ -145,7 +187,7 @@ For each discount:
        - `unit_off_low = min(round_half_up(low * m, 10^s), low)`
        - `unit_off_high = min(round_half_up((low + 1) * m, 10^s), low + 1)` (if `high_count > 0`)
        - `line_off = unit_off_low * (q - high_count) + unit_off_high * high_count`.
-3. For each line with `share > 0`, decrement `remaining_gross -= share`, `remaining_cap -= share`, and record `LineDiscount { key, amount }` (`key` is the discount's key).
+3. For each line with `share > 0`, decrement `remaining_gross -= share`, `remaining_cap -= share`, and record `LineDiscount { key, amount }` (`key` is the discount's key). A zero share records nothing, so a line's `discounts` only lists positive amounts, in discount order.
 
 ### Pre-tax portion allocation and tax rounding
 
@@ -173,6 +215,8 @@ Every `Quote` guarantees on construction and deserialization:
 - For `Quote`: `total == sum(lines.total)`, `discount_total == sum(lines.discount_total)`, `tax_total == sum(lines.tax_total)`, `net == sum(lines.net)`.
 - Each `TaxComponent` is `{ id, policy: TaxPolicyKind, rate, base, method, sequence, amount, label }`. `TaxPolicyKind` is the fieldless kind of the line's policy (`Inclusive`, `OriginalBase`, `OrderedRemaining`, `SplitBases`; serialized snake_case).
 - No two components share an `id` with a different `rate` or `method`. `quote()` and `Quote` deserialization return `Err(Error::ConflictingTaxRule)` otherwise.
+- Within one line: portion keys are non-empty and unique, discount keys are unique and every discount amount is `>= 0`. Within one portion: tax ids are non-empty and unique, `sequence >= 1`, `0 <= base <= charged_gross` and `amount >= 0`. These keep `tax_totals()` infallible.
+- Output amounts (`Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`) are plain `i64` minor units of the quote currency, and their accessors return `i64`. The currency lives once on `Quote` (`Quote::currency()`). Output fields are private; only `quote()` and `Quote` deserialization build a `Quote`.
 - `quote.tax_totals() -> Vec<TaxSummary>` is infallible. It groups all `TaxComponent` entries across all lines and portions by `TaxComponent::id` (sorted by `id`), summing `base` and `amount`, carrying `rate`, `method` and the first `label` in line and portion order. Distinct IDs with identical rates remain separate rows.
 
 ## Quote diffing
@@ -186,7 +230,24 @@ Every `Quote` guarantees on construction and deserialization:
 - `LineRemoved { line_key, total }`
 - `LineChanged { line_key, path, previous: Option<i64>, current: Option<i64> }` (covering `quantity`, `total`, `discount.<key>`, `portion.<key>.charged_gross`, `portion.<key>.discount`, `portion.<key>.tax.<id>`). Values are a count for `quantity` and minor units in the quote currency otherwise; `None` means the discount, portion or tax is absent on that side.
 
-An empty `Vec` means no currency, rounding, amount, quantity or discount changed. Labels, rates and tax bases are not compared; use `==` for full equality.
+An empty `Vec` means no currency, rounding, amount, quantity or discount changed. Labels, rates, methods, sequences, tax policy kinds, tax bases and the order of lines and portions are not compared; use `==` for full equality.
+
+Ordering:
+
+- `CurrencyChanged`, then `RoundingChanged`, then `TotalChanged`, each only when the value differs.
+- Then lines by `line_key` ascending (byte order), across both quotes. A key on one side only gives `LineAdded` or `LineRemoved`; a key on both sides gives zero or more `LineChanged`.
+- Within one line: `discount.<key>`, then `portion.<key>.charged_gross`, `portion.<key>.discount` and `portion.<key>.tax.<id>` (portion keys ascending, and within one portion in that field order with tax ids ascending), then `quantity`, then `total`. For ordinary keys this equals plain string order of `path`; keys containing bytes below `.` (such as `-`) can sort differently, and the order stays deterministic either way.
+- Paths are compared as structured keys, so discount, portion and tax keys that contain dots never collide.
+
+A discount, portion or tax present on one side only reports `None` on the other. A portion present on one side only reports its `charged_gross`, its `discount` and each of its taxes, all with `None` on the missing side.
+
+Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant names and the field names above. Unknown fields are rejected. For example:
+
+```json
+{"kind":"line_changed","line_key":"tour-1","path":"portion.standard.tax.vat_20","previous":900,"current":null}
+{"kind":"total_changed","previous":12000,"current":10800}
+{"kind":"currency_changed","previous":{"code":"EUR","exponent":2},"current":{"code":"USD","exponent":2}}
+```
 
 ## Refund and partial-capture allocation
 
@@ -194,7 +255,13 @@ An empty `Vec` means no currency, rounding, amount, quantity or discount changed
 
 - Validation: for a line with quantity `q`, let `K` be the total quantity in `already_refunded` for that line and `k` the requested quantity. Unknown keys, duplicate keys in `request`, and `k == 0` return `Err(Error::InvalidRefund)`. `K + k > q` returns `Err(Error::OverRefund)`.
 - Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded net is `cum(net, K + k) - cum(net, K)` and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion gross is refunded net plus refunded tax. Line and plan totals are sums.
-- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id).
+- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id). Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[(String, Money)]`. Every amount in the plan and on `RefundedLine` is `Money` in the quote currency, since the plan carries no currency of its own.
+- Input handling:
+  - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History is only checked against a line's quantity when that line is requested (`OverRefund`).
+  - An empty `request` returns a plan with no lines, zero totals and empty `tax_totals`.
+  - `RefundedLine`s follow quote line order, not request order.
+  - `tax_totals` lists every tax id that appears on a refunded line, including ids whose step amount is `0`.
+- `RefundLine`, `RefundedLine` and `AllocationPlan` have no serde derives.
 - Invariant: `cum(a, q) == a` and `cum` never decreases, so every step is non-negative, the result does not depend on how the quantity was split across refunds, and once a line is fully refunded the refunded gross, net and per-tax-id amounts equal the frozen quote to the exact minor unit.
 
 ## Serde wire format
@@ -269,7 +336,11 @@ Enabled via `feature = "serde"` (off by default). JSON representation of `Quote`
 Rules:
 - All money fields serialize as plain `i64` minor units (never floats); `currency` appears once on `Quote` (and on standalone `Money` when serialized directly).
 - `Rate` serializes as a normalized decimal string.
+- `Rounding`, `TaxMethod` and `TaxPolicyKind` serialize as snake_case strings (`"per_unit"`, `"extract"`, `"split_bases"`).
+- Every serialized struct (`Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`, `Money`, `Currency`) rejects unknown fields, so an injected field such as `"hash"` fails to load.
 - Deserializing `Quote` validates `schema_version == 1` and re-runs all mathematical invariants, returning a serde error on any tampering or mismatch.
+- Only `Quote` re-checks invariants on deserialize. `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent` and `TaxSummary` deserialize with type and field checks only; a standalone one cannot become part of a `Quote` without going through `Quote` deserialization or `quote()`.
+- Serde types: `Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`, `TaxPolicyKind`, `TaxMethod`, `Rounding`, `QuoteChange`, `Money`, `Currency` and `Rate`. Pricing inputs (`Line`, `Discount`, `DiscountKind`, `DiscountTarget`, `TaxPolicy`, `TaxRule`, `SplitPortion`) and refund types have none.
 
 ## First consumer parity rules
 

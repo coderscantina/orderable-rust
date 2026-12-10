@@ -9,7 +9,7 @@ A pure Rust crate (`orderable`, MIT on crates.io) that turns line items, tax pol
 3. [Lifecycle contract](contracts/lifecycle.md): pure state transition tables and safety invariants for `Attempt`, `Operation` and `Cancellation`.
 4. [Milestone index](milestones/README.md): dependency order, parallel work, status and milestone briefs.
 5. [Development workflow](development-workflow.md): roles, ownership, parallel worktrees, testing strategy and completion report.
-6. Decisions: [0001](decisions/0001-pure-pricing-and-lifecycle-core.md), [0002](decisions/0002-exact-money-and-single-currency-quotes.md), [0003](decisions/0003-closed-tax-policies-and-component-identity.md), [0004](decisions/0004-discount-stacking-caps-and-rounding-scope.md), [0005](decisions/0005-quote-snapshot-and-diff-verification.md), [0006](decisions/0006-pure-lifecycle-state-machines.md). Read the ones your milestone links.
+6. Decisions: [0001](decisions/0001-pure-pricing-and-lifecycle-core.md), [0002](decisions/0002-exact-money-and-single-currency-quotes.md), [0003](decisions/0003-closed-tax-policies-and-component-identity.md), [0004](decisions/0004-discount-stacking-caps-and-rounding-scope.md), [0005](decisions/0005-quote-snapshot-and-diff-verification.md), [0006](decisions/0006-pure-lifecycle-state-machines.md), [0007](decisions/0007-api-and-wire-details-settled-during-implementation.md). Read the ones your milestone links.
 
 ## Requirements that drive the design
 
