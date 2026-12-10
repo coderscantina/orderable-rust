@@ -2,7 +2,7 @@
 
 Branch `task/m02-pricing`, based on the integration branch with milestone 01 merged (`21b131c`). Completed 2026-12-10.
 
-Parity landed in a follow-up task, see [Parity](#parity) below: 15 first consumer scenarios pass, two of them carry a pending one-cent decision.
+Parity landed in a follow-up task, see [Parity](#parity) below: 16 first consumer scenarios pass, 13 equal to V1 and 3 intended differences.
 
 ## Behavior and files
 
@@ -103,18 +103,19 @@ Not verified: MSRV 1.99 (no 1.99 toolchain installed; milestone 05 runs it).
 
 ## Parity
 
-Branch `task/m02-parity`, 2026-12-10. `tests/parity.rs` has one test per first consumer scenario (15). Expected values come from running the pinned V1 code under PHP 7.4 on the same inputs, outside the repo; only inputs and outputs are committed. Each test checks quote and line totals, nets, taxes and discounts, the per-line discount entries, every portion's charged gross, discount, tax and net, and `Quote::tax_totals()`.
+Branch `task/m02-parity`, 2026-12-10, updated on `task/pricing-decisions` on 2026-12-11. `tests/parity.rs` has one test per first consumer scenario (16). Expected values come from running the pinned V1 code under PHP 7.4 on the same inputs, outside the repo; only inputs and outputs are committed. Each test checks quote and line totals, nets, taxes and discounts, the per-line discount entries, every portion's charged gross, discount, tax and net, and `Quote::tax_totals()`.
 
 | Result | Scenarios |
 | --- | --- |
-| Equal to V1 | `split_base_two_portions`, `tour_per_seat_untaxed_rest`, `split_base_partner_10`, `per_seat_percent_rounding`, `uneven_split_discount`, `capped_percent`, `group_tour`, `same_rate_distinct_tax_ids`, `partner_replaces_voucher`, `logged_in_without_discount_ignores_voucher` |
-| Intended difference (decision 0004), asserts the contract value | `per_line_rounding_scope`, `capped_fixed_voucher`, `absolute_voucher_multi_seat` |
-| Pending decision, asserts the contract value | `capped_percent_two_ticket_types` (V1 tax 2249, contract 2250), `first_applicable_voucher_wins` (V1 tax 1372, contract 1373) |
+| Equal to V1 (13) | `split_base_two_portions`, `tour_per_seat_untaxed_rest`, `split_base_partner_10`, `per_seat_percent_rounding`, `uneven_split_discount`, `capped_percent`, `capped_percent_two_ticket_types`, `group_tour`, `same_rate_distinct_tax_ids`, `partner_replaces_voucher`, `first_applicable_voucher_wins`, `logged_in_without_discount_ignores_voucher`, `half_cent_percent_discount` |
+| Intended difference (decision 0004), asserts the contract value (3) | `per_line_rounding_scope`, `capped_fixed_voucher`, `absolute_voucher_multi_seat` |
 
-- The two pending rows differ by one cent of tax on one portion. V1 scales each tax source by `discounted / full` in floats and rounds tax per seat from that fractional base; the contract splits the line discount over portions in whole cents first. Mike decides which side changes.
-- V1 portion gross can be fractional (for example `8499.15`). Where it is, the tests assert the contract's whole-cent split; taxes, totals and nets agree with V1.
+- `capped_percent_two_ticket_types` and `first_applicable_voucher_wins` were one cent of tax apart while the contract taxed the whole-cent portion gross per seat. Decision 0004 now taxes each `SplitBases` seat on the exact fraction `share * discounted_seat / full_seat`, rounded once per seat (rule B), and both rows equal V1: tax 2249 and 1372, entrance tax 542 and standard tax 888.
+- `half_cent_percent_discount` (2 x 144.05 at 10% off) was added for decision 0004's half-cent rule. V1 rounds the seat price 129.645 up to 129.65, so the discount is 14.40 per seat: total 25930, discount 2880, tax 4322, net 21608.
+- V1 portion gross can be fractional (for example `8499.15`). Where it is, the tests assert the contract's whole-cent split; taxes, totals and nets agree with V1. This is the only remaining field where the harness reports a difference on parity rows.
 - V1's shop throws on every absolute voucher at the pinned revision. The intended difference rows name the value V1's intended path (voucher converted to a percent of one seat) would give.
 - Consumer rules outside the crate (one winning discount, no vouchers for logged-in users without a partner discount) are tested as the single discount, or none, the consumer passes.
 - V1's invoice document recomputes tax per order article and can drift a cent from its own order values (`tax_2` 1091 vs 1090 on `tour_per_seat_untaxed_rest`). The crate's invoice totals are `Quote::tax_totals()`, which match V1's order values.
+- The harness's contract reading (`harness/contract.php`) was updated to rule B and the half-cent rule, and the fixtures were regenerated; V1's values for the 15 earlier scenarios did not change.
 
-Checks: `cargo fmt --check`, both `cargo clippy --all-targets` feature sets with `-D warnings`, `cargo test --test parity` with all and no default features: 15 passed, 0 ignored.
+Checks: `cargo fmt --check`, both `cargo clippy --all-targets` feature sets with `-D warnings`, `cargo test --test parity` with all and no default features: 16 passed, 0 ignored.
