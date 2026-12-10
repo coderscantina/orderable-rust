@@ -15,7 +15,7 @@
 //! use orderable::{Currency, Error, Money, Rate};
 //!
 //! let eur = Currency::new("EUR", 2)?;
-//! let total = Money::new(10_000, eur).add(Money::new(2_000, eur))?;
+//! let total = Money::new(10_000, eur).checked_add(Money::new(2_000, eur))?;
 //! assert_eq!(total.minor(), 12_000);
 //!
 //! let vat = Rate::percent("20")?;

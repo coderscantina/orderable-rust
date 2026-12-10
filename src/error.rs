@@ -12,6 +12,7 @@ use std::fmt;
 /// assert_eq!(Error::Overflow.to_string(), "arithmetic overflow");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// Two amounts in one operation, line, tax split, discount or quote use
     /// different currencies.

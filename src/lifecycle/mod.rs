@@ -1,8 +1,9 @@
 //! Pure, deterministic payment lifecycle state machines.
 //!
 //! Three machines model the financial side of an order:
-//! [`attempt`] for one payment attempt, [`operation`] for one outbound
-//! provider call and [`cancellation`] for the money owed back after a
+//! [`transition_attempt`] for one payment attempt, [`transition_operation`]
+//! for one outbound provider call and [`transition_cancellation`] for the
+//! money owed back after a
 //! cancellation. Every transition takes the current state and an event and
 //! returns the next state plus the effects the consumer must run, or a
 //! [`TransitionError`] that changes nothing.
@@ -42,9 +43,9 @@ use std::fmt;
 
 use crate::Money;
 
-pub mod attempt;
-pub mod cancellation;
-pub mod operation;
+mod attempt;
+mod cancellation;
+mod operation;
 
 pub use attempt::{
     AttemptClaim, AttemptEffect, AttemptEvent, AttemptMode, AttemptState, ClaimKind,
@@ -68,6 +69,7 @@ pub use operation::{
 /// assert_eq!(TransitionError::AlreadyDispatched.to_string(), "operation already dispatched");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransitionError {
     /// The event is not allowed in this state, or one of its guards does not
     /// hold, for example a non-positive amount or an amount in another

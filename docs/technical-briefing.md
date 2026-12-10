@@ -70,7 +70,7 @@ All monetary types and output structs keep their fields private and expose read-
 | Type | Key invariants |
 | --- | --- |
 | `Currency` | Exactly three ASCII uppercase letters stored as `[u8; 3]` (no canonicalization), `exponent <= 4`. `Copy`. |
-| `Money` | `minor: i64` paired with `Currency`. `Copy`. Checked `add`, `sub`, `mul_i64`; mismatched currencies return `Err(Error::CurrencyMismatch)`. |
+| `Money` | `minor: i64` paired with `Currency`. `Copy`. Checked `checked_add`, `checked_sub`, `checked_mul`; mismatched currencies return `Err(Error::CurrencyMismatch)`. |
 | `Rate` | Non-negative exact decimal (`mantissa: u64` below `10^18`, `scale: u8` at most `18`), parsed from ASCII digits with optional single `.`, normalized without trailing fractional zeros. Rejects negatives, exponents (`1e3`), commas (`0,2`), whitespace, empty strings and out-of-range precision. |
 | `TaxPolicy` | Closed enum: `Inclusive(TaxRule)`, `OriginalBase(Vec<TaxRule>)`, `OrderedRemaining(Vec<TaxRule>)`, `SplitBases { untaxed: Money, portions: Vec<SplitPortion> }`. Non-empty rule lists where required, unique portion keys, reserved `"untaxed"` rejected as explicit portion key, non-negative shares in one currency. |
 | `Line` | Non-empty unique `key`, `quantity > 0`, `unit_gross >= 0`, optional `discount_base_cap` (`>= 0`, same currency), valid `TaxPolicy` in same currency. |

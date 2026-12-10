@@ -20,7 +20,7 @@ Evidence verification rule: whenever an event carries `VerifiedEvidence`, the tr
 
 ## Errors
 
-`TransitionError` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, not `#[non_exhaustive]`). A transition that returns an error changes nothing and emits no effects.
+`TransitionError` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, `#[non_exhaustive]`). A transition that returns an error changes nothing and emits no effects.
 
 | Variant | Returned when |
 | --- | --- |
@@ -32,7 +32,9 @@ Evidence verification rule: whenever an event carries `VerifiedEvidence`, the tr
 
 Guard order: evidence first, then the state's mode, then the claim, then the amount. For example, `CaptureSucceeded` under another `operation_id` returns `ClaimConflict` whatever the amount, and `ConfirmApproval` on a `RequiresAction` state in `Invoice` mode returns `InvalidTransition` whatever the reference. Amount sums (`settled + amount`, `refunded + amount`, `obligations_settled + amount`) run in `i128`, so a corrupt stored total near `i64::MAX` returns an error instead of overflowing.
 
-## Payment attempt (`orderable::lifecycle::attempt`)
+## Payment attempt (`orderable::lifecycle`)
+
+Every lifecycle item lives at one path, `orderable::lifecycle::<Item>`. The `attempt`, `operation` and `cancellation` submodules are private.
 
 Models one payment attempt for an order or checkout.
 
@@ -100,7 +102,7 @@ Readings of the table:
 
 Compensation is idempotent by `provider_tx_id`. `StartCompensationRefund` and `StartCompensationVoid` carry `provider_tx_id` as their idempotency key, and a duplicate webhook re-emits an identical effect. The consumer creates at most one compensation operation per `(provider_tx_id, effect kind)` (unique index) and drops repeats, so a duplicate delivery never starts a second refund, and an authorization followed by a capture of the same transaction still gets refunded.
 
-## Outbound operation (`orderable::lifecycle::operation`)
+## Outbound operation (`orderable::lifecycle`)
 
 Models one outbound financial call to a provider or an audited offline entry.
 
@@ -127,7 +129,7 @@ Models one outbound financial call to a provider or an audited offline entry.
 
 `Dispatch` on any state other than `Queued` returns `Err(TransitionError::AlreadyDispatched)`, so a timed-out charge or refund is never blindly resent. Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
 
-## Cancellation (`orderable::lifecycle::cancellation`)
+## Cancellation (`orderable::lifecycle`)
 
 Models the financial side of a full or partial order cancellation. The consumer computes `obligations_total` (the money to void or refund) with `allocate_refund` against the frozen `Quote`, which also enforces quantity limits.
 

@@ -96,7 +96,7 @@ impl fmt::Display for Currency {
 /// use orderable::{Currency, Error, Money};
 ///
 /// let eur = Currency::new("EUR", 2)?;
-/// let price = Money::new(1_250, eur).mul_i64(3)?;
+/// let price = Money::new(1_250, eur).checked_mul(3)?;
 /// assert_eq!(price, Money::new(3_750, eur));
 /// # Ok::<(), Error>(())
 /// ```
@@ -154,16 +154,12 @@ impl Money {
     ///
     /// let eur = Currency::new("EUR", 2)?;
     /// let usd = Currency::new("USD", 2)?;
-    /// assert_eq!(Money::new(1, eur).add(Money::new(2, eur)), Ok(Money::new(3, eur)));
-    /// assert_eq!(Money::new(1, eur).add(Money::new(2, usd)), Err(Error::CurrencyMismatch));
-    /// assert_eq!(Money::new(i64::MAX, eur).add(Money::new(1, eur)), Err(Error::Overflow));
+    /// assert_eq!(Money::new(1, eur).checked_add(Money::new(2, eur)), Ok(Money::new(3, eur)));
+    /// assert_eq!(Money::new(1, eur).checked_add(Money::new(2, usd)), Err(Error::CurrencyMismatch));
+    /// assert_eq!(Money::new(i64::MAX, eur).checked_add(Money::new(1, eur)), Err(Error::Overflow));
     /// # Ok::<(), Error>(())
     /// ```
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "checked arithmetic returns a Result, which std::ops::Add cannot express"
-    )]
-    pub fn add(self, other: Self) -> Result<Self, Error> {
+    pub fn checked_add(self, other: Self) -> Result<Self, Error> {
         self.require_currency(other.currency)?;
         let minor = self.minor.checked_add(other.minor).ok_or(Error::Overflow)?;
         Ok(Self::new(minor, self.currency))
@@ -175,15 +171,11 @@ impl Money {
     /// use orderable::{Currency, Error, Money};
     ///
     /// let eur = Currency::new("EUR", 2)?;
-    /// assert_eq!(Money::new(1, eur).sub(Money::new(3, eur)), Ok(Money::new(-2, eur)));
-    /// assert_eq!(Money::new(i64::MIN, eur).sub(Money::new(1, eur)), Err(Error::Overflow));
+    /// assert_eq!(Money::new(1, eur).checked_sub(Money::new(3, eur)), Ok(Money::new(-2, eur)));
+    /// assert_eq!(Money::new(i64::MIN, eur).checked_sub(Money::new(1, eur)), Err(Error::Overflow));
     /// # Ok::<(), Error>(())
     /// ```
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "checked arithmetic returns a Result, which std::ops::Sub cannot express"
-    )]
-    pub fn sub(self, other: Self) -> Result<Self, Error> {
+    pub fn checked_sub(self, other: Self) -> Result<Self, Error> {
         self.require_currency(other.currency)?;
         let minor = self.minor.checked_sub(other.minor).ok_or(Error::Overflow)?;
         Ok(Self::new(minor, self.currency))
@@ -195,11 +187,11 @@ impl Money {
     /// use orderable::{Currency, Error, Money};
     ///
     /// let eur = Currency::new("EUR", 2)?;
-    /// assert_eq!(Money::new(1_000, eur).mul_i64(3), Ok(Money::new(3_000, eur)));
-    /// assert_eq!(Money::new(i64::MAX, eur).mul_i64(2), Err(Error::Overflow));
+    /// assert_eq!(Money::new(1_000, eur).checked_mul(3), Ok(Money::new(3_000, eur)));
+    /// assert_eq!(Money::new(i64::MAX, eur).checked_mul(2), Err(Error::Overflow));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn mul_i64(self, factor: i64) -> Result<Self, Error> {
+    pub fn checked_mul(self, factor: i64) -> Result<Self, Error> {
         let minor = self.minor.checked_mul(factor).ok_or(Error::Overflow)?;
         Ok(Self::new(minor, self.currency))
     }
@@ -332,18 +324,18 @@ mod tests {
     #[test]
     fn arithmetic_reports_overflow_and_mismatch() {
         let max = Money::new(i64::MAX, eur());
-        assert_eq!(max.add(Money::new(1, eur())), Err(Error::Overflow));
+        assert_eq!(max.checked_add(Money::new(1, eur())), Err(Error::Overflow));
         assert_eq!(
-            Money::new(1, eur()).add(Money::new(1, usd())),
+            Money::new(1, eur()).checked_add(Money::new(1, usd())),
             Err(Error::CurrencyMismatch)
         );
         assert_eq!(
-            Money::new(1, eur()).sub(Money::new(1, usd())),
+            Money::new(1, eur()).checked_sub(Money::new(1, usd())),
             Err(Error::CurrencyMismatch)
         );
-        assert_eq!(max.mul_i64(-1), Ok(Money::new(-i64::MAX, eur())));
+        assert_eq!(max.checked_mul(-1), Ok(Money::new(-i64::MAX, eur())));
         assert_eq!(
-            Money::new(i64::MIN, eur()).mul_i64(-1),
+            Money::new(i64::MIN, eur()).checked_mul(-1),
             Err(Error::Overflow)
         );
     }
@@ -382,7 +374,7 @@ mod tests {
         #[test]
         fn add_matches_i128_or_overflows(a: i64, b: i64) {
             let exact = i128::from(a) + i128::from(b);
-            let result = Money::new(a, eur()).add(Money::new(b, eur()));
+            let result = Money::new(a, eur()).checked_add(Money::new(b, eur()));
             match i64::try_from(exact) {
                 Ok(sum) => prop_assert_eq!(result, Ok(Money::new(sum, eur()))),
                 Err(_) => prop_assert_eq!(result, Err(Error::Overflow)),
@@ -393,7 +385,7 @@ mod tests {
         fn sub_then_add_round_trips(a in -1_000_000_000_000i64..1_000_000_000_000, b in -1_000_000_000_000i64..1_000_000_000_000) {
             let x = Money::new(a, eur());
             let y = Money::new(b, eur());
-            prop_assert_eq!(x.sub(y).and_then(|d| d.add(y)), Ok(x));
+            prop_assert_eq!(x.checked_sub(y).and_then(|d| d.checked_add(y)), Ok(x));
         }
 
         #[test]

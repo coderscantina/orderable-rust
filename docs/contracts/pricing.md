@@ -16,9 +16,9 @@ Owns the exact arithmetic, tax policies, discount rules, quote invariants, refun
 ### Money
 
 - Stored as `minor: i64` paired with `currency: Currency`.
-- Every binary operation (`add`, `sub`, `try_cmp`) checks `self.currency == other.currency` and returns `Err(Error::CurrencyMismatch)` on mismatch.
+- Every binary operation (`checked_add`, `checked_sub`, `try_cmp`) checks `self.currency == other.currency` and returns `Err(Error::CurrencyMismatch)` on mismatch.
 - Arithmetic uses checked `i64` / `i128` operations and returns `Err(Error::Overflow)` on overflow. Never panics, never wraps, never accepts floats.
-- Public API: `const new(minor, currency)`, `const minor() -> i64`, `const currency() -> Currency`, `add(Money)`, `sub(Money)`, `mul_i64(i64)`, `try_cmp(Money) -> Result<Ordering, Error>`, `require_currency(Currency) -> Result<Money, Error>` (returns the amount unchanged when the currency matches, else `CurrencyMismatch`), `const is_zero()`, `const is_negative()`. Derives `Eq` and `Hash`. There is no `PartialOrd`: comparing amounts goes through `try_cmp` so a currency mismatch is an error, not an answer.
+- Public API: `const new(minor, currency)`, `const minor() -> i64`, `const currency() -> Currency`, `checked_add(Money)`, `checked_sub(Money)`, `checked_mul(i64)`, `try_cmp(Money) -> Result<Ordering, Error>`, `require_currency(Currency) -> Result<Money, Error>` (returns the amount unchanged when the currency matches, else `CurrencyMismatch`), `const is_zero()`, `const is_negative()`. Derives `Eq` and `Hash`. There is no `PartialOrd`: comparing amounts goes through `try_cmp` so a currency mismatch is an error, not an answer.
 - Serde: `{"minor":1250,"currency":{"code":"EUR","exponent":2}}` with `minor` as a JSON integer. Unknown fields are rejected.
 
 ### Rate
@@ -37,7 +37,7 @@ Owns the exact arithmetic, tax policies, discount rules, quote invariants, refun
 
 ## Errors
 
-`Error` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, not `#[non_exhaustive]`). Every pricing, money, rate, tax, quote and refund failure returns one of:
+`Error` is a fieldless enum (`Debug`, `Clone`, `PartialEq`, `Eq`, `Display`, `std::error::Error`, no serde, `#[non_exhaustive]`: adding a variant is a compatible change, so consumers matching it need a wildcard arm). Every pricing, money, rate, tax, quote and refund failure returns one of:
 
 | Variant | Returned when |
 | --- | --- |
