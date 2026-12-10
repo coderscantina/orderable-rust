@@ -2,7 +2,7 @@
 
 Branch `task/m02-pricing`, based on the integration branch with milestone 01 merged (`21b131c`). Completed 2026-12-10.
 
-Parity is pending: `tests/parity.rs` and the first consumer parity fixtures are a separate task that runs the pinned V1 code against this API. The parity acceptance criterion is not met by this branch alone.
+Parity landed in a follow-up task, see [Parity](#parity) below: 15 first consumer scenarios pass, two of them carry a pending one-cent decision.
 
 ## Behavior and files
 
@@ -93,11 +93,11 @@ Acceptance criteria covered:
 - Two rules with the same rate and different ids stay separate in `tax_totals()` (fixture `same_rate_distinct_ids`).
 - `proptest`, 1,000 cases per property, about 0.3 s: generated quotes over all four policies, both rounding scopes, caps and stacked or targeted discounts reconcile to the minor unit with no negative net, discount or portion; a foreign currency anywhere in a line or discount returns `CurrencyMismatch`; amounts up to `i64::MAX` and quantities up to `u32::MAX` return `Ok` with all invariants or `Err(Overflow)`, never a panic.
 
-Not verified: first consumer parity (separate task), MSRV 1.99 (no 1.99 toolchain installed; milestone 05 runs it).
+Not verified: MSRV 1.99 (no 1.99 toolchain installed; milestone 05 runs it).
 
 ## Remaining work and follow-ups
 
-- `tests/parity.rs` with V1 fixtures, as a separate task.
+- Decide the two one-cent parity rows (see [Parity](#parity)).
 - `lib.rs` re-exports only the pricing core; milestone 03 adds `diff`, `allocate_refund` and their types.
 - The contract choices listed above (duplicate tax id rejection, zero-share portions, empty target list) are worth a line in the pricing contract.
 
