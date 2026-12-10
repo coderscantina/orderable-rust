@@ -25,8 +25,16 @@
 mod error;
 mod math;
 mod money;
+mod pricing;
+mod quote;
 mod rate;
+mod tax;
 
 pub use error::Error;
 pub use money::{Currency, Money};
+pub use pricing::{Discount, DiscountKind, DiscountTarget, Line, Rounding, quote};
+pub use quote::{LineDiscount, Portion, Quote, QuoteLine};
 pub use rate::Rate;
+pub use tax::{
+    SplitPortion, TaxComponent, TaxMethod, TaxPolicy, TaxPolicyKind, TaxRule, TaxSummary,
+};
