@@ -1,0 +1,22 @@
+[package]
+name = "orderable"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "Exact order pricing and pure payment lifecycle state machines"
+keywords = ["pricing", "tax", "money", "payments", "checkout"]
+categories = ["finance"]
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+proptest = "1.12"
+serde_json = "1.0.157"
+
+[package.metadata.docs.rs]
+all-features = true

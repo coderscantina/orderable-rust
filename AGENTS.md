@@ -19,7 +19,17 @@ Read [docs/README.md](docs/README.md) and follow its reading order. The [technic
 
 ## Checks
 
-None live yet. Once [milestone 01](docs/milestones/01-crate-foundation-and-core-types.md) scaffolds `Cargo.toml`, run `cargo fmt --check`, `cargo clippy --all-targets --no-default-features -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --no-default-features`, `cargo test --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`.
+Run these before handing back. Parallel worktrees set their own `CARGO_TARGET_DIR`.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --no-default-features
+cargo test --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo tree -e normal --no-default-features   # must list only orderable
+```
 
 ## Writing
 
