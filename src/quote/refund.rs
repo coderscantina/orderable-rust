@@ -130,6 +130,61 @@ impl RefundedLine {
     }
 }
 
+/// The refunded amount of one tax id in an [`AllocationPlan`].
+///
+/// ```
+/// use orderable::*;
+///
+/// let eur = Currency::new("EUR", 2)?;
+/// let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+/// let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(1_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+/// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+///
+/// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 1 }])?;
+/// let vat = &plan.tax_totals()[0];
+/// assert_eq!((vat.id(), vat.amount()), ("vat_20", Money::new(167, eur)));
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundTaxTotal {
+    id: String,
+    amount: Money,
+}
+
+impl RefundTaxTotal {
+    /// Returns the tax id.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(1_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 1 }])?;
+    /// assert_eq!(plan.tax_totals()[0].id(), "vat_20");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the refunded amount of this tax id.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(1_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 2 }])?;
+    /// assert_eq!(plan.tax_totals()[0].amount(), Money::new(334, eur));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn amount(&self) -> Money {
+        self.amount
+    }
+}
+
 /// The exact amounts of one refund or partial capture, from
 /// [`allocate_refund`]. Every amount is in the quote currency.
 ///
@@ -142,8 +197,8 @@ impl RefundedLine {
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
 ///
 /// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 3 }])?;
-/// assert_eq!(plan.gross().minor(), order.total());
-/// assert_eq!(plan.tax_totals(), [("vat_20".to_owned(), Money::new(501, eur))]);
+/// assert_eq!(plan.gross(), order.total());
+/// assert_eq!(plan.tax_totals()[0].amount(), Money::new(501, eur));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +207,7 @@ pub struct AllocationPlan {
     gross: Money,
     net: Money,
     tax_total: Money,
-    tax_totals: Vec<(String, Money)>,
+    tax_totals: Vec<RefundTaxTotal>,
 }
 
 impl AllocationPlan {
@@ -230,10 +285,11 @@ impl AllocationPlan {
     /// # let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(1_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
     /// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 1 }])?;
-    /// assert_eq!(plan.tax_totals(), [("vat_20".to_owned(), Money::new(167, eur))]);
+    /// let totals: Vec<_> = plan.tax_totals().iter().map(|t| (t.id(), t.amount())).collect();
+    /// assert_eq!(totals, [("vat_20", Money::new(167, eur))]);
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn tax_totals(&self) -> &[(String, Money)] {
+    pub fn tax_totals(&self) -> &[RefundTaxTotal] {
         &self.tax_totals
     }
 }
@@ -266,7 +322,7 @@ impl AllocationPlan {
 ///
 /// let first = allocate_refund(&order, &[], &[seat(1)])?;
 /// let rest = allocate_refund(&order, &[seat(1)], &[seat(2)])?;
-/// assert_eq!(first.tax_total().minor() + rest.tax_total().minor(), order.tax_total());
+/// assert_eq!(first.tax_total().checked_add(rest.tax_total())?, order.tax_total());
 ///
 /// assert_eq!(allocate_refund(&order, &[seat(1), seat(2)], &[seat(1)]), Err(Error::OverRefund));
 /// # Ok::<(), Error>(())
@@ -348,7 +404,10 @@ pub fn allocate_refund(
         tax_total: Money::new(tax_total, currency),
         tax_totals: tax_totals
             .into_iter()
-            .map(|(id, amount)| (id.to_owned(), Money::new(amount, currency)))
+            .map(|(id, amount)| RefundTaxTotal {
+                id: id.to_owned(),
+                amount: Money::new(amount, currency),
+            })
             .collect(),
         lines,
     })

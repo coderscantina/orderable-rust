@@ -57,12 +57,12 @@ fn main() -> Result<(), orderable::Error> {
     };
 
     let order = quote(eur, Rounding::PerUnit, &[tour], &[partner])?;
-    assert_eq!(order.total(), 20_000);
-    assert_eq!(order.discount_total(), 4_000);
-    assert_eq!(order.tax_total(), 2_576);
-    assert_eq!(order.net(), 17_424);
+    assert_eq!(order.total(), Money::new(20_000, eur));
+    assert_eq!(order.discount_total(), Money::new(4_000, eur));
+    assert_eq!(order.tax_total(), Money::new(2_576, eur));
+    assert_eq!(order.net(), Money::new(17_424, eur));
 
-    let taxes: Vec<_> = order.tax_totals().iter().map(|tax| (tax.id().to_owned(), tax.amount())).collect();
+    let taxes: Vec<_> = order.tax_totals().iter().map(|tax| (tax.id().to_owned(), tax.amount().minor())).collect();
     assert_eq!(taxes, [("vat_10".to_owned(), 910), ("vat_20".to_owned(), 1_666)]);
     Ok(())
 }

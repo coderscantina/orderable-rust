@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use orderable::{
-    Currency, Discount, DiscountKind, DiscountTarget, Error, Line, Money, Quote, Rate, RefundLine,
-    Rounding, SplitPortion, TaxMethod, TaxPolicy, TaxRule, allocate_refund, quote,
+    AllocationPlan, Currency, Discount, DiscountKind, DiscountTarget, Error, Line, Money, Quote,
+    Rate, RefundLine, Rounding, SplitPortion, TaxMethod, TaxPolicy, TaxRule, allocate_refund,
+    quote,
 };
 use proptest::prelude::*;
 
@@ -24,6 +25,13 @@ fn rule(id: &str, percent: &str, method: TaxMethod) -> TaxRule {
         method,
         label: id.into(),
     }
+}
+
+fn tax_totals(plan: &AllocationPlan) -> Vec<(&str, Money)> {
+    plan.tax_totals()
+        .iter()
+        .map(|t| (t.id(), t.amount()))
+        .collect()
 }
 
 fn refund(key: &str, quantity: u32) -> RefundLine {
@@ -75,11 +83,8 @@ fn one_seat_refunds_half_of_every_amount() {
     assert_eq!(plan.tax_total(), money(1_545));
     assert_eq!(plan.net(), money(10_555));
     assert_eq!(
-        plan.tax_totals(),
-        [
-            ("vat_10".to_owned(), money(545)),
-            ("vat_20".to_owned(), money(1_000))
-        ]
+        tax_totals(&plan),
+        [("vat_10", money(545)), ("vat_20", money(1_000))]
     );
     assert_eq!(plan.lines()[0].quantity(), 1);
 }
@@ -91,11 +96,8 @@ fn lines_follow_quote_order_and_sum_to_plan_totals() {
     assert_eq!(keys, ["tour", "extra"]);
     assert_eq!(plan.gross(), money(24_200 + 1_000));
     assert_eq!(
-        plan.tax_totals(),
-        [
-            ("vat_10".to_owned(), money(1_090)),
-            ("vat_20".to_owned(), money(2_167))
-        ]
+        tax_totals(&plan),
+        [("vat_10", money(1_090)), ("vat_20", money(2_167))]
     );
 }
 
@@ -319,15 +321,16 @@ proptest! {
             }
 
             let plan = allocate_refund(&priced, &history, &request).unwrap();
-            prop_assert!(plan.gross().minor() >= 0 && plan.net().minor() >= 0 && plan.tax_total().minor() >= 0);
-            prop_assert_eq!(plan.gross().minor(), plan.net().minor() + plan.tax_total().minor());
+            // Gross and taxes are rounded steps; net is what is left.
+            prop_assert!(plan.gross().minor() >= 0 && plan.tax_total().minor() >= 0);
+            prop_assert_eq!(plan.net().minor(), plan.gross().minor() - plan.tax_total().minor());
             for line in plan.lines() {
-                prop_assert!(line.net().minor() >= 0 && line.tax_total().minor() >= 0);
-                prop_assert_eq!(line.gross().minor(), line.net().minor() + line.tax_total().minor());
+                prop_assert!(line.gross().minor() >= 0 && line.tax_total().minor() >= 0);
+                prop_assert_eq!(line.net().minor(), line.gross().minor() - line.tax_total().minor());
             }
-            for (id, amount) in plan.tax_totals() {
-                prop_assert!(amount.minor() >= 0);
-                *per_id.entry(id.clone()).or_default() += amount.minor();
+            for tax in plan.tax_totals() {
+                prop_assert!(tax.amount().minor() >= 0);
+                *per_id.entry(tax.id().to_owned()).or_default() += tax.amount().minor();
             }
             gross += plan.gross().minor();
             net += plan.net().minor();
@@ -342,13 +345,13 @@ proptest! {
             }
         }
 
-        prop_assert_eq!(gross, priced.total());
-        prop_assert_eq!(net, priced.net());
-        prop_assert_eq!(tax, priced.tax_total());
+        prop_assert_eq!(gross, priced.total().minor());
+        prop_assert_eq!(net, priced.net().minor());
+        prop_assert_eq!(tax, priced.tax_total().minor());
         let expected: BTreeMap<String, i64> = priced
             .tax_totals()
             .iter()
-            .map(|t| (t.id().to_owned(), t.amount()))
+            .map(|t| (t.id().to_owned(), t.amount().minor()))
             .collect();
         prop_assert_eq!(per_id, expected);
     }

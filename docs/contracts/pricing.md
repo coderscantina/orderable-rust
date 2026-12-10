@@ -224,7 +224,7 @@ Every `Quote` guarantees on construction and deserialization:
 - Each `TaxComponent` is `{ id, policy: TaxPolicyKind, rate, base, method, sequence, amount, label }`. `TaxPolicyKind` is the fieldless kind of the line's policy (`Inclusive`, `OriginalBase`, `OrderedRemaining`, `SplitBases`; serialized snake_case).
 - No two components share an `id` with a different `rate` or `method`. `quote()` and `Quote` deserialization return `Err(Error::ConflictingTaxRule)` otherwise.
 - Within one line: portion keys are non-empty and unique, discount keys are unique and every discount amount is `>= 0`. Within one portion: tax ids are non-empty and unique, `sequence >= 1`, `0 <= base <= charged_gross` and `amount >= 0`. These keep `tax_totals()` infallible.
-- Output amounts (`Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`) are plain `i64` minor units of the quote currency, and their accessors return `i64`. The currency lives once on `Quote` (`Quote::currency()`). Output fields are private; only `quote()` and `Quote` deserialization build a `Quote`.
+- Output amounts (`Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`) are stored as `i64` minor units of the quote currency, and their accessors return `Money` in the quote currency (`Quote::currency()`). Each line, portion, discount, tax component and tax summary carries the quote currency for this; the wire format holds it once on `Quote`. `QuoteLine::quantity()` stays `u32`. Output fields are private; only `quote()` and `Quote` deserialization build a `Quote`.
 - `quote.tax_totals() -> Vec<TaxSummary>` is infallible. It groups all `TaxComponent` entries across all lines and portions by `TaxComponent::id` (sorted by `id`), summing `base` and `amount`, carrying `rate`, `method` and the first `label` in line and portion order. Distinct IDs with identical rates remain separate rows.
 
 ## Quote diffing
@@ -236,7 +236,7 @@ Every `Quote` guarantees on construction and deserialization:
 - `TotalChanged { previous, current }`
 - `LineAdded { line_key, total }`
 - `LineRemoved { line_key, total }`
-- `LineChanged { line_key, path, previous: Option<i64>, current: Option<i64> }` (covering `quantity`, `total`, `discount.<key>`, `portion.<key>.charged_gross`, `portion.<key>.discount`, `portion.<key>.tax.<id>`). Values are a count for `quantity` and minor units in the quote currency otherwise; `None` means the discount, portion or tax is absent on that side.
+- `LineChanged { line_key, path, previous: Option<i64>, current: Option<i64> }` (covering `quantity`, `total`, `discount.<key>`, `portion.<key>.charged_gross`, `portion.<key>.discount`, `portion.<key>.tax.<id>`). Values are a count for `quantity` and minor units in the quote currency otherwise; `None` means the discount, portion or tax is absent on that side. Change values stay `i64` in Rust and JSON, unlike the `Money` accessors on `Quote`, since `quantity` is a count and the two quotes may differ in currency.
 
 An empty `Vec` means no currency, rounding, amount, quantity or discount changed. Labels, rates, methods, sequences, tax policy kinds, tax bases and the order of lines and portions are not compared; use `==` for full equality.
 
@@ -263,13 +263,13 @@ Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant na
 
 - Validation: for a line with quantity `q`, let `K` be the total quantity in `already_refunded` for that line and `k` the requested quantity. Unknown keys, duplicate keys in `request`, and `k == 0` return `Err(Error::InvalidRefund)`. `K + k > q` returns `Err(Error::OverRefund)`.
 - Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded gross is `cum(charged_gross, K + k) - cum(charged_gross, K)` (the portion's gross after discount, what was paid) and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion net is refunded gross minus refunded tax. Line and plan totals are sums. An even split refunds even amounts: one of three 100.00 seats refunds exactly 100.00 gross.
-- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<(String, Money)>` (tax id and amount, sorted by id). Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[(String, Money)]`. Every amount in the plan and on `RefundedLine` is `Money` in the quote currency, since the plan carries no currency of its own.
+- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<RefundTaxTotal { id, amount }>` sorted by id. Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[RefundTaxTotal]`. `RefundTaxTotal` has private fields with `id() -> &str` and `amount() -> Money`, and derives `Debug`, `Clone`, `PartialEq` and `Eq`. Every amount in the plan, on `RefundedLine` and on `RefundTaxTotal` is `Money` in the quote currency.
 - Input handling:
   - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History that already exceeds any line's quantity returns `OverRefund`, whether or not that line is requested.
   - An empty `request` returns a plan with no lines, zero totals and empty `tax_totals`.
   - `RefundedLine`s follow quote line order, not request order.
   - `tax_totals` lists every tax id that appears on a refunded line, including ids whose step amount is `0`.
-- `RefundLine`, `RefundedLine` and `AllocationPlan` have no serde derives.
+- `RefundLine`, `RefundedLine`, `RefundTaxTotal` and `AllocationPlan` have no serde derives.
 - Invariant: `cum(a, q) == a` and `cum` never decreases, so every gross and tax step is non-negative, the result does not depend on how the quantity was split across refunds, and once a line is fully refunded the refunded gross, net and per-tax-id amounts equal the frozen quote to the exact minor unit. Net is derived, so a step's net can only go below zero when a portion's taxes round up past its gross by a minor unit, which needs taxes close to the whole portion gross.
 
 ## Serde wire format
@@ -342,13 +342,13 @@ Enabled via `feature = "serde"` (off by default). JSON representation of `Quote`
 ```
 
 Rules:
-- All money fields serialize as plain `i64` minor units (never floats); `currency` appears once on `Quote` (and on standalone `Money` when serialized directly).
+- All money fields serialize as plain `i64` minor units (never floats); `currency` appears once on `Quote` (and on standalone `Money` when serialized directly). The Rust accessors return `Money`; the wire format does not change.
 - `Rate` serializes as a normalized decimal string.
 - `Rounding`, `TaxMethod` and `TaxPolicyKind` serialize as snake_case strings (`"per_unit"`, `"extract"`, `"split_bases"`).
-- Every serialized struct (`Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`, `Money`, `Currency`) rejects unknown fields, so an injected field such as `"hash"` fails to load.
+- `Quote`, `Money` and `Currency` reject unknown fields, including on every nested line, discount, portion and tax component of a quote, so an injected field such as `"hash"` fails to load.
 - Deserializing `Quote` validates `schema_version == 1` and re-runs all mathematical invariants, returning a serde error on any tampering or mismatch.
-- Only `Quote` re-checks invariants on deserialize. `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent` and `TaxSummary` deserialize with type and field checks only; a standalone one cannot become part of a `Quote` without going through `Quote` deserialization or `quote()`.
-- Serde types: `Quote`, `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent`, `TaxSummary`, `TaxPolicyKind`, `TaxMethod`, `Rounding`, `QuoteChange`, `Money`, `Currency` and `Rate`. Pricing inputs (`Line`, `Discount`, `DiscountKind`, `DiscountTarget`, `TaxPolicy`, `TaxRule`, `SplitPortion`) and refund types have none.
+- `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent` and `TaxSummary` implement `Serialize` only, in the shapes shown above without a currency. They carry the quote currency, which the wire format holds once on `Quote`, so they deserialize only as part of a `Quote`.
+- Serde types: `Quote`, `TaxPolicyKind`, `TaxMethod`, `Rounding`, `QuoteChange`, `Money`, `Currency` and `Rate` both ways, plus `Serialize` for `QuoteLine`, `Portion`, `LineDiscount`, `TaxComponent` and `TaxSummary`. Pricing inputs (`Line`, `Discount`, `DiscountKind`, `DiscountTarget`, `TaxPolicy`, `TaxRule`, `SplitPortion`) and refund types have none.
 
 ## First consumer parity rules
 

@@ -186,20 +186,29 @@ fn oracle_values(quote: &Quote, key: &str) -> BTreeMap<String, i64> {
     let line = quote.lines().iter().find(|line| line.key() == key).unwrap();
     let mut values = BTreeMap::from([
         ("quantity".to_owned(), i64::from(line.quantity())),
-        ("total".to_owned(), line.total()),
+        ("total".to_owned(), line.total().minor()),
     ]);
     for discount in line.discounts() {
-        values.insert(format!("discount.{}", discount.key()), discount.amount());
+        values.insert(
+            format!("discount.{}", discount.key()),
+            discount.amount().minor(),
+        );
     }
     for portion in line.portions() {
         let key = portion.key();
         values.insert(
             format!("portion.{key}.charged_gross"),
-            portion.charged_gross(),
+            portion.charged_gross().minor(),
         );
-        values.insert(format!("portion.{key}.discount"), portion.discount());
+        values.insert(
+            format!("portion.{key}.discount"),
+            portion.discount().minor(),
+        );
         for tax in portion.taxes() {
-            values.insert(format!("portion.{key}.tax.{}", tax.id()), tax.amount());
+            values.insert(
+                format!("portion.{key}.tax.{}", tax.id()),
+                tax.amount().minor(),
+            );
         }
     }
     values
@@ -213,10 +222,10 @@ fn oracle(previous: &Quote, current: &Quote) -> Vec<QuoteChange> {
             current: current.rounding(),
         });
     }
-    if previous.total() != current.total() {
+    if previous.total().minor() != current.total().minor() {
         expected.push(QuoteChange::TotalChanged {
-            previous: previous.total(),
-            current: current.total(),
+            previous: previous.total().minor(),
+            current: current.total().minor(),
         });
     }
     let keys = |quote: &Quote| -> BTreeSet<String> {
@@ -230,6 +239,7 @@ fn oracle(previous: &Quote, current: &Quote) -> Vec<QuoteChange> {
             .find(|l| l.key() == key)
             .unwrap()
             .total()
+            .minor()
     };
     for key in before.union(&after) {
         match (before.contains(key), after.contains(key)) {

@@ -7,10 +7,10 @@ mod refund;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use diff::{QuoteChange, diff};
-pub use refund::{AllocationPlan, RefundLine, RefundedLine, allocate_refund};
+pub use refund::{AllocationPlan, RefundLine, RefundTaxTotal, RefundedLine, allocate_refund};
 
 use crate::math::to_i64;
-use crate::{Currency, Error, Rate, Rounding, TaxComponent, TaxMethod, TaxSummary};
+use crate::{Currency, Error, Money, Rate, Rounding, TaxComponent, TaxMethod, TaxSummary};
 
 /// Sums minor units exactly, returning [`Error::Overflow`] if the total does
 /// not fit in `i64`.
@@ -18,7 +18,7 @@ pub(crate) fn sum_minor(amounts: impl IntoIterator<Item = i64>) -> Result<i64, E
     to_i64(amounts.into_iter().map(i128::from).sum())
 }
 
-/// A priced order. Every amount is in minor units of [`Quote::currency`].
+/// A priced order. Every amount is in [`Quote::currency`].
 ///
 /// A `Quote` always satisfies its invariants: totals reconcile to the minor
 /// unit across lines, portions and taxes, no amount is negative and one tax
@@ -32,7 +32,7 @@ pub(crate) fn sum_minor(amounts: impl IntoIterator<Item = i64>) -> Result<i64, E
 /// let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
 ///
-/// assert_eq!((order.total(), order.tax_total(), order.net()), (10_000, 1_667, 8_333));
+/// assert_eq!((order.total().minor(), order.tax_total().minor(), order.net().minor()), (10_000, 1_667, 8_333));
 /// # Ok::<(), Error>(())
 /// ```
 ///
@@ -142,11 +142,11 @@ impl Quote {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.total(), 10_000);
+    /// assert_eq!(order.total(), Money::new(10_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn total(&self) -> i64 {
-        self.total
+    pub fn total(&self) -> Money {
+        Money::new(self.total, self.currency)
     }
 
     /// Returns the total without taxes.
@@ -157,11 +157,11 @@ impl Quote {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.net(), 8_333);
+    /// assert_eq!(order.net(), Money::new(8_333, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn net(&self) -> i64 {
-        self.net
+    pub fn net(&self) -> Money {
+        Money::new(self.net, self.currency)
     }
 
     /// Returns the sum of all taxes.
@@ -172,11 +172,11 @@ impl Quote {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.tax_total(), 1_667);
+    /// assert_eq!(order.tax_total(), Money::new(1_667, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn tax_total(&self) -> i64 {
-        self.tax_total
+    pub fn tax_total(&self) -> Money {
+        Money::new(self.tax_total, self.currency)
     }
 
     /// Returns the sum of all discounts.
@@ -188,11 +188,11 @@ impl Quote {
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// let off = Discount { key: "promo".into(), kind: DiscountKind::Fixed(Money::new(500, eur)), target: DiscountTarget::All, stacks: false };
     /// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
-    /// assert_eq!(order.discount_total(), 500);
+    /// assert_eq!(order.discount_total(), Money::new(500, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn discount_total(&self) -> i64 {
-        self.discount_total
+    pub fn discount_total(&self) -> Money {
+        Money::new(self.discount_total, self.currency)
     }
 
     /// Returns the priced lines in input order.
@@ -228,7 +228,7 @@ impl Quote {
     /// let order = quote(eur, Rounding::PerUnit, &[line("a", "vat_a"), line("b", "vat_b")], &[])?;
     ///
     /// let ids: Vec<_> = order.tax_totals().iter().map(|t| (t.id().to_owned(), t.amount())).collect();
-    /// assert_eq!(ids, [("vat_a".to_owned(), 1_667), ("vat_b".to_owned(), 1_667)]);
+    /// assert_eq!(ids, [("vat_a".to_owned(), Money::new(1_667, eur)), ("vat_b".to_owned(), Money::new(1_667, eur))]);
     /// # Ok::<(), Error>(())
     /// ```
     pub fn tax_totals(&self) -> Vec<TaxSummary> {
@@ -246,6 +246,7 @@ impl Quote {
                 base: 0,
                 amount: 0,
                 label: tax.label.clone(),
+                currency: self.currency,
             });
             // Bases and amounts of one id never exceed the quote total, which
             // fits in i64, so these never saturate.
@@ -256,8 +257,7 @@ impl Quote {
     }
 }
 
-/// One priced line of a [`Quote`]. Amounts are minor units of the quote
-/// currency.
+/// One priced line of a [`Quote`]. Amounts are in the quote currency.
 ///
 /// ```
 /// use orderable::*;
@@ -268,12 +268,11 @@ impl Quote {
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
 ///
 /// let priced = &order.lines()[0];
-/// assert_eq!((priced.quantity(), priced.total(), priced.tax_total()), (2, 10_000, 1_666));
+/// assert_eq!((priced.quantity(), priced.total().minor(), priced.tax_total().minor()), (2, 10_000, 1_666));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct QuoteLine {
     pub(crate) key: String,
     pub(crate) quantity: u32,
@@ -283,6 +282,8 @@ pub struct QuoteLine {
     pub(crate) discount_total: i64,
     pub(crate) discounts: Vec<LineDiscount>,
     pub(crate) portions: Vec<Portion>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) currency: Currency,
 }
 
 impl QuoteLine {
@@ -345,11 +346,11 @@ impl QuoteLine {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].total(), 10_000);
+    /// assert_eq!(order.lines()[0].total(), Money::new(10_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn total(&self) -> i64 {
-        self.total
+    pub fn total(&self) -> Money {
+        Money::new(self.total, self.currency)
     }
 
     /// Returns the line total without taxes.
@@ -360,11 +361,11 @@ impl QuoteLine {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].net(), 8_334);
+    /// assert_eq!(order.lines()[0].net(), Money::new(8_334, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn net(&self) -> i64 {
-        self.net
+    pub fn net(&self) -> Money {
+        Money::new(self.net, self.currency)
     }
 
     /// Returns the sum of the line's taxes.
@@ -375,11 +376,11 @@ impl QuoteLine {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].tax_total(), 1_666);
+    /// assert_eq!(order.lines()[0].tax_total(), Money::new(1_666, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn tax_total(&self) -> i64 {
-        self.tax_total
+    pub fn tax_total(&self) -> Money {
+        Money::new(self.tax_total, self.currency)
     }
 
     /// Returns the sum of the line's discounts.
@@ -390,11 +391,11 @@ impl QuoteLine {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(5_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].discount_total(), 0);
+    /// assert_eq!(order.lines()[0].discount_total(), Money::new(0, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn discount_total(&self) -> i64 {
-        self.discount_total
+    pub fn discount_total(&self) -> Money {
+        Money::new(self.discount_total, self.currency)
     }
 
     /// Returns the positive discounts the line received, in discount order.
@@ -429,8 +430,8 @@ impl QuoteLine {
     }
 }
 
-/// The part of a line taxed by one set of rules. Amounts are minor units of
-/// the quote currency.
+/// The part of a line taxed by one set of rules. Amounts are in the quote
+/// currency.
 ///
 /// [`TaxPolicy::SplitBases`](crate::TaxPolicy::SplitBases) produces one
 /// portion per split key plus `"untaxed"`; every other policy produces a
@@ -446,12 +447,11 @@ impl QuoteLine {
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
 ///
 /// let portion = &order.lines()[0].portions()[0];
-/// assert_eq!((portion.charged_gross(), portion.discount(), portion.tax_total()), (10_800, 1_200, 1_800));
+/// assert_eq!((portion.charged_gross().minor(), portion.discount().minor(), portion.tax_total().minor()), (10_800, 1_200, 1_800));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct Portion {
     pub(crate) key: String,
     pub(crate) charged_gross: i64,
@@ -459,6 +459,8 @@ pub struct Portion {
     pub(crate) net: i64,
     pub(crate) tax_total: i64,
     pub(crate) taxes: Vec<TaxComponent>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) currency: Currency,
 }
 
 impl Portion {
@@ -510,11 +512,11 @@ impl Portion {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].portions()[0].charged_gross(), 12_000);
+    /// assert_eq!(order.lines()[0].portions()[0].charged_gross(), Money::new(12_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn charged_gross(&self) -> i64 {
-        self.charged_gross
+    pub fn charged_gross(&self) -> Money {
+        Money::new(self.charged_gross, self.currency)
     }
 
     /// Returns this portion's share of the line discount.
@@ -525,11 +527,11 @@ impl Portion {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].portions()[0].discount(), 0);
+    /// assert_eq!(order.lines()[0].portions()[0].discount(), Money::new(0, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn discount(&self) -> i64 {
-        self.discount
+    pub fn discount(&self) -> Money {
+        Money::new(self.discount, self.currency)
     }
 
     /// Returns the charged gross without taxes.
@@ -540,11 +542,11 @@ impl Portion {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].portions()[0].net(), 10_000);
+    /// assert_eq!(order.lines()[0].portions()[0].net(), Money::new(10_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn net(&self) -> i64 {
-        self.net
+    pub fn net(&self) -> Money {
+        Money::new(self.net, self.currency)
     }
 
     /// Returns the sum of this portion's taxes.
@@ -555,11 +557,11 @@ impl Portion {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.lines()[0].portions()[0].tax_total(), 2_000);
+    /// assert_eq!(order.lines()[0].portions()[0].tax_total(), Money::new(2_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn tax_total(&self) -> i64 {
-        self.tax_total
+    pub fn tax_total(&self) -> Money {
+        Money::new(self.tax_total, self.currency)
     }
 
     /// Returns the taxes on this portion in rule order.
@@ -578,8 +580,8 @@ impl Portion {
     }
 }
 
-/// The share of one discount a line received. The amount is in minor units of
-/// the quote currency and always positive on a priced quote.
+/// The share of one discount a line received. The amount is in the quote
+/// currency and always positive on a priced quote.
 ///
 /// ```
 /// use orderable::*;
@@ -591,15 +593,16 @@ impl Portion {
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
 ///
 /// let discount = &order.lines()[0].discounts()[0];
-/// assert_eq!((discount.key(), discount.amount()), ("partner-10", 1_200));
+/// assert_eq!((discount.key(), discount.amount()), ("partner-10", Money::new(1_200, eur)));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct LineDiscount {
     pub(crate) key: String,
     pub(crate) amount: i64,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) currency: Currency,
 }
 
 impl LineDiscount {
@@ -628,11 +631,11 @@ impl LineDiscount {
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let off = Discount { key: "partner-10".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[off])?;
-    /// assert_eq!(order.lines()[0].discounts()[0].amount(), 1_200);
+    /// assert_eq!(order.lines()[0].discounts()[0].amount(), Money::new(1_200, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn amount(&self) -> i64 {
-        self.amount
+    pub fn amount(&self) -> Money {
+        Money::new(self.amount, self.currency)
     }
 }
 
@@ -642,8 +645,8 @@ mod serde_impl {
     use serde::ser::SerializeStruct;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::{Quote, QuoteLine};
-    use crate::{Currency, Rounding};
+    use super::{LineDiscount, Portion, Quote, QuoteLine};
+    use crate::{Currency, Rate, Rounding, TaxComponent, TaxMethod, TaxPolicyKind};
 
     /// The only wire format version this crate reads and writes.
     const SCHEMA_VERSION: u32 = 1;
@@ -673,7 +676,104 @@ mod serde_impl {
         net: i64,
         tax_total: i64,
         discount_total: i64,
-        lines: Vec<QuoteLine>,
+        lines: Vec<LineRepr>,
+    }
+
+    // Lines, portions, discounts and taxes carry the quote currency, which
+    // the wire format holds once on the quote, so they only deserialize as
+    // part of a quote.
+    #[derive(Deserialize)]
+    #[serde(rename = "QuoteLine", deny_unknown_fields)]
+    struct LineRepr {
+        key: String,
+        quantity: u32,
+        total: i64,
+        net: i64,
+        tax_total: i64,
+        discount_total: i64,
+        discounts: Vec<DiscountRepr>,
+        portions: Vec<PortionRepr>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "LineDiscount", deny_unknown_fields)]
+    struct DiscountRepr {
+        key: String,
+        amount: i64,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "Portion", deny_unknown_fields)]
+    struct PortionRepr {
+        key: String,
+        charged_gross: i64,
+        discount: i64,
+        net: i64,
+        tax_total: i64,
+        taxes: Vec<TaxRepr>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename = "TaxComponent", deny_unknown_fields)]
+    struct TaxRepr {
+        id: String,
+        policy: TaxPolicyKind,
+        rate: Rate,
+        base: i64,
+        method: TaxMethod,
+        sequence: u32,
+        amount: i64,
+        label: String,
+    }
+
+    impl LineRepr {
+        fn into_line(self, currency: Currency) -> QuoteLine {
+            QuoteLine {
+                key: self.key,
+                quantity: self.quantity,
+                total: self.total,
+                net: self.net,
+                tax_total: self.tax_total,
+                discount_total: self.discount_total,
+                discounts: self
+                    .discounts
+                    .into_iter()
+                    .map(|d| LineDiscount {
+                        key: d.key,
+                        amount: d.amount,
+                        currency,
+                    })
+                    .collect(),
+                portions: self
+                    .portions
+                    .into_iter()
+                    .map(|p| Portion {
+                        key: p.key,
+                        charged_gross: p.charged_gross,
+                        discount: p.discount,
+                        net: p.net,
+                        tax_total: p.tax_total,
+                        taxes: p
+                            .taxes
+                            .into_iter()
+                            .map(|t| TaxComponent {
+                                id: t.id,
+                                policy: t.policy,
+                                rate: t.rate,
+                                base: t.base,
+                                method: t.method,
+                                sequence: t.sequence,
+                                amount: t.amount,
+                                label: t.label,
+                                currency,
+                            })
+                            .collect(),
+                        currency,
+                    })
+                    .collect(),
+                currency,
+            }
+        }
     }
 
     impl<'de> Deserialize<'de> for Quote {
@@ -692,7 +792,10 @@ mod serde_impl {
                 repr.net,
                 repr.tax_total,
                 repr.discount_total,
-                repr.lines,
+                repr.lines
+                    .into_iter()
+                    .map(|line| line.into_line(repr.currency))
+                    .collect(),
             )
             .map_err(D::Error::custom)
         }

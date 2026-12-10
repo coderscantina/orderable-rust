@@ -100,16 +100,19 @@ fn split_base_tour_with_capped_partner_discount() {
     let order = price(12_000);
 
     // 20% of the 100.00 cap per seat, not of the 120.00 price.
-    assert_eq!(order.discount_total(), 3 * 2_000);
-    assert_eq!(order.total(), 3 * 10_000);
-    assert_eq!(order.total(), order.net() + order.tax_total());
+    assert_eq!(order.discount_total(), money(3 * 2_000));
+    assert_eq!(order.total(), money(3 * 10_000));
+    assert_eq!(
+        order.total(),
+        order.net().checked_add(order.tax_total()).unwrap()
+    );
 
     let line = &order.lines()[0];
     assert_eq!(line.discounts()[0].key(), "partner-20");
     let portions: Vec<_> = line
         .portions()
         .iter()
-        .map(|p| (p.key(), p.charged_gross(), p.discount()))
+        .map(|p| (p.key(), p.charged_gross().minor(), p.discount().minor()))
         .collect();
     // 30,000 charged and 6,000 discount split 5:5:2 by the shares.
     assert_eq!(
@@ -127,7 +130,7 @@ fn split_base_tour_with_capped_partner_discount() {
     let taxes: Vec<_> = order
         .tax_totals()
         .iter()
-        .map(|t| (t.id().to_owned(), t.base(), t.amount()))
+        .map(|t| (t.id().to_owned(), t.base().minor(), t.amount().minor()))
         .collect();
     assert_eq!(
         taxes,
@@ -178,7 +181,7 @@ fn tampered_snapshot_fails_to_load() {
 #[test]
 fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
     let order = freeze(&price(12_000));
-    let total = money(order.total());
+    let total = order.total();
 
     // Payment: one attempt for the quote total, completed by verified
     // evidence that matches amount, currency, account and reference.
@@ -198,9 +201,9 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
         outcome: ProviderOutcome::Paid,
     };
     for wrong in [
-        evidence(money(order.total() - 1), "order-1042"),
+        evidence(money(total.minor() - 1), "order-1042"),
         evidence(
-            Money::new(order.total(), Currency::new("USD", 2).unwrap()),
+            Money::new(total.minor(), Currency::new("USD", 2).unwrap()),
             "order-1042",
         ),
         evidence(total, "order-1043"),
@@ -235,12 +238,14 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
     // up, so one seat returns 100.01 and the last two return 199.99.
     let plan = allocate_refund(&order, &[], &[seat(1)]).unwrap();
     assert_eq!(amounts(&plan), (10_001, 8_928, 1_073));
+    let refunded_taxes: Vec<_> = plan
+        .tax_totals()
+        .iter()
+        .map(|t| (t.id(), t.amount()))
+        .collect();
     assert_eq!(
-        plan.tax_totals(),
-        [
-            ("vat_10".to_owned(), money(379)),
-            ("vat_20".to_owned(), money(694)),
-        ]
+        refunded_taxes,
+        [("vat_10", money(379)), ("vat_20", money(694))]
     );
 
     let recorded = CancellationState::Recorded {
@@ -285,9 +290,9 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
     assert_eq!(
         amounts(&rest),
         (
-            order.total() - 10_001,
-            order.net() - 8_928,
-            order.tax_total() - 1_073
+            order.total().minor() - 10_001,
+            order.net().minor() - 8_928,
+            order.tax_total().minor() - 1_073
         )
     );
     assert_eq!(
@@ -298,7 +303,7 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
         transition_attempt(
             &paid,
             AttemptEvent::RecordRefund {
-                amount: money(order.total()),
+                amount: order.total(),
             },
         ),
         Err(TransitionError::OverSettlement)

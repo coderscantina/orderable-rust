@@ -126,23 +126,23 @@ struct PricedLine<'a> {
 
 fn priced<'a>(quote: &'a Quote, tax_totals: &'a [TaxSummary]) -> Priced<'a> {
     Priced {
-        total: quote.total(),
-        net: quote.net(),
-        tax: quote.tax_total(),
-        discount: quote.discount_total(),
+        total: quote.total().minor(),
+        net: quote.net().minor(),
+        tax: quote.tax_total().minor(),
+        discount: quote.discount_total().minor(),
         lines: quote
             .lines()
             .iter()
             .map(|line| PricedLine {
                 key: line.key(),
-                total: line.total(),
-                net: line.net(),
-                tax: line.tax_total(),
-                discount: line.discount_total(),
+                total: line.total().minor(),
+                net: line.net().minor(),
+                tax: line.tax_total().minor(),
+                discount: line.discount_total().minor(),
                 discounts: line
                     .discounts()
                     .iter()
-                    .map(|d| (d.key(), d.amount()))
+                    .map(|d| (d.key(), d.amount().minor()))
                     .collect(),
                 portions: line
                     .portions()
@@ -150,10 +150,10 @@ fn priced<'a>(quote: &'a Quote, tax_totals: &'a [TaxSummary]) -> Priced<'a> {
                     .map(|p| {
                         (
                             p.key(),
-                            p.charged_gross(),
-                            p.discount(),
-                            p.tax_total(),
-                            p.net(),
+                            p.charged_gross().minor(),
+                            p.discount().minor(),
+                            p.tax_total().minor(),
+                            p.net().minor(),
                         )
                     })
                     .collect(),
@@ -161,7 +161,7 @@ fn priced<'a>(quote: &'a Quote, tax_totals: &'a [TaxSummary]) -> Priced<'a> {
             .collect(),
         tax_totals: tax_totals
             .iter()
-            .map(|t| (t.id(), t.base(), t.amount()))
+            .map(|t| (t.id(), t.base().minor(), t.amount().minor()))
             .collect(),
     }
 }

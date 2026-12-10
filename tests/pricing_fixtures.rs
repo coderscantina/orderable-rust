@@ -107,7 +107,7 @@ fn taxes(quote: &Quote) -> Vec<i64> {
         .portions()
         .iter()
         .flat_map(|portion| portion.taxes())
-        .map(|tax| tax.amount())
+        .map(|tax| tax.amount().minor())
         .collect()
 }
 
@@ -116,7 +116,14 @@ fn portions(quote: &Quote) -> Vec<(&str, i64, i64, i64)> {
     quote.lines()[0]
         .portions()
         .iter()
-        .map(|p| (p.key(), p.charged_gross(), p.discount(), p.tax_total()))
+        .map(|p| {
+            (
+                p.key(),
+                p.charged_gross().minor(),
+                p.discount().minor(),
+                p.tax_total().minor(),
+            )
+        })
         .collect()
 }
 
@@ -124,14 +131,17 @@ fn line_discounts(quote: &Quote, index: usize) -> Vec<i64> {
     quote.lines()[index]
         .discounts()
         .iter()
-        .map(|d| d.amount())
+        .map(|d| d.amount().minor())
         .collect()
 }
 
 #[test]
 fn inclusive_20() {
     let q = price(Rounding::PerUnit, &[vat20_line("a", 1, 10_000)], &[]);
-    assert_eq!((q.total(), q.tax_total(), q.net()), (10_000, 1_667, 8_333));
+    assert_eq!(
+        (q.total().minor(), q.tax_total().minor(), q.net().minor()),
+        (10_000, 1_667, 8_333)
+    );
 }
 
 #[test]
@@ -142,7 +152,7 @@ fn brazil_original_base() {
     ]);
     let q = price(Rounding::PerUnit, &[line("a", 1, 10_000, policy)], &[]);
     assert_eq!(taxes(&q), [925, 500]);
-    assert_eq!(q.net(), 8_575);
+    assert_eq!(q.net().minor(), 8_575);
 }
 
 #[test]
@@ -153,7 +163,7 @@ fn georgia_seeded() {
     ]);
     let q = price(Rounding::PerUnit, &[line("a", 1, 10_000, policy)], &[]);
     assert_eq!(taxes(&q), [0, 2_500]);
-    assert_eq!(q.net(), 7_500);
+    assert_eq!(q.net().minor(), 7_500);
 }
 
 #[test]
@@ -164,11 +174,11 @@ fn georgia_v1_legacy() {
     ]);
     let q = price(Rounding::PerUnit, &[line("a", 1, 10_000, policy)], &[]);
     assert_eq!(taxes(&q), [909, 2_273]);
-    assert_eq!(q.net(), 6_818);
+    assert_eq!(q.net().minor(), 6_818);
     let bases: Vec<i64> = q.lines()[0].portions()[0]
         .taxes()
         .iter()
-        .map(|t| t.base())
+        .map(|t| t.base().minor())
         .collect();
     assert_eq!(bases, [10_000, 9_091]);
 }
@@ -181,7 +191,7 @@ fn split_base() {
         &[],
     );
     assert_eq!(taxes(&q), [1_000, 545]);
-    assert_eq!(q.net(), 10_455);
+    assert_eq!(q.net().minor(), 10_455);
 }
 
 #[test]
@@ -192,21 +202,21 @@ fn split_base_10_percent_off() {
             &[line("tour", 1, 12_000, tour_split(0))],
             &[percent_off("partner-10", "10")],
         );
-        assert_eq!(q.total(), 10_800);
+        assert_eq!(q.total().minor(), 10_800);
         assert_eq!(
             portions(&q),
             [("standard", 5_400, 600, 900), ("reduced", 5_400, 600, 491)]
         );
         assert_eq!(taxes(&q), [900, 491]);
-        assert_eq!(q.net(), 9_409);
+        assert_eq!(q.net().minor(), 9_409);
     }
 }
 
 #[test]
 fn rounding_scope_tax() {
     let lines = [vat20_line("a", 3, 3)];
-    assert_eq!(price(Rounding::PerUnit, &lines, &[]).tax_total(), 3);
-    assert_eq!(price(Rounding::PerLine, &lines, &[]).tax_total(), 2);
+    assert_eq!(price(Rounding::PerUnit, &lines, &[]).tax_total().minor(), 3);
+    assert_eq!(price(Rounding::PerLine, &lines, &[]).tax_total().minor(), 2);
 }
 
 #[test]
@@ -214,10 +224,13 @@ fn rounding_scope_percent_discount() {
     let lines = [vat20_line("a", 3, 3_333)];
     let off = [percent_off("partner-10", "10")];
     let per_unit = price(Rounding::PerUnit, &lines, &off);
-    assert_eq!((per_unit.discount_total(), per_unit.total()), (999, 9_000));
+    assert_eq!(
+        (per_unit.discount_total().minor(), per_unit.total().minor()),
+        (999, 9_000)
+    );
     let per_line = price(Rounding::PerLine, &lines, &off);
     assert_eq!(
-        (per_line.discount_total(), per_line.total()),
+        (per_line.discount_total().minor(), per_line.total().minor()),
         (1_000, 8_999)
     );
 }
@@ -246,7 +259,10 @@ fn deductible_cap_percent() {
         ..vat20_line("a", 1, 12_000)
     };
     let q = price(Rounding::PerUnit, &[capped], &[percent_off("p", "20")]);
-    assert_eq!((q.discount_total(), q.total()), (2_000, 10_000));
+    assert_eq!(
+        (q.discount_total().minor(), q.total().minor()),
+        (2_000, 10_000)
+    );
 }
 
 #[test]
@@ -256,7 +272,10 @@ fn deductible_cap_fixed() {
         ..vat20_line("a", 1, 12_000)
     };
     let q = price(Rounding::PerUnit, &[capped], &[fixed_off("f", 11_000)]);
-    assert_eq!((q.discount_total(), q.total()), (10_000, 2_000));
+    assert_eq!(
+        (q.discount_total().minor(), q.total().minor()),
+        (10_000, 2_000)
+    );
 }
 
 #[test]
@@ -282,10 +301,10 @@ fn stacking_and_clipping() {
     ];
     let q = price(Rounding::PerLine, &lines, &discounts);
     assert_eq!(line_discounts(&q, 0), [2_000, 800]);
-    assert_eq!(q.lines()[0].total(), 7_200);
+    assert_eq!(q.lines()[0].total().minor(), 7_200);
     assert_eq!(line_discounts(&q, 1), [1_000, 400, 3_600]);
-    assert_eq!(q.lines()[1].total(), 0);
-    assert_eq!(q.total(), 7_200);
+    assert_eq!(q.lines()[1].total().minor(), 0);
+    assert_eq!(q.total().minor(), 7_200);
 }
 
 #[test]
@@ -297,7 +316,7 @@ fn deterministic_tie_break() {
         let mut off: Vec<(&str, i64)> = q
             .lines()
             .iter()
-            .map(|l| (l.key(), l.discount_total()))
+            .map(|l| (l.key(), l.discount_total().minor()))
             .collect();
         off.sort();
         assert_eq!(off, [("a", 1), ("b", 1), ("c", 0)]);
@@ -312,7 +331,11 @@ fn per_unit_uneven_split() {
         &[fixed_off("f", 1)],
     );
     assert_eq!(
-        (q.total(), q.discount_total(), q.tax_total()),
+        (
+            q.total().minor(),
+            q.discount_total().minor(),
+            q.tax_total().minor()
+        ),
         (2_999, 1, 501)
     );
 }
@@ -326,7 +349,7 @@ fn same_rate_distinct_ids() {
     let totals = price(Rounding::PerUnit, &lines, &[]).tax_totals();
     let rows: Vec<(&str, i64, i64)> = totals
         .iter()
-        .map(|t| (t.id(), t.base(), t.amount()))
+        .map(|t| (t.id(), t.base().minor(), t.amount().minor()))
         .collect();
     assert_eq!(rows, [("vat_a", 10_000, 1_667), ("vat_b", 10_000, 1_667)]);
 }

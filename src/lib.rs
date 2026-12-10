@@ -39,7 +39,8 @@
 //! let partner = Discount { key: "partner".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
 //!
 //! let order = quote(eur, Rounding::PerUnit, &[line], &[partner])?;
-//! assert_eq!((order.total(), order.discount_total(), order.tax_total()), (9_000, 1_000, 1_500));
+//! assert_eq!(order.total(), Money::new(9_000, eur));
+//! assert_eq!((order.discount_total().minor(), order.tax_total().minor()), (1_000, 1_500));
 //! # Ok::<(), Error>(())
 //! ```
 //!
@@ -67,7 +68,9 @@
 //! - `serde` (off by default) derives `Serialize` and `Deserialize` without
 //!   floats: amounts are integer minor units and rates are decimal strings.
 //!   [`Quote`] snapshots carry `"schema_version": 1` and re-check every
-//!   invariant when they load, so a tampered snapshot fails. [`QuoteChange`]
+//!   invariant when they load, so a tampered snapshot fails. The currency
+//!   appears once on the quote, so its lines, portions, discounts and taxes
+//!   serialize on their own but only load as part of a quote. [`QuoteChange`]
 //!   and every lifecycle state, event and effect serialize too, so states can
 //!   be stored and effects queued. Pricing inputs and refund plans do not
 //!   serialize.
@@ -88,8 +91,8 @@ pub use error::Error;
 pub use money::{Currency, Money};
 pub use pricing::{Discount, DiscountKind, DiscountTarget, Line, Rounding, quote};
 pub use quote::{
-    AllocationPlan, LineDiscount, Portion, Quote, QuoteChange, QuoteLine, RefundLine, RefundedLine,
-    allocate_refund, diff,
+    AllocationPlan, LineDiscount, Portion, Quote, QuoteChange, QuoteLine, RefundLine,
+    RefundTaxTotal, RefundedLine, allocate_refund, diff,
 };
 pub use rate::Rate;
 pub use tax::{

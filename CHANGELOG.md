@@ -11,8 +11,8 @@ First release.
 - `Currency` and `Money`: `i64` minor units with a validated three-letter code and an exponent of 0 to 4, checked arithmetic and same-currency enforcement.
 - `Rate`: exact non-negative decimals parsed from strings, never floats, with `i128` intermediate math and half-up rounding away from zero.
 - `quote()`: prices gross `Line`s under four tax policies (`Inclusive`, `OriginalBase`, `OrderedRemaining`, `SplitBases`), applies ordered percent or fixed `Discount`s with opt-in stacking, line targeting and per-unit discount base caps, and rounds per unit or per line.
-- `Quote`: an immutable, validated result with lines, portions, line discounts, tax components and `tax_totals()` grouped by tax id.
+- `Quote`: an immutable, validated result with lines, portions, line discounts, tax components and `tax_totals()` grouped by tax id. Every amount accessor returns `Money` in the quote currency.
 - `diff()`: structured `QuoteChange`s between a stored and a recomputed quote.
-- `allocate_refund()`: exact refund and partial-capture amounts by line quantity against a frozen quote, per line and per tax id.
+- `allocate_refund()`: exact refund and partial-capture amounts by line quantity against a frozen quote, per line and per tax id (`RefundTaxTotal`). Even splits refund even gross amounts.
 - `lifecycle`: pure state machines for payment attempts (`transition_attempt`), outbound provider operations (`transition_operation`) and cancellations (`transition_cancellation`), with verified evidence matching, claims on authorized attempts and late-payment compensation.
 - `serde` feature, off by default: float-free JSON for money, rates, quotes (`schema_version` 1, invariants re-checked on load), quote changes and lifecycle states, events and effects.

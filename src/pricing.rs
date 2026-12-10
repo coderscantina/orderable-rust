@@ -17,8 +17,8 @@ use crate::{Currency, Error, Money, Rate, TaxPolicy};
 /// let off = Discount { key: "promo".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
 ///
 /// let discount = |rounding| quote(eur, rounding, &[line.clone()], &[off.clone()]).map(|q| q.discount_total());
-/// assert_eq!(discount(Rounding::PerUnit)?, 999);
-/// assert_eq!(discount(Rounding::PerLine)?, 1_000);
+/// assert_eq!(discount(Rounding::PerUnit)?, Money::new(999, eur));
+/// assert_eq!(discount(Rounding::PerLine)?, Money::new(1_000, eur));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,10 +168,10 @@ impl DiscountTarget {
 /// let partner = Discount { key: "partner".into(), kind: DiscountKind::Percent(Rate::percent("10")?), target: DiscountTarget::All, stacks: false };
 ///
 /// let per_unit = quote(eur, Rounding::PerUnit, &[line.clone()], &[partner.clone()])?;
-/// assert_eq!((per_unit.discount_total(), per_unit.total()), (999, 9_000));
+/// assert_eq!((per_unit.discount_total().minor(), per_unit.total().minor()), (999, 9_000));
 ///
 /// let per_line = quote(eur, Rounding::PerLine, &[line], &[partner])?;
-/// assert_eq!((per_line.discount_total(), per_line.total()), (1_000, 8_999));
+/// assert_eq!((per_line.discount_total().minor(), per_line.total().minor()), (1_000, 8_999));
 /// # Ok::<(), Error>(())
 /// ```
 pub fn quote(
@@ -188,21 +188,21 @@ pub fn quote(
         .map(LineState::new)
         .collect::<Result<Vec<_>, _>>()?;
     for discount in discounts {
-        apply_discount(rounding, discount, lines, &mut states)?;
+        apply_discount(currency, rounding, discount, lines, &mut states)?;
     }
 
     let lines = lines
         .iter()
         .zip(states)
-        .map(|(line, state)| price_line(rounding, line, state))
+        .map(|(line, state)| price_line(currency, rounding, line, state))
         .collect::<Result<Vec<_>, _>>()?;
     Quote::from_parts(
         currency,
         rounding,
-        sum_minor(lines.iter().map(QuoteLine::total))?,
-        sum_minor(lines.iter().map(QuoteLine::net))?,
-        sum_minor(lines.iter().map(QuoteLine::tax_total))?,
-        sum_minor(lines.iter().map(QuoteLine::discount_total))?,
+        sum_minor(lines.iter().map(|line| line.total))?,
+        sum_minor(lines.iter().map(|line| line.net))?,
+        sum_minor(lines.iter().map(|line| line.tax_total))?,
+        sum_minor(lines.iter().map(|line| line.discount_total))?,
         lines,
     )
 }
@@ -301,6 +301,7 @@ impl LineState {
 }
 
 fn apply_discount(
+    currency: Currency,
     rounding: Rounding,
     discount: &Discount,
     lines: &[Line],
@@ -341,6 +342,7 @@ fn apply_discount(
             state.discounts.push(LineDiscount {
                 key: discount.key.clone(),
                 amount: share,
+                currency,
             });
         }
     }
@@ -365,7 +367,12 @@ fn per_unit_off(eligible: i64, quantity: u32, rate: Rate) -> Result<i64, Error> 
     )
 }
 
-fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<QuoteLine, Error> {
+fn price_line(
+    currency: Currency,
+    rounding: Rounding,
+    line: &Line,
+    state: LineState,
+) -> Result<QuoteLine, Error> {
     let unit_gross = line.unit_gross.minor();
     let quantity = i64::from(line.quantity);
     // PerUnit splits one unit and scales each share by the quantity; PerLine
@@ -377,7 +384,7 @@ fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<Quote
     let split_per_unit =
         rounding == Rounding::PerUnit && matches!(line.tax, TaxPolicy::SplitBases { .. });
 
-    let discount_total = sum_minor(state.discounts.iter().map(LineDiscount::amount))?;
+    let discount_total = sum_minor(state.discounts.iter().map(|discount| discount.amount))?;
     // Each share is at most the unit gross, and the line gross fits.
     let weights: Vec<(&str, i64)> = shares
         .iter()
@@ -393,15 +400,16 @@ fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<Quote
             let charged_gross = gross - discount;
             let taxes = if split_per_unit {
                 line.tax.split_components(
-                    share.rules,
-                    share.gross,
+                    currency,
+                    share,
                     unit_gross,
                     discount_total,
                     units,
                     charged_gross,
                 )?
             } else {
-                line.tax.components(share.rules, charged_gross, units)?
+                line.tax
+                    .components(currency, share.rules, charged_gross, units)?
             };
             let tax_total = sum_minor(taxes.iter().map(|tax| tax.amount))?;
             Ok(Portion {
@@ -413,6 +421,7 @@ fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<Quote
                     .ok_or(Error::Overflow)?,
                 tax_total,
                 taxes,
+                currency,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -420,12 +429,13 @@ fn price_line(rounding: Rounding, line: &Line, state: LineState) -> Result<Quote
     Ok(QuoteLine {
         key: line.key.clone(),
         quantity: line.quantity,
-        total: sum_minor(portions.iter().map(Portion::charged_gross))?,
-        net: sum_minor(portions.iter().map(Portion::net))?,
-        tax_total: sum_minor(portions.iter().map(Portion::tax_total))?,
+        total: sum_minor(portions.iter().map(|portion| portion.charged_gross))?,
+        net: sum_minor(portions.iter().map(|portion| portion.net))?,
+        tax_total: sum_minor(portions.iter().map(|portion| portion.tax_total))?,
         discount_total,
         discounts: state.discounts,
         portions,
+        currency,
     })
 }
 
@@ -548,7 +558,7 @@ mod tests {
                 &[]
             )
             .map(|q| q.total()),
-            Ok(0)
+            Ok(Money::new(0, eur()))
         );
         assert_eq!(
             price(
@@ -603,7 +613,7 @@ mod tests {
         let full = discount("d", DiscountKind::Percent(Rate::parse("1").unwrap()));
         assert_eq!(
             price(&lines, std::slice::from_ref(&full)).map(|q| q.total()),
-            Ok(0)
+            Ok(Money::new(0, eur()))
         );
         assert_eq!(
             price(&lines, &[full.clone(), full]),
@@ -665,7 +675,11 @@ mod tests {
         for rounding in [Rounding::PerUnit, Rounding::PerLine] {
             for priced in [line("a", 1, 14_405), capped.clone()] {
                 let off = quote(eur(), rounding, &[priced], std::slice::from_ref(&ten));
-                assert_eq!(off.map(|q| q.discount_total()), Ok(1_440), "{rounding:?}");
+                assert_eq!(
+                    off.map(|q| q.discount_total()),
+                    Ok(Money::new(1_440, eur())),
+                    "{rounding:?}"
+                );
             }
         }
     }

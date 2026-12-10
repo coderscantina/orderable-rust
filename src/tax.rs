@@ -25,8 +25,8 @@ const UNTAXED: &str = "untaxed";
 ///     let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(rule), discount_base_cap: None };
 ///     quote(eur, Rounding::PerUnit, &[line], &[]).map(|q| q.tax_total())
 /// };
-/// assert_eq!(tax(TaxMethod::Extract)?, 2_000);
-/// assert_eq!(tax(TaxMethod::Percent)?, 2_400);
+/// assert_eq!(tax(TaxMethod::Extract)?, Money::new(2_000, eur));
+/// assert_eq!(tax(TaxMethod::Percent)?, Money::new(2_400, eur));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -268,6 +268,7 @@ impl TaxPolicy {
     /// as a whole.
     pub(crate) fn components(
         &self,
+        currency: Currency,
         rules: &[TaxRule],
         charged: i64,
         units: u32,
@@ -286,6 +287,7 @@ impl TaxPolicy {
             .zip(1u32..)
             .map(|((rule, (low, high)), sequence)| {
                 Ok(self.component(
+                    currency,
                     rule,
                     sequence,
                     seats.combine(low.0, high.0)?,
@@ -296,28 +298,29 @@ impl TaxPolicy {
     }
 
     /// Taxes one [`TaxPolicy::SplitBases`] portion per unit. `share` is the
-    /// portion's share of `unit_gross` and the line `discount` spreads evenly
+    /// portion's split of `unit_gross` and the line `discount` spreads evenly
     /// over `units`. Each unit's base is the exact fraction
-    /// `share * (unit_gross - unit_discount) / unit_gross`, rounded once per
-    /// unit, so only two tax computations run whatever the unit count. The
-    /// reported base is the portion's whole-unit `charged` gross.
+    /// `share.gross * (unit_gross - unit_discount) / unit_gross`, rounded once
+    /// per unit, so only two tax computations run whatever the unit count.
+    /// The reported base is the portion's whole-unit `charged` gross.
     pub(crate) fn split_components(
         &self,
-        rules: &[TaxRule],
-        share: i64,
+        currency: Currency,
+        share: &PortionShare<'_>,
         unit_gross: i64,
         discount: i64,
         units: u32,
         charged: i64,
     ) -> Result<Vec<TaxComponent>, Error> {
         let seats = Seats::new(discount, units);
-        rules
+        share
+            .rules
             .iter()
             .zip(1u32..)
             .map(|(rule, sequence)| {
                 let tax = |unit_discount: i64| {
                     rule.method.apply_fraction(
-                        share,
+                        share.gross,
                         unit_gross - unit_discount,
                         unit_gross,
                         rule.rate,
@@ -329,12 +332,19 @@ impl TaxPolicy {
                 } else {
                     low
                 };
-                Ok(self.component(rule, sequence, charged, seats.combine(low, high)?))
+                Ok(self.component(currency, rule, sequence, charged, seats.combine(low, high)?))
             })
             .collect()
     }
 
-    fn component(&self, rule: &TaxRule, sequence: u32, base: i64, amount: i64) -> TaxComponent {
+    fn component(
+        &self,
+        currency: Currency,
+        rule: &TaxRule,
+        sequence: u32,
+        base: i64,
+        amount: i64,
+    ) -> TaxComponent {
         TaxComponent {
             id: rule.id.clone(),
             policy: self.kind(),
@@ -344,6 +354,7 @@ impl TaxPolicy {
             sequence,
             amount,
             label: rule.label.clone(),
+            currency,
         }
     }
 
@@ -404,7 +415,7 @@ fn validate_rules(rules: &[TaxRule]) -> Result<(), Error> {
 
 /// One tax applied to one portion of a quote line.
 ///
-/// Amounts are minor units of the quote currency.
+/// Amounts are in the quote currency.
 ///
 /// ```
 /// use orderable::*;
@@ -415,12 +426,11 @@ fn validate_rules(rules: &[TaxRule]) -> Result<(), Error> {
 /// let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
 ///
 /// let tax = &order.lines()[0].portions()[0].taxes()[0];
-/// assert_eq!((tax.id(), tax.base(), tax.amount()), ("vat_20", 10_000, 1_667));
+/// assert_eq!((tax.id(), tax.base().minor(), tax.amount().minor()), ("vat_20", 10_000, 1_667));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TaxComponent {
     pub(crate) id: String,
     pub(crate) policy: TaxPolicyKind,
@@ -430,6 +440,8 @@ pub struct TaxComponent {
     pub(crate) sequence: u32,
     pub(crate) amount: i64,
     pub(crate) label: String,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) currency: Currency,
 }
 
 impl TaxComponent {
@@ -481,7 +493,7 @@ impl TaxComponent {
         self.rate
     }
 
-    /// Returns the amount the rule applied to, in minor units.
+    /// Returns the amount the rule applied to.
     ///
     /// ```
     /// # use orderable::*;
@@ -490,11 +502,11 @@ impl TaxComponent {
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
     /// let tax = &order.lines()[0].portions()[0].taxes()[0];
-    /// assert_eq!(tax.base(), 10_000);
+    /// assert_eq!(tax.base(), Money::new(10_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn base(&self) -> i64 {
-        self.base
+    pub fn base(&self) -> Money {
+        Money::new(self.base, self.currency)
     }
 
     /// Returns how the rate applied to the base.
@@ -529,7 +541,7 @@ impl TaxComponent {
         self.sequence
     }
 
-    /// Returns the tax amount in minor units.
+    /// Returns the tax amount.
     ///
     /// ```
     /// # use orderable::*;
@@ -538,11 +550,11 @@ impl TaxComponent {
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(10_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
     /// let tax = &order.lines()[0].portions()[0].taxes()[0];
-    /// assert_eq!(tax.amount(), 1_667);
+    /// assert_eq!(tax.amount(), Money::new(1_667, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn amount(&self) -> i64 {
-        self.amount
+    pub fn amount(&self) -> Money {
+        Money::new(self.amount, self.currency)
     }
 
     /// Returns the display label of the rule.
@@ -564,7 +576,7 @@ impl TaxComponent {
 
 /// Total of one tax id across a quote, from [`Quote::tax_totals`].
 ///
-/// Amounts are minor units of the quote currency.
+/// Amounts are in the quote currency.
 ///
 /// [`Quote::tax_totals`]: crate::Quote::tax_totals
 ///
@@ -578,12 +590,11 @@ impl TaxComponent {
 ///
 /// let totals = order.tax_totals();
 /// assert_eq!(totals.len(), 1);
-/// assert_eq!((totals[0].id(), totals[0].base(), totals[0].amount()), ("vat_20", 24_000, 4_000));
+/// assert_eq!((totals[0].id(), totals[0].base().minor(), totals[0].amount().minor()), ("vat_20", 24_000, 4_000));
 /// # Ok::<(), Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct TaxSummary {
     pub(crate) id: String,
     pub(crate) rate: Rate,
@@ -591,6 +602,8 @@ pub struct TaxSummary {
     pub(crate) base: i64,
     pub(crate) amount: i64,
     pub(crate) label: String,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) currency: Currency,
 }
 
 impl TaxSummary {
@@ -639,7 +652,7 @@ impl TaxSummary {
         self.method
     }
 
-    /// Returns the summed base in minor units.
+    /// Returns the summed base.
     ///
     /// ```
     /// # use orderable::*;
@@ -647,14 +660,14 @@ impl TaxSummary {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.tax_totals()[0].base(), 12_000);
+    /// assert_eq!(order.tax_totals()[0].base(), Money::new(12_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn base(&self) -> i64 {
-        self.base
+    pub fn base(&self) -> Money {
+        Money::new(self.base, self.currency)
     }
 
-    /// Returns the summed tax amount in minor units.
+    /// Returns the summed tax amount.
     ///
     /// ```
     /// # use orderable::*;
@@ -662,11 +675,11 @@ impl TaxSummary {
     /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
     /// # let line = Line { key: "tour".into(), quantity: 1, unit_gross: Money::new(12_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
     /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
-    /// assert_eq!(order.tax_totals()[0].amount(), 2_000);
+    /// assert_eq!(order.tax_totals()[0].amount(), Money::new(2_000, eur));
     /// # Ok::<(), Error>(())
     /// ```
-    pub fn amount(&self) -> i64 {
-        self.amount
+    pub fn amount(&self) -> Money {
+        Money::new(self.amount, self.currency)
     }
 
     /// Returns the label of the first component with this id, in line and

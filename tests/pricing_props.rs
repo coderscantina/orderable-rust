@@ -135,47 +135,56 @@ fn assert_invariants(quote: &Quote, lines: &[Line]) -> Result<(), TestCaseError>
             .discount_base_cap
             .map_or(unit, |cap| unit.min(i128::from(cap.minor())));
         prop_assert_eq!(
-            i128::from(priced.total()) + i128::from(priced.discount_total()),
+            i128::from(priced.total().minor()) + i128::from(priced.discount_total().minor()),
             unit * quantity
         );
-        prop_assert!(i128::from(priced.discount_total()) <= unit_cap * quantity);
-        prop_assert!(priced.discounts().iter().all(|d| d.amount() > 0));
+        prop_assert!(i128::from(priced.discount_total().minor()) <= unit_cap * quantity);
+        prop_assert!(priced.discounts().iter().all(|d| d.amount().minor() > 0));
         prop_assert_eq!(
-            sum(&mut priced.discounts().iter().map(|d| d.amount())),
-            i128::from(priced.discount_total())
+            sum(&mut priced.discounts().iter().map(|d| d.amount().minor())),
+            i128::from(priced.discount_total().minor())
         );
         for portion in priced.portions() {
-            prop_assert!(portion.charged_gross() >= 0 && portion.discount() >= 0);
-            prop_assert!(portion.net() >= 0);
-            prop_assert_eq!(portion.net() + portion.tax_total(), portion.charged_gross());
+            prop_assert!(portion.charged_gross().minor() >= 0 && portion.discount().minor() >= 0);
+            prop_assert!(portion.net().minor() >= 0);
             prop_assert_eq!(
-                sum(&mut portion.taxes().iter().map(|t| t.amount())),
-                i128::from(portion.tax_total())
+                portion.net().minor() + portion.tax_total().minor(),
+                portion.charged_gross().minor()
+            );
+            prop_assert_eq!(
+                sum(&mut portion.taxes().iter().map(|t| t.amount().minor())),
+                i128::from(portion.tax_total().minor())
             );
         }
         prop_assert_eq!(
-            sum(&mut priced.portions().iter().map(|p| p.charged_gross())),
-            i128::from(priced.total())
+            sum(&mut priced.portions().iter().map(|p| p.charged_gross().minor())),
+            i128::from(priced.total().minor())
         );
         prop_assert_eq!(
-            sum(&mut priced.portions().iter().map(|p| p.discount())),
-            i128::from(priced.discount_total())
+            sum(&mut priced.portions().iter().map(|p| p.discount().minor())),
+            i128::from(priced.discount_total().minor())
         );
-        prop_assert_eq!(priced.net() + priced.tax_total(), priced.total());
+        prop_assert_eq!(
+            priced.net().minor() + priced.tax_total().minor(),
+            priced.total().minor()
+        );
     }
     prop_assert_eq!(
-        sum(&mut quote.lines().iter().map(|l| l.total())),
-        i128::from(quote.total())
+        sum(&mut quote.lines().iter().map(|l| l.total().minor())),
+        i128::from(quote.total().minor())
     );
-    prop_assert_eq!(quote.net() + quote.tax_total(), quote.total());
     prop_assert_eq!(
-        sum(&mut quote.lines().iter().map(|l| l.discount_total())),
-        i128::from(quote.discount_total())
+        quote.net().minor() + quote.tax_total().minor(),
+        quote.total().minor()
+    );
+    prop_assert_eq!(
+        sum(&mut quote.lines().iter().map(|l| l.discount_total().minor())),
+        i128::from(quote.discount_total().minor())
     );
     let totals = quote.tax_totals();
     prop_assert_eq!(
-        sum(&mut totals.iter().map(|t| t.amount())),
-        i128::from(quote.tax_total())
+        sum(&mut totals.iter().map(|t| t.amount().minor())),
+        i128::from(quote.tax_total().minor())
     );
     prop_assert!(totals.windows(2).all(|pair| pair[0].id() < pair[1].id()));
     Ok(())
