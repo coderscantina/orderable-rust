@@ -38,9 +38,11 @@ impl RunEffects {
     }
 }
 
-/// Settles what is still open: operations stuck in `Sending`, refunds and
-/// voids in `Pending` or `Unknown`, sessions still paying, and outbox rows
-/// nobody ran. The service provider schedules it every minute.
+/// Settles what is still open: operations stuck in `Sending`, captures,
+/// refunds and voids in `Pending` or `Unknown`, sessions still paying, and
+/// outbox rows nobody ran. `Unknown` operations the provider can't settle are
+/// reported for `Checkout::resolve_operation`. The service provider schedules
+/// it every minute.
 ///
 /// A pass takes at most 100 rows per step, oldest first, and stops after 10
 /// minutes. A pass that finds another one running skips, which needs a cache
@@ -65,10 +67,12 @@ impl Reconcile {
 }
 
 /// Sends `Expire` to sessions older than `ORDERABLE_SESSION_TTL` that are
-/// not paid or ended. An attempt the customer left `Pending` or
-/// `RequiresAction` is cancelled with its provider first. A session whose
-/// attempt is still active after that (`Unknown`, `Authorized`, a confirm in
-/// flight) refuses, which is reported. The service provider schedules it
+/// not paid or ended. An authorization older than `ORDERABLE_AUTH_TTL` is
+/// voided first, or paid when the provider reports it captured, and an
+/// attempt the customer left `Pending` or `RequiresAction` is cancelled with
+/// its provider. A session whose attempt is still active after that
+/// (`Unknown`, a younger `Authorized`, a confirm in flight) refuses, which is
+/// reported. The service provider schedules it
 /// every minute, with the same limits and lock as [`Reconcile`].
 ///
 /// ```no_run

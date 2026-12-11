@@ -58,6 +58,7 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// | `ORDERABLE_RETURN_REDIRECT` | required | Where the return route sends the customer; `{session}` becomes the session id |
 /// | `ORDERABLE_SESSION_TTL` | 60 | Minutes before an unpaid session expires |
 /// | `ORDERABLE_SENDING_TIMEOUT` | 10 | Minutes before an unanswered provider call counts as ambiguous |
+/// | `ORDERABLE_AUTH_TTL` | 4320 (3 days) | Minutes an authorization may wait for a capture or void before it is voided |
 ///
 /// ```no_run
 /// use orderable_laravel::OrderableConfig;
@@ -83,6 +84,11 @@ pub struct OrderableConfig {
     /// treats the provider call as ambiguous.
     #[env("ORDERABLE_SENDING_TIMEOUT", minutes, default = 10)]
     pub sending_timeout: ExactDuration,
+    /// How long an authorization may wait for a capture or void, counted
+    /// from when the attempt became `Authorized`, before [`ExpireSessions`]
+    /// voids it under an `Expiry` claim.
+    #[env("ORDERABLE_AUTH_TTL", minutes, default = 4320)]
+    pub auth_ttl: ExactDuration,
 }
 
 /// Registers the adapter: config, migrations, routes, the [`Checkout`]

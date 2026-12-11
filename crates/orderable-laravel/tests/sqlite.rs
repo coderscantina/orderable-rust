@@ -101,3 +101,37 @@ async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evide
 async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) {
     common::unexpirable_paying_sessions_do_not_starve_expiry(app).await;
 }
+
+#[laravel::test(app = sqlite)]
+async fn unsettled_confirms_and_cancels_are_reported(app: Application) {
+    common::unsettled_confirms_and_cancels_are_reported(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_is_voided(app: Application) {
+    common::an_old_authorization_is_voided(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_already_captured_is_paid(app: Application) {
+    common::an_old_authorization_already_captured_is_paid(app).await;
+}
+
+/// SQLite only: a trigger that drops every versioned session write stands
+/// in for other writers winning each version check.
+#[laravel::test(app = sqlite)]
+async fn a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(app: Application) {
+    common::a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(app, async |lose| {
+        let statement = if lose {
+            laravel::db::query!(
+                "CREATE TRIGGER lose_version_check BEFORE UPDATE ON orderable_sessions
+                 WHEN NEW.version > OLD.version
+                 BEGIN SELECT RAISE(IGNORE); END"
+            )
+        } else {
+            laravel::db::query!("DROP TRIGGER lose_version_check")
+        };
+        statement.statement().await.unwrap();
+    })
+    .await;
+}

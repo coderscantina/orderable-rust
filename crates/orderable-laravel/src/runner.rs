@@ -1,12 +1,12 @@
 //! The outbox runner, provider calls through the `Operation` machine, and
 //! the reconciliation and expiry passes the jobs run.
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use laravel::time::ToSpan;
 use orderable::Money;
 use orderable::lifecycle::{
-    AttemptEvent, AttemptMode, AttemptState, OperationEvent, OperationKind, OperationState,
-    ProviderOutcome, TransitionError, transition_operation,
+    AttemptEvent, AttemptMode, AttemptState, ClaimKind, OperationEvent, OperationKind,
+    OperationState, ProviderOutcome, TransitionError, transition_operation,
 };
 use orderable::session::{SessionEvent, SessionStage};
 use orderable_provider::{
@@ -289,7 +289,7 @@ impl Checkout {
     /// order.
     async fn settle(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         row: &OperationRow,
         answer: Settle<'_>,
     ) -> laravel::Result<usize> {
@@ -327,8 +327,10 @@ impl Checkout {
 
     /// Settles an operation stuck in `Unknown` by an audited operator
     /// decision, after checking with the provider by hand. Reconciliation
-    /// reports every `Unknown` operation the provider has no record of once
-    /// it is older than `ORDERABLE_SENDING_TIMEOUT`; this is how they end.
+    /// reports every `Unknown` operation the provider can't settle (a
+    /// capture, refund or void it has no record of, a confirm or
+    /// cancel-attempt no lookup settled) once it is older than
+    /// `ORDERABLE_SENDING_TIMEOUT`; this is how they end.
     ///
     /// The operation becomes `Succeeded` or `Failed` through the core's
     /// `OperatorResolved`, and its session gets the same follow-up a provider
@@ -439,6 +441,18 @@ impl Checkout {
             }
         }
 
+        let unsettled = db::query!(
+            "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+             FROM orderable_operations
+             WHERE state = 'unknown' AND kind IN ('confirm', 'cancel_attempt') AND updated_at < {cutoff}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<OperationRow>()
+        .await?;
+        for row in unsettled {
+            laravel::report(unresolved(&row, "no lookup has settled it"));
+        }
+
         let quiet = laravel::now().checked_sub(1.minute())?;
         let waiting = db::query!(
             "SELECT session_id FROM orderable_effects
@@ -522,11 +536,7 @@ impl Checkout {
             if state != OperationState::Unknown {
                 store::touch_operation(&row.id).await?;
             } else if store::unchanged_since(&row.id, cutoff).await? {
-                laravel::report(laravel::Error::msg(format!(
-                    "operation {} ({} on {}) is unknown and the provider has no record of it; \
-                     check with the provider and settle it with Checkout::resolve_operation",
-                    row.id, row.kind, row.provider
-                )));
+                laravel::report(unresolved(row, "the provider has no record of it"));
             }
             return Ok(0);
         };
@@ -551,10 +561,27 @@ impl Checkout {
         }
     }
 
-    /// One expiry pass, as the `ExpireSessions` job runs it. Abandoned
-    /// attempts end first, then every session past its lifetime gets
-    /// `Expire`. A session that refuses is reported with its id.
+    /// One expiry pass, as the `ExpireSessions` job runs it. Authorizations
+    /// past `ORDERABLE_AUTH_TTL` are voided first, then abandoned attempts
+    /// end, then every session past its lifetime gets `Expire`. A session
+    /// that refuses is reported with its id.
     pub(crate) async fn expire(&self) -> laravel::Result<()> {
+        let authorized_before = laravel::now().checked_sub(*self.config.auth_ttl)?;
+        let authorized = db::query!(
+            "SELECT id FROM orderable_sessions
+             WHERE stage = 'paying' AND authorized_at < {authorized_before}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<String>()
+        .await?;
+        for session_id in authorized {
+            if let Err(error) = self.expire_authorization(&session_id).await {
+                laravel::report(error.context(format!(
+                    "checkout session {session_id} could not expire its authorization"
+                )));
+            }
+        }
+
         let cutoff = laravel::now().checked_sub(*self.config.session_ttl)?;
         let paying = db::query!(
             "SELECT id FROM orderable_sessions
@@ -593,6 +620,86 @@ impl Checkout {
                     laravel::report(touch);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Ends an authorization nobody captured or voided in time. A lookup
+    /// first: when the provider reports the payment captured, an `Expiry`
+    /// claim and `FoundCaptured` pay the session in one transaction, and the
+    /// claim names no operation, since nothing is sent. Otherwise an
+    /// `Expiry` claim and a claimed `void` go through the outbox like
+    /// [`Checkout::void`]: `VoidSucceeded` cancels the attempt and the
+    /// session is quoted again for `Expire`, and `ClaimedOperationFailed`
+    /// releases the claim for the next pass. An attempt under another claim
+    /// waits and moves to the back of the queue.
+    async fn expire_authorization(&self, session_id: &str) -> laravel::Result<()> {
+        let state = self
+            .session(session_id)
+            .await?
+            .ok_or(CheckoutError::SessionNotFound)?;
+        let Some(AttemptState::Authorized {
+            expected,
+            claim: None,
+            ..
+        }) = state.attempts.last()
+        else {
+            return store::touch_session(session_id).await;
+        };
+        let number = attempt_number(state.attempts.len())?;
+        let (_, found) = self.look_up(session_id, number, None).await?;
+        let captured = found
+            .map(|(evidence, _)| evidence)
+            .filter(|evidence| evidence.outcome == ProviderOutcome::Paid);
+        let Some(evidence) = captured else {
+            self.claim(session_id, ClaimKind::Expiry, |provider_tx_id, currency| {
+                OperationRequest::Void {
+                    provider_tx_id,
+                    currency,
+                    claimed: true,
+                }
+            })
+            .await?;
+            return Ok(());
+        };
+        if evidence.reference != expected.reference
+            || evidence.account != expected.account
+            || evidence.amount.currency() != expected.amount.currency()
+        {
+            return Err(laravel::Error::msg(
+                "the provider reports a capture that does not match the authorization",
+            ));
+        }
+        let claim = AttemptEvent::AcquireClaim {
+            operation_id: store::new_operation_id(),
+            kind: ClaimKind::Expiry,
+        };
+        let found = AttemptEvent::FoundCaptured {
+            captured: evidence.amount,
+        };
+        let recorded = self
+            .transact(async |tx| {
+                let state = store::lock_session(tx, session_id).await?.state;
+                let unclaimed = matches!(
+                    state.attempts.last(),
+                    Some(AttemptState::Authorized { claim: None, .. })
+                );
+                if !unclaimed || attempt_number(state.attempts.len())? != number {
+                    return Ok(0);
+                }
+                let mut recorded = 0;
+                for event in [claim.clone(), found.clone()] {
+                    let event = SessionEvent::Attempt { number, event };
+                    recorded += self
+                        .apply_with(tx, session_id, |_| Some(event), None)
+                        .await?
+                        .recorded;
+                }
+                Ok(recorded)
+            })
+            .await?;
+        if recorded > 0 {
+            self.dispatch(session_id).await;
         }
         Ok(())
     }
@@ -657,7 +764,7 @@ impl Checkout {
     /// earlier pass is sent again; one in flight waits.
     async fn queue_cancel(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         session_id: &str,
     ) -> laravel::Result<CancelQueue> {
         let state = store::lock_session(tx, session_id).await?.state;
@@ -719,6 +826,15 @@ enum CancelQueue {
     LeftPaying,
     Skip,
     Queued(u32, Box<OperationRow>),
+}
+
+/// The report for an `Unknown` operation only an operator can settle.
+fn unresolved(row: &OperationRow, why: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "operation {} ({} on {}) is unknown and {why}; \
+         check with the provider and settle it with Checkout::resolve_operation",
+        row.id, row.kind, row.provider
+    ))
 }
 
 /// What an abandoned attempt's lookup after a cancel means: final evidence

@@ -1,6 +1,6 @@
 # orderable-laravel
 
-[Laravel Rust](https://crates.io/crates/laravel-rust) 0.2 integration for [`orderable`](https://docs.rs/orderable). It keeps checkout sessions in your database, runs each transition in one transaction with a row lock and a version check, sends provider operations through an outbox so a crash never sends one twice, and receives provider webhooks and customer returns.
+[Laravel Rust](https://crates.io/crates/laravel-rust) 0.3 integration for [`orderable`](https://docs.rs/orderable). It keeps checkout sessions in your database, runs each transition in one transaction with a row lock and a version check, sends provider operations through an outbox so a crash never sends one twice, and receives provider webhooks and customer returns.
 
 It ships no JSON checkout API. Your endpoints call `Checkout`.
 
@@ -24,15 +24,15 @@ Application::configure()
     .create();
 ```
 
-Enable your database driver on your app's own `laravel-rust` dependency (`database-mysql`, `database-postgres` or `database-sqlite`). Laravel Rust 0.2 doesn't compile its database layer without one, so building this crate alone needs its `mysql` or `sqlite` feature.
+Enable your database driver on your app's own `laravel-rust` dependency (`database-mysql`, `database-postgres` or `database-sqlite`). Laravel Rust 0.3 doesn't compile its database layer without one, so building this crate alone needs its `mysql` or `sqlite` feature.
 
 `OrderableServiceProvider` registers:
 
-- the config section `OrderableConfig`: `ORDERABLE_RETURN_REDIRECT` (required, `{session}` becomes the session id), `ORDERABLE_SESSION_TTL` (minutes, default 60) and `ORDERABLE_SENDING_TIMEOUT` (minutes, default 10);
+- the config section `OrderableConfig`: `ORDERABLE_RETURN_REDIRECT` (required, `{session}` becomes the session id), `ORDERABLE_SESSION_TTL` (minutes, default 60), `ORDERABLE_SENDING_TIMEOUT` (minutes, default 10) and `ORDERABLE_AUTH_TTL` (minutes, default 4320, three days);
 - four migrations: `orderable_sessions`, `orderable_operations`, `orderable_compensations` and `orderable_effects`;
 - the routes, outside the `web` and `api` groups;
 - the `Checkout` singleton;
-- the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` cancels attempts the customer abandoned with their provider before it expires the session.
+- the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` voids authorizations nobody captured within `ORDERABLE_AUTH_TTL` (or marks them paid when the provider reports a capture) and cancels attempts the customer abandoned with their provider before it expires the session.
 
 ## Routes
 

@@ -128,3 +128,40 @@ rustc 1.100.0, default target dir, `TMPDIR=$HOME/.cache/orderable-tmp`, workspac
 - `cargo tree -e normal --no-default-features -p orderable`: lists only `orderable`
 
 Not verified: the MySQL suite (no server here), the job locks and timeouts in a running worker (the scenarios call the jobs directly), and the deadlock fix, which no SQLite test can show.
+
+## Final hardening round
+
+Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.md). Item 6 (`Checkout::cancel` through the session's one-step cancel) waits for the core change.
+
+### Laravel Rust 0.3 (item 8)
+
+- `laravel-rust` 0.3 in `[dependencies]` and `[dev-dependencies]`; the `Cargo.lock` tree drops sqlx and gains rusqlite, mysql_async and tokio-postgres.
+- `AnyTransaction` is `Transaction` in `store.rs`, `checkout.rs`, `runner.rs` and the four migrations. `Json` comes from `laravel::db` instead of `laravel::db::sqlx::types`.
+- Nothing else changed: `#[db(json)]` decoding, `db::is_unique_violation`, `Driver::Sqlite` and the `FOR UPDATE` branch, `query!` parameter binding, `migrations!`, the cache lock, `Throttle` and the test helpers compiled and passed unchanged.
+- 0.3 still doesn't compile its database layer without a driver, so the `mysql` and `sqlite` features stay.
+- README, the Cargo comment and the contract say 0.3.
+
+### Unsettled confirms and cancels are reported (item 4)
+
+- `Reconcile` gets a step after the paying-session refresh: `confirm` and `cancel_attempt` operations still `Unknown` after `sending_timeout` are reported on every pass with id, kind and provider, with the same message shape as an unsettled capture, refund or void. The refresh before it settles any the lookup can, so only the stuck ones are reported. `updated_at` dates the `Unknown` state, since lookups that change nothing don't touch these rows.
+- Docs on `Reconcile`, `resolve_operation` and the contract's reconcile steps say so.
+- Scenario `unsettled_confirms_and_cancels_are_reported`: an ambiguous confirm and an ambiguous expiry cancel are not reported right away, are reported once each after 11 minutes, and neither is sent again. The test app records reports through `Errors::report_all`; the fake provider takes queued `cancel_start` errors.
+
+### Webhooks retry after version conflicts (item 5)
+
+- `webhook` answers 503 instead of 409 when `refresh_payment` ends in `CheckoutError::VersionConflict` after its three tries, so the provider resends. It is not reported: a conflict is a client-status error, which `laravel::report` skips anyway.
+- Scenario `a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry`, SQLite only: a `BEFORE UPDATE` trigger with `RAISE(IGNORE)` drops every versioned session write, the webhook gets 503 and the session stays paying; without the trigger the resent webhook pays it. MySQL has no trigger that silently skips a row, so the MySQL suite doesn't run it.
+
+### Authorizations expire (item 7)
+
+- `OrderableConfig::auth_ttl`, `ORDERABLE_AUTH_TTL` in minutes, default 4320 (three days). Laravel Rust's `Section` only reads seconds or minutes, so the variable is minutes like the other two.
+- "Older" counts from when the attempt became `Authorized`, stored in a new nullable `orderable_sessions.authorized_at`. `apply_with` sets it to now when the last attempt becomes `Authorized` and clears it when it leaves, in the transition's transaction, so it can't drift from the state. The alternatives were worse: `created_at` measures the session, not the authorization, and the outbox row of `CreateProvisionalOrder` would need JSON matching. The column goes into the existing sessions migration, since nothing is published yet; an app that ran the old migration has to migrate fresh.
+- `ExpireSessions` gets a first step: paying sessions with `authorized_at` older than the TTL, 100 a pass, oldest `updated_at` first, under the job's existing lock. For an `Authorized` last attempt without a claim it looks the payment up. A `Paid` answer whose reference, account and currency match takes an `Expiry` claim and sends `FoundCaptured` with the reported amount in one transaction, so the session is paid with `FinalizeOrder` and `ConvertHolds`; the claim's operation id names no row, since nothing is sent. Otherwise it reuses `Checkout::claim` with `ClaimKind::Expiry` and a claimed void, so the void runs through the outbox and its answer feeds `VoidSucceeded` or `ClaimedOperationFailed` like a staff void. A session whose attempt holds another claim is touched and waits. The step runs before the `Expire` step, which ends a voided session in the same pass when the queue runs the void inline, or the next pass otherwise.
+- A lookup that finds the payment `Paid` with another reference, account or currency is reported (as a 500, so it reaches the reporters) and nothing changes.
+- Scenarios `an_old_authorization_is_voided` (no void at two hours, one void past three days, the session ends `Expired` with one `UnwindProvisionalOrder` and one `ReleaseHolds`) and `an_old_authorization_already_captured_is_paid` (the provider reports a capture: no void, the attempt is `Paid` for the full amount, one `FinalizeOrder`, one `ConvertHolds`).
+
+### Checks run
+
+rustc 1.100.0 (no 1.99 toolchain here for the MSRV), `CARGO_TARGET_DIR=$HOME/.cache/orderable-r2-target`, `TMPDIR=$HOME/.cache/orderable-r2-tmp`, workspace-wide: `cargo fmt --check`, both clippy runs with `-D warnings`, `cargo test` with no default and all features (505 passed; laravel: 6 unit, 22 SQLite, 21 MySQL ignored, 32 doc), `cargo doc` with `-D warnings`, and `cargo tree` listing only `orderable`: all pass.
+
+Not verified: the MySQL suite against 0.3's new `mysql_async` driver (no `DATABASE_URL` here; decision 0010 makes it a publish gate), PostgreSQL (no suite), and the new conflict scenario on MySQL, which has no way to drop a write silently.

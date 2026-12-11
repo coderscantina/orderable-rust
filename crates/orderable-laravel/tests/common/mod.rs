@@ -30,6 +30,8 @@ use orderable_provider::{
 pub fn configure() -> ApplicationBuilder {
     let fake = Arc::new(FakeState::default());
     let hooks = Arc::new(Recorder::default());
+    let reports = Arc::new(Reports::default());
+    let reporter = Arc::clone(&reports);
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -40,11 +42,15 @@ pub fn configure() -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(OrderableServiceProvider);
         })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| reporter.0.lock().unwrap().push(error.to_string()));
+        })
         .with_services(move |app| {
             app.instance(Providers::new().with(Box::new(Fake(Arc::clone(&fake)))));
             app.instance_as(fake);
             app.instance_as::<dyn CheckoutHooks>(hooks.clone());
             app.instance_as(hooks);
+            app.instance_as(reports);
         })
         .refresh_database()
 }
@@ -66,6 +72,8 @@ pub struct FakeState {
     pub confirm_errors: Mutex<VecDeque<ProviderError>>,
     /// Outcome returned by `confirm` when `confirm_errors` is empty.
     pub confirm_outcome: Mutex<Option<ProviderOutcome>>,
+    /// Errors for the next cancels; empty means the cancel answers.
+    pub cancel_errors: Mutex<VecDeque<ProviderError>>,
     /// Runs inside the next start, before it answers.
     pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
     pub starts: AtomicUsize,
@@ -199,8 +207,11 @@ impl Provider for Fake {
         _: &'a CancelStartRequest,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
         self.0.cancels.fetch_add(1, Ordering::SeqCst);
-        self.0.set_outcome(ProviderOutcome::Cancelled);
-        Box::pin(async { Ok(()) })
+        let error = self.0.cancel_errors.lock().unwrap().pop_front();
+        if error.is_none() {
+            self.0.set_outcome(ProviderOutcome::Cancelled);
+        }
+        Box::pin(async move { error.map_or(Ok(()), Err) })
     }
 
     fn lookup_operation<'a>(
@@ -235,6 +246,21 @@ fn operation(outcome: OperationOutcome) -> OperationResult {
         outcome,
         provider_op_ref: Some("re_1".into()),
         amount: None,
+    }
+}
+
+/// Every error the application reported, as text.
+#[derive(Default)]
+pub struct Reports(Mutex<Vec<String>>);
+
+impl Reports {
+    pub fn mention(&self, text: &str) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|report| report.contains(text))
+            .count()
     }
 }
 
@@ -940,5 +966,133 @@ pub async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) 
     assert_eq!(
         session(&checkout, "z-abandoned").await.stage,
         SessionStage::Expired
+    );
+}
+
+pub async fn unsettled_confirms_and_cancels_are_reported(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let reports = app.resolve::<Reports>().await;
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    start(&checkout, "abandoned").await;
+    fake.cancel_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::Ambiguous);
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+    start(&checkout, "confirming").await;
+    checkout.refresh("confirming").await.unwrap();
+    fake.confirm_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::Ambiguous);
+    app.get("/orderable/return/fake?session=confirming")
+        .await
+        .assert_redirect_to("/checkout/confirming");
+    let confirm = operation_id("confirm").await;
+    let cancel = operation_id("cancel_attempt").await;
+    app.assert_database_missing("orderable_operations", json!({ "state": "sending" }))
+        .await;
+
+    app.job(Reconcile).await.assert_succeeded();
+    assert_eq!(reports.mention(&confirm), 0);
+    assert_eq!(reports.mention(&cancel), 0);
+
+    app.travel(11.minutes());
+    app.job(Reconcile).await.assert_succeeded();
+
+    assert_eq!(reports.mention(&confirm), 1);
+    assert_eq!(reports.mention(&cancel), 1);
+    app.assert_database_count("orderable_operations", 4).await;
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+}
+
+/// `lose_version_checks(true)` makes every session write lose its version
+/// check, `false` lets them win again. Only the SQLite suite has a way to
+/// do that.
+#[allow(dead_code)]
+pub async fn a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(
+    app: Application,
+    lose_version_checks: impl AsyncFn(bool),
+) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+    fake.set_outcome(ProviderOutcome::Paid);
+    lose_version_checks(true).await;
+
+    webhook(&app, &provider_ref).await.assert_status(503);
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paying
+    );
+
+    lose_version_checks(false).await;
+    webhook(&app, &provider_ref).await.assert_ok();
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paid { .. }
+    ));
+}
+
+pub async fn an_old_authorization_is_voided(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 0);
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    let expired = session(&checkout, "checkout-17").await;
+    assert_eq!(expired.stage, SessionStage::Expired);
+    assert!(matches!(
+        expired.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    let unwound = |effect: &SessionEffect| {
+        matches!(
+            effect,
+            SessionEffect::Attempt {
+                effect: AttemptEffect::UnwindProvisionalOrder,
+                ..
+            }
+        )
+    };
+    assert_eq!(hooks.count(unwound), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ReleaseHolds { .. })),
+        1
+    );
+}
+
+pub async fn an_old_authorization_already_captured_is_paid(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    fake.set_outcome(ProviderOutcome::Paid);
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 0);
+    let paid = session(&checkout, "checkout-17").await;
+    assert!(matches!(paid.stage, SessionStage::Paid { .. }));
+    assert!(matches!(
+        paid.attempts[0],
+        AttemptState::Paid { captured, .. } if captured == priced().total()
+    ));
+    assert_eq!(hooks.count(finalized), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ConvertHolds { .. })),
+        1
     );
 }
