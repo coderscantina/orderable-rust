@@ -367,6 +367,23 @@ fn confirm_confirms_only_an_intent_that_needs_it() {
 }
 
 #[test]
+fn confirm_refuses_a_mismatched_amount_before_confirming() {
+    let wrong_amount =
+        intent("requires_confirmation").replace("\"amount\": 10000", "\"amount\": 20000");
+    let fake = Fake::default().answer(200, wrong_amount);
+    let request = ConfirmRequest {
+        expected: expected(),
+        provider_ref: "pi_3QabcEUR".into(),
+        idempotency_key: "op-confirm-1".into(),
+    };
+    assert_eq!(
+        ready(stripe(&fake).confirm(&request)),
+        Err(ProviderError::Mismatch)
+    );
+    assert_eq!(fake.sent().len(), 1);
+}
+
+#[test]
 fn capture_sends_the_amount_and_reads_what_was_received() {
     let body = intent("succeeded").replace("\"amount_received\": 0", "\"amount_received\": 6000");
     let fake = Fake::default().answer(200, body);

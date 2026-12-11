@@ -358,6 +358,9 @@ impl<C: HttpClient> Stripe<C> {
         if intent.status != IntentStatus::RequiresConfirmation {
             return Ok(evidence);
         }
+        if evidence.amount != request.expected.amount {
+            return Err(ProviderError::Mismatch);
+        }
         let path = format!("/payment_intents/{}/confirm", intent.id);
         let confirmed: PaymentIntent = self
             .post(&path, &request.idempotency_key, Form::default())
