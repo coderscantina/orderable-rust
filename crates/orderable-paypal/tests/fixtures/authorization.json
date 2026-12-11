@@ -1,0 +1,8 @@
+{
+  "id": "0AW2184448108334S",
+  "status": "CAPTURED",
+  "amount": { "currency_code": "EUR", "value": "100.00" },
+  "custom_id": "order-17",
+  "supplementary_data": { "related_ids": { "order_id": "8AA831015G517922L" } },
+  "expiration_time": "2027-01-09T06:01:00Z"
+}

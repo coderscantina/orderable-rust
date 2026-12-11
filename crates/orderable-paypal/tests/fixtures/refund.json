@@ -1,0 +1,8 @@
+{
+  "id": "1JU08902781691411",
+  "status": "COMPLETED",
+  "amount": { "currency_code": "EUR", "value": "25.50" },
+  "links": [
+    { "href": "https://api-m.sandbox.paypal.com/v2/payments/refunds/1JU08902781691411", "rel": "self", "method": "GET" }
+  ]
+}

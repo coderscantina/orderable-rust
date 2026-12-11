@@ -1,0 +1,31 @@
+{
+  "id": "5O190127TN364715T",
+  "intent": "CAPTURE",
+  "status": "COMPLETED",
+  "purchase_units": [
+    {
+      "reference_id": "default",
+      "amount": { "currency_code": "EUR", "value": "100.00" },
+      "payee": { "email_address": "merchant@example.com", "merchant_id": "MERCHANT1" },
+      "custom_id": "order-17",
+      "payments": {
+        "captures": [
+          {
+            "id": "3C679366HH908993F",
+            "status": "COMPLETED",
+            "amount": { "currency_code": "EUR", "value": "100.00" },
+            "final_capture": true,
+            "seller_receivable_breakdown": {
+              "gross_amount": { "currency_code": "EUR", "value": "100.00" },
+              "paypal_fee": { "currency_code": "EUR", "value": "3.74" },
+              "net_amount": { "currency_code": "EUR", "value": "96.26" }
+            },
+            "custom_id": "order-17",
+            "create_time": "2026-12-11T06:01:00Z"
+          }
+        ]
+      }
+    }
+  ],
+  "payer": { "payer_id": "PAYER1" }
+}

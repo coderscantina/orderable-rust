@@ -1,0 +1,26 @@
+[package]
+name = "orderable-paypal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PayPal Orders v2 adapter for orderable: start, confirm, capture, void, refund, lookup and webhook verification"
+documentation = "https://docs.rs/orderable-paypal"
+readme = "README.md"
+keywords = ["payments", "paypal", "checkout", "orderable"]
+categories = ["finance"]
+
+[features]
+reqwest = ["orderable-provider/reqwest"]
+
+[dependencies]
+orderable.workspace = true
+orderable-provider.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

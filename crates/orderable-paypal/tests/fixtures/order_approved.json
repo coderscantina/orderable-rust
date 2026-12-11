@@ -1,0 +1,18 @@
+{
+  "id": "5O190127TN364715T",
+  "intent": "CAPTURE",
+  "status": "APPROVED",
+  "purchase_units": [
+    {
+      "reference_id": "default",
+      "amount": { "currency_code": "EUR", "value": "100.00" },
+      "payee": { "email_address": "merchant@example.com", "merchant_id": "MERCHANT1" },
+      "custom_id": "order-17"
+    }
+  ],
+  "payer": { "payer_id": "PAYER1", "email_address": "buyer@example.com" },
+  "create_time": "2026-12-11T06:00:00Z",
+  "links": [
+    { "href": "https://api-m.sandbox.paypal.com/v2/checkout/orders/5O190127TN364715T", "rel": "self", "method": "GET" }
+  ]
+}
