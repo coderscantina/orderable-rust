@@ -751,3 +751,52 @@ pub async fn the_return_route_is_rate_limited(app: Application) {
         .await
         .assert_status(429);
 }
+
+pub async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let eur = Currency::new("EUR", 2).unwrap();
+    let usd = Currency::new("USD", 2).unwrap();
+    let total = priced().total().minor();
+
+    for (amount, expected_err) in [
+        (
+            Money::new(0, eur),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(-100, eur),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(1_000, usd),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(total + 1, eur),
+            orderable::lifecycle::TransitionError::OverSettlement,
+        ),
+    ] {
+        let error = checkout
+            .capture("checkout-17", amount)
+            .await
+            .expect_err("invalid capture amount must be refused");
+        assert_eq!(error.status(), 409);
+        assert_eq!(
+            error.downcast_ref::<orderable::lifecycle::TransitionError>(),
+            Some(&expected_err)
+        );
+    }
+
+    assert_eq!(
+        app.resolve::<FakeState>()
+            .await
+            .captures
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.attempts[0],
+        AttemptState::Authorized { claim: None, .. }
+    ));
+}

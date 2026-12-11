@@ -79,3 +79,8 @@ async fn an_abandoned_attempt_expires(app: Application) {
 async fn the_return_route_is_rate_limited(app: Application) {
     common::the_return_route_is_rate_limited(app).await;
 }
+
+#[laravel::test(app = sqlite)]
+async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: Application) {
+    common::capture_refuses_invalid_or_excess_amounts_without_claiming(app).await;
+}

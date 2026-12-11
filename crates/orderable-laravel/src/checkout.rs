@@ -524,7 +524,11 @@ impl Checkout {
             .transact(async |tx| {
                 let state = store::lock_session(tx, session_id).await?.state;
                 let number = attempt_number(state.attempts.len())?;
-                let Some(AttemptState::Authorized { provider_tx_id, .. }) = state.attempts.last()
+                let Some(AttemptState::Authorized {
+                    expected,
+                    provider_tx_id,
+                    ..
+                }) = state.attempts.last()
                 else {
                     return Err(refused(TransitionError::InvalidTransition));
                 };
@@ -547,7 +551,16 @@ impl Checkout {
                 } else {
                     OperationKind::Void
                 };
-                let currency = state.quote.total().currency();
+                let currency = expected.amount.currency();
+                let op_request = request(provider_tx_id.clone(), currency);
+                if let OperationRequest::Capture { amount, .. } = op_request {
+                    if amount.currency() != currency || amount.minor() <= 0 {
+                        return Err(refused(TransitionError::InvalidTransition));
+                    }
+                    if amount.minor() > expected.amount.minor() {
+                        return Err(refused(TransitionError::OverSettlement));
+                    }
+                }
                 store::insert_operation(
                     tx,
                     &id,
@@ -558,7 +571,7 @@ impl Checkout {
                         kind: operation_kind,
                         provider: &payment.provider,
                         provider_tx_id: Some(provider_tx_id),
-                        request: request(provider_tx_id.clone(), currency),
+                        request: op_request,
                     },
                 )
                 .await?;
