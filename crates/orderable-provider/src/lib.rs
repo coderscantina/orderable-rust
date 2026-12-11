@@ -398,18 +398,28 @@ pub struct OperationLookup {
 
 /// An incoming webhook, as raw as the HTTP layer can give it.
 ///
+/// `Debug` redacts sensitive headers like
+/// [`HttpRequest`](http::HttpRequest), prints the body as `body_len` and the
+/// query as its keys without values.
+///
 /// ```
 /// use orderable_provider::Webhook;
 ///
 /// let webhook = Webhook {
 ///     headers: vec![("stripe-signature".into(), "t=1,v1=ab".into())],
-///     body: b"{}".to_vec(),
-///     query: String::new(),
+///     body: br#"{"card":"4242"}"#.to_vec(),
+///     query: "TID=order-17&token=s3cret".into(),
 ///     remote_addr: None,
 /// };
 /// assert_eq!(webhook.header("Stripe-Signature"), Some("t=1,v1=ab"));
+///
+/// let shown = format!("{webhook:?}");
+/// assert!(shown.contains(r#"query_keys: ["TID", "token"]"#));
+/// for secret in ["v1=ab", "4242", "order-17", "s3cret"] {
+///     assert!(!shown.contains(secret));
+/// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Webhook {
     /// Header names and values.
     pub headers: Vec<(String, String)>,
@@ -420,6 +430,23 @@ pub struct Webhook {
     pub query: String,
     /// The peer address of the request, when the HTTP layer knows it.
     pub remote_addr: Option<std::net::IpAddr>,
+}
+
+impl fmt::Debug for Webhook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let query_keys: Vec<&str> = self
+            .query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| pair.split_once('=').map_or(pair, |(key, _)| key))
+            .collect();
+        f.debug_struct("Webhook")
+            .field("headers", &http::redacted(&self.headers))
+            .field("body_len", &self.body.len())
+            .field("query_keys", &query_keys)
+            .field("remote_addr", &self.remote_addr)
+            .finish()
+    }
 }
 
 impl Webhook {

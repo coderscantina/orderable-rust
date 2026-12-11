@@ -2,8 +2,8 @@
 //! random event sequences.
 
 use orderable::lifecycle::{
-    AttemptEvent, AttemptMode, AttemptState, CancellationState, ClaimKind, ProviderOutcome,
-    VerifiedEvidence,
+    AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationState, ClaimKind,
+    ProviderOutcome, VerifiedEvidence,
 };
 use orderable::session::{
     SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
@@ -70,8 +70,11 @@ fn quotes() -> [Quote; 3] {
 /// fields fill it in from the current state, so runs reach deep states such
 /// as refunds after a cancellation. `fill` 0 picks the amount that hits an
 /// equality guard, 1 half of it, 2 `raw`, and 3 replays the amount a refund
-/// id already counted. `Expire` and `Cancel` are rare, since they end a run.
-/// Most payments re-quote the accepted quote, most outcomes say `Paid`, and
+/// id already counted. `Expire` and `Cancel` before payment are rare, since
+/// they end a run; `Cancel` while paying is common, so the one-step cancel of
+/// an authorization and the void or found capture under its claim run often.
+/// Most payments re-quote the accepted quote, most outcomes say `Paid` (or
+/// `Authorized` for an authorization), and
 /// late payments go to any attempt, so runs reach paid sessions, refunds and
 /// compensation often.
 #[derive(Debug, Clone)]
@@ -88,7 +91,7 @@ struct Seed {
 
 fn seed() -> impl Strategy<Value = Seed> {
     (
-        (0u8..32, any::<u8>(), 0u8..8, 0..OUTCOMES.len() + 3),
+        (0u8..35, any::<u8>(), 0u8..8, 0..OUTCOMES.len() + 3),
         (0u8..3, 0u8..4, -100i64..12_000, 0u8..10),
     )
         .prop_map(
@@ -163,6 +166,9 @@ fn event(state: &SessionState, seed: &Seed) -> SessionEvent {
     match seed.kind {
         3 if seed.pick.is_multiple_of(8) => SessionEvent::Expire,
         3 if seed.pick % 8 == 1 => SessionEvent::Cancel,
+        22 | 33 if matches!(state.attempts.last(), Some(AttemptState::Authorized { .. })) => {
+            SessionEvent::Cancel
+        }
         0 | 1 | 3 => SessionEvent::StartPayment {
             mode: MODES[usize::from(seed.pick) % MODES.len()],
             account: "acct_1".into(),
@@ -235,9 +241,35 @@ fn attempt_event(state: &SessionState, seed: &Seed) -> SessionEvent {
         provider_tx_id: format!("tx_{}", seed.tx),
         outcome,
     };
-    let operation_id = format!("cl_{}", seed.tx % 2);
-    // Indices past the list pick `Paid`, so runs pay more often.
-    let outcome = *OUTCOMES.get(seed.outcome).unwrap_or(&ProviderOutcome::Paid);
+    // Claim events name the held claim now and then, so claimed operations
+    // settle, including the one `Cancel` takes.
+    let operation_id = match attempt {
+        AttemptState::Authorized {
+            claim: Some(claim), ..
+        } if seed.tx > 0 => claim.operation_id.clone(),
+        _ => format!("cl_{}", seed.tx % 2),
+    };
+    // Indices past the list pick `Paid`, or `Authorized` for an
+    // authorization, so runs pay and authorize more often.
+    let authorizing = matches!(
+        attempt,
+        AttemptState::Pending {
+            mode: AttemptMode::Authorize,
+            ..
+        } | AttemptState::RequiresAction {
+            mode: AttemptMode::Authorize,
+            ..
+        } | AttemptState::Unknown {
+            mode: AttemptMode::Authorize,
+            ..
+        }
+    );
+    let likely = if authorizing {
+        ProviderOutcome::Authorized
+    } else {
+        ProviderOutcome::Paid
+    };
+    let outcome = *OUTCOMES.get(seed.outcome).unwrap_or(&likely);
     let event = match seed.kind {
         11..=16 => AttemptEvent::VerifiedOutcome(evidence(outcome)),
         17 => AttemptEvent::VerifiedOutcomeWithoutResources(evidence(outcome)),
@@ -255,7 +287,7 @@ fn attempt_event(state: &SessionState, seed: &Seed) -> SessionEvent {
             operation_id,
             captured: amount(seed, expected),
         },
-        26 => AttemptEvent::VoidSucceeded { operation_id },
+        26 | 34 => AttemptEvent::VoidSucceeded { operation_id },
         27 => AttemptEvent::FoundCaptured {
             captured: amount(seed, expected),
         },
@@ -267,6 +299,7 @@ fn attempt_event(state: &SessionState, seed: &Seed) -> SessionEvent {
             new_amount_due: money(if seed.perturb { expected / 2 } else { 0 }),
             refund_id: "r1".into(),
         },
+        32 => AttemptEvent::ClaimedOperationFailed { operation_id },
         _ => AttemptEvent::RecordRefund {
             amount: amount(seed, expected),
             operation_id,
@@ -289,6 +322,37 @@ fn check(
     after: &SessionState,
     effects: &[SessionEffect],
 ) {
+    // `Cancel` while paying takes the claim under the session-derived id and
+    // asks for the void; once taken, the session ends cancelled or waits.
+    let cancel_claim = |state: &SessionState| match state.attempts.last() {
+        Some(AttemptState::Authorized {
+            claim: Some(claim), ..
+        }) if claim.kind == ClaimKind::Cancellation => Some(claim.operation_id.clone()),
+        _ => None,
+    };
+    if matches!(event, SessionEvent::Cancel) && before.stage == SessionStage::Paying {
+        let number = u32::try_from(after.attempts.len()).unwrap();
+        let operation_id = format!("{}-{number}-cancel", after.id);
+        assert_eq!(cancel_claim(after), Some(operation_id.clone()));
+        assert!(matches!(
+            effects,
+            [SessionEffect::StartCancellationVoid { number: n, operation_id: id, .. }]
+                if *n == number && *id == operation_id
+        ));
+    }
+    if cancel_claim(before).is_some() {
+        assert!(
+            matches!(after.stage, SessionStage::Paying | SessionStage::Cancelled),
+            "a cancelled checkout went on"
+        );
+        if after.stage == SessionStage::Cancelled {
+            assert!(effects.contains(&SessionEffect::Attempt {
+                number: u32::try_from(after.attempts.len()).unwrap(),
+                effect: AttemptEffect::UnwindProvisionalOrder,
+            }));
+        }
+    }
+
     // The accepted quote changes only through `AcceptQuote` of the offered one.
     if let (
         SessionEvent::AcceptQuote { .. },

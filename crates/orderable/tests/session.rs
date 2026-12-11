@@ -388,20 +388,8 @@ fn expire_and_cancel_are_refused_while_money_may_move_or_after_payment() {
     let pending = paying(AttemptMode::Immediate);
     let requires_action = step(&pending, outcome(1, ProviderOutcome::RequiresAction)).0;
     let unknown = step(&pending, attempt(1, AttemptEvent::SendAmbiguous)).0;
-    let authorized = step(
-        &paying(AttemptMode::Authorize),
-        outcome(1, ProviderOutcome::Authorized),
-    )
-    .0;
     let invoice = paying(AttemptMode::Invoice);
-    for state in [
-        pending,
-        requires_action,
-        unknown,
-        authorized,
-        invoice,
-        paid(),
-    ] {
+    for state in [pending, requires_action, unknown, invoice, paid()] {
         refused(
             &state,
             SessionEvent::Expire,
@@ -413,6 +401,155 @@ fn expire_and_cancel_are_refused_while_money_may_move_or_after_payment() {
             TransitionError::InvalidTransition,
         );
     }
+    refused(
+        &authorized(),
+        SessionEvent::Expire,
+        TransitionError::InvalidTransition,
+    );
+}
+
+fn authorized() -> SessionState {
+    step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0
+}
+
+/// An authorized session the customer cancelled: the claim is held and
+/// the void is on its way.
+fn cancelling() -> SessionState {
+    step(&authorized(), SessionEvent::Cancel).0
+}
+
+const CANCEL_OP: &str = "checkout-17-1-cancel";
+
+#[test]
+fn cancel_on_an_authorized_attempt_claims_it_and_starts_the_void() {
+    let (state, effects) = step(&authorized(), SessionEvent::Cancel);
+    assert_eq!(state.stage, SessionStage::Paying);
+    let Some(AttemptState::Authorized {
+        claim: Some(claim), ..
+    }) = state.attempts.last()
+    else {
+        panic!("the attempt lost its authorization");
+    };
+    assert_eq!(claim.operation_id, CANCEL_OP);
+    assert_eq!(claim.kind, ClaimKind::Cancellation);
+    assert_eq!(
+        effects,
+        [SessionEffect::StartCancellationVoid {
+            number: 1,
+            operation_id: CANCEL_OP.into(),
+            provider_tx_id: "tx_1".into(),
+        }]
+    );
+}
+
+#[test]
+fn cancel_is_refused_while_a_claim_is_held() {
+    let capturing = step(
+        &authorized(),
+        attempt(
+            1,
+            AttemptEvent::AcquireClaim {
+                operation_id: "op_capture".into(),
+                kind: ClaimKind::Capture,
+            },
+        ),
+    )
+    .0;
+    refused(
+        &capturing,
+        SessionEvent::Cancel,
+        TransitionError::ClaimConflict,
+    );
+    refused(
+        &cancelling(),
+        SessionEvent::Cancel,
+        TransitionError::ClaimConflict,
+    );
+}
+
+#[test]
+fn a_void_under_the_cancel_claim_cancels_the_session_and_releases_the_holds() {
+    let void = attempt(
+        1,
+        AttemptEvent::VoidSucceeded {
+            operation_id: CANCEL_OP.into(),
+        },
+    );
+    let (state, effects) = step(&cancelling(), void.clone());
+    assert_eq!(state.stage, SessionStage::Cancelled);
+    assert!(matches!(
+        state.attempts.last(),
+        Some(AttemptState::Cancelled { .. })
+    ));
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::UnwindProvisionalOrder,
+            },
+            holds(release),
+        ]
+    );
+    refused(&state, void, TransitionError::InvalidTransition);
+}
+
+#[test]
+fn a_capture_found_under_the_cancel_claim_is_refunded_and_cancels_the_session() {
+    let found = attempt(
+        1,
+        AttemptEvent::FoundCaptured {
+            captured: money(11_500),
+        },
+    );
+    let (state, effects) = step(&cancelling(), found);
+    assert_eq!(state.stage, SessionStage::Cancelled);
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::StartCompensationRefund {
+                    amount: money(11_500),
+                    provider_tx_id: "tx_1".into(),
+                },
+            },
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::UnwindProvisionalOrder,
+            },
+            holds(release),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_void_under_the_cancel_claim_keeps_the_claim_for_a_retry() {
+    let failed = attempt(
+        1,
+        AttemptEvent::ClaimedOperationFailed {
+            operation_id: CANCEL_OP.into(),
+        },
+    );
+    let (state, effects) = step(&cancelling(), failed);
+    assert_eq!(state, cancelling());
+    assert!(effects.is_empty());
+    // A capture can't sneak in once the customer cancelled.
+    refused(
+        &state,
+        attempt(
+            1,
+            AttemptEvent::CaptureSucceeded {
+                operation_id: CANCEL_OP.into(),
+                captured: money(11_500),
+            },
+        ),
+        TransitionError::ClaimConflict,
+    );
 }
 
 #[test]
@@ -785,6 +922,15 @@ mod serde {
         assert_eq!(
             serde_json::to_value(holds(release)).unwrap(),
             json!({"type": "release_holds", "session_id": "checkout-17"})
+        );
+        let void = SessionEffect::StartCancellationVoid {
+            number: 1,
+            operation_id: "checkout-17-1-cancel".into(),
+            provider_tx_id: "tx_1".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&void).unwrap(),
+            json!({"type": "start_cancellation_void", "number": 1, "operation_id": "checkout-17-1-cancel", "provider_tx_id": "tx_1"})
         );
         for value in [event, SessionEvent::AcceptQuote { revision: 2 }] {
             let json = serde_json::to_string(&value).unwrap();

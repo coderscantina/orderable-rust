@@ -29,10 +29,10 @@ A plain struct, so the fields every stage shares are written once:
 ### `SessionStage`
 
 - `Quoted { offered: Option<Quote> }`: no attempt is active. `offered` is a server re-quote waiting for the customer to accept it.
-- `Paying`: the last attempt is active (`Pending`, `RequiresAction`, `Unknown` or `Authorized`).
+- `Paying`: the last attempt is active (`Pending`, `RequiresAction`, `Unknown` or `Authorized`). An `Authorized` attempt under a `Cancellation` claim means the customer cancelled and the void is on its way.
 - `Paid { cancellations: BTreeMap<String, OrderCancellation> }`: the last attempt is `Paid`. Cancellations after payment by cancellation id.
 - `Expired`: terminal, ended by `Expire`.
-- `Cancelled`: terminal, the customer cancelled the checkout before paying.
+- `Cancelled`: terminal, the customer cancelled the checkout before paying, or cancelled an authorization that was then voided or refunded.
 
 `OrderCancellation { lines: BTreeMap<String, u32>, state: CancellationState }` is one cancellation after payment: the line quantities it cancelled, by line key, and its lifecycle cancellation.
 
@@ -48,7 +48,7 @@ The attempt's `ExpectedPayment.amount` is the accepted quote's `total()`, and `a
 - `AcceptQuote { revision: u32 }`: the customer accepted the offered re-quote with this revision.
 - `Attempt { number: u32, event: AttemptEvent }`: an attempt event for attempt `number`, forwarded to `transition_attempt`.
 - `Expire`: the consumer's expiry job decided the session timed out. The session reads no clock.
-- `Cancel`: the customer cancelled the checkout before paying.
+- `Cancel`: the customer cancelled the checkout before paying. On an `Authorized` attempt it starts the void, see [cancelling an authorization](#cancelling-an-authorization).
 - `CancelLines { cancellation_id: String, lines: BTreeMap<String, u32> }`: cancel line quantities of a paid order, by line key.
 - `RefundSucceeded { cancellation_id: String, operation_id: String, amount: Money }`: a refund operation for a cancellation succeeded.
 
@@ -62,6 +62,7 @@ Effects run in the order the transition returns them.
 - `ConvertHolds { session_id }`: the session is paid; the holds become the order's.
 - `RequestQuoteAcceptance { revision }`: show the customer the offered re-quote (`SessionStage::Quoted.offered`) and ask them to accept it.
 - `Attempt { number, effect: AttemptEffect }`: an effect of attempt `number`, as the lifecycle contract describes it. `StartProviderOperation` and `StartConfirmOperation` read the attempt's `expected`.
+- `StartCancellationVoid { number, operation_id, provider_tx_id }`: void the authorization `provider_tx_id` of attempt `number` under the `Cancellation` claim `Cancel` took. The consumer queues the void with `operation_id` as its id and idempotency key, and reports its result as `Attempt { number, VoidSucceeded | FoundCaptured | ClaimedOperationFailed }` with that id.
 - `Cancellation { cancellation_id, effect: CancellationEffect }`: an effect of the named cancellation. `QueueObligationOperations` asks for refunds of `state.obligations_total` against the paid attempt's `provider_tx_id`, or manual refunds for invoices.
 
 ## Holds
@@ -75,6 +76,7 @@ Holds belong to the session from `open` until it leaves `Quoted` and `Paying` fo
 | `StartPayment` starts an attempt that is not paid at once | `ExtendHolds` |
 | The session reaches `Paid` | `ConvertHolds` |
 | `Expire` or `Cancel` | `ReleaseHolds` |
+| A void, or a refund of a capture found after all, ends a cancelled authorization | `ReleaseHolds` |
 
 A failed or cancelled attempt keeps the holds, so the customer can retry without losing their seats. The consumer ends a session it gives up on with `Expire` or `Cancel`, which releases them. The order effects of an attempt (`CreateUnpaidOrder`, `CreateProvisionalOrder`, `UnwindProvisionalOrder`) do not touch holds; only `ConvertHolds` and `ReleaseHolds` end them.
 
@@ -87,11 +89,13 @@ A failed or cancelled attempt keeps the holds, so the customer can retry without
 | `Quoted { offered: None }` | `StartPayment { mode: Free, account, quote }` | `diff` is empty, `quote.total()` is zero | `Paid { cancellations: {} }`, attempt `n` appended | `[Attempt { n, FinalizeOrder }, ConvertHolds]` |
 | `Quoted { offered: Some(q) }` | `AcceptQuote { revision }` | `revision == state.revision` | `Quoted { offered: None }`, `quote = q` | `[AcquireHolds]` |
 | `Paying` | `Attempt { number, event }` | `number` is the last attempt, the event passes the [forwarding rules](#forwarding-rules), the attempt ends `Paid` | `Paid { cancellations: {} }` | attempt effects as `Attempt { number, .. }`, then `ConvertHolds` |
-| `Paying` | `Attempt { number, event }` | as above, the attempt ends `Failed` or `Cancelled` | `Quoted { offered: None }` | attempt effects |
+| `Paying` | `Attempt { number, event }` | as above, the attempt was under a `Cancellation` claim and ends `Cancelled` (`VoidSucceeded` or `FoundCaptured`) | `Cancelled` | attempt effects, then `Attempt { number, UnwindProvisionalOrder }`, then `ReleaseHolds` |
+| `Paying` | `Attempt { number, event }` | as above, the attempt ends `Failed` or `Cancelled` with no `Cancellation` claim | `Quoted { offered: None }` | attempt effects |
 | `Paying` | `Attempt { number, event }` | as above, the attempt stays active | `Paying` | attempt effects |
 | any | `Attempt { number, event }` | `number` is an attempt that is not active, the event passes the forwarding rules | same stage, attempt `number` updated | attempt effects |
 | `Quoted` | `Expire` | none | `Expired` | `[ReleaseHolds]` |
 | `Quoted` | `Cancel` | none | `Cancelled` | `[ReleaseHolds]` |
+| `Paying` | `Cancel` | the last attempt `n` is `Authorized` with no claim | `Paying`, attempt `n` under `AttemptClaim { operation_id: "{id}-{n}-cancel", kind: Cancellation }` | `[StartCancellationVoid { number: n, operation_id, provider_tx_id }]` |
 | `Paid` | `CancelLines { cancellation_id, lines }` | new non-empty `cancellation_id`, non-empty `lines`, `allocate_refund` accepts, every cancellation's `obligations_total` plus the new gross is at most the paid attempt's `captured` | `Paid` with `cancellations[cancellation_id] = { lines, state }`, `state` from `Recorded { obligations_total: gross }` + `Apply` | the `Apply` effects as `Cancellation { cancellation_id, .. }` |
 | `Paid` | `CancelLines { cancellation_id, lines }` | `cancellation_id` known with the same `lines` | unchanged (replay) | `[]` |
 | `Paid` | `RefundSucceeded { cancellation_id, operation_id, amount }` | `cancellation_id` known, `operation_id` known to both the paid attempt's `refunds` and the cancellation's `settled_obligations` or to neither, `RecordRefund` on the attempt and `ObligationSucceeded` on the cancellation both accept | `Paid` with both updated | the cancellation's effects as `Cancellation { cancellation_id, .. }` |
@@ -106,11 +110,23 @@ Readings of the table:
 - `AttemptState::start` enforces the mode's amount rule against `quote.total()`: `Free` needs zero, every other mode needs a positive total. A broken rule returns `InvalidTransition`. `Invoice` starts `Pending` with `CreateUnpaidOrder` and stays `Paying` until fully settled.
 - A failed or cancelled attempt returns the session to `Quoted`, and the next `StartPayment` re-checks the quote and starts attempt `n + 1`.
 - Attempt events go to any attempt by number, in every stage, so a verified late payment on an earlier failed attempt, or after `Expire`, still emits its compensation. Only the last attempt can be active, and only it moves the stage.
-- A paid session never expires. `Expire` and `Cancel` are refused while an attempt is active, whatever its state: money may be moving in `Pending` and `RequiresAction` as well as in `Unknown` and `Authorized`, and an invoice in `Pending` waits for settlements. The consumer first settles the attempt (verified outcome, `VerifiedCancel` after a provider lookup, a void of an authorization) and then expires the session.
+- A paid session never expires. `Expire` is refused while an attempt is active, whatever its state: money may be moving in `Pending` and `RequiresAction` as well as in `Unknown` and `Authorized`, and an invoice in `Pending` waits for settlements. The consumer first settles the attempt (verified outcome, `VerifiedCancel` after a provider lookup, a void of an authorization) and then expires the session. `Cancel` is refused the same way, except on an `Authorized` attempt with no claim.
 - `CancelLines` records and applies the cancellation in one step. Its preconditions hold by construction: the paid attempt has no capture in flight and no authorization to void. A zero gross, such as a free order, settles at once with `[ApplyOrderCancellation]`.
 - `allocate_refund` reads the history from every earlier cancellation's `lines`. `OverRefund` from it returns `OverSettlement`; every other pricing error returns `InvalidTransition`.
 - After a partial capture (`CaptureSucceeded` below `expected.amount`), `captured` caps every cancellation, so a line refund the capture never collected returns `OverSettlement`.
 - `RefundSucceeded` keeps the paid attempt's `refunds` and the cancellations' `settled_obligations` in step. A refund id counted on the attempt but not on this cancellation, for example one reused from another cancellation, returns `InvalidTransition`.
+
+### Cancelling an authorization
+
+`Cancel` on a `Paying` session whose last attempt `n` is `Authorized` with no claim cancels in one step. It takes a `Cancellation` claim with the operation id `{id}-{n}-cancel`, for example `checkout-17-1-cancel`, and emits `StartCancellationVoid`. The id is derived from the session, so the consumer can rebuild it from the state, and it never collides with another session's: the attempt number is the decimal before `-cancel` and the session id is everything before that. The session stays `Paying` until the void settles:
+
+- `VoidSucceeded` under that claim: the attempt ends `Cancelled`, the session ends `Cancelled` with `[Attempt { n, UnwindProvisionalOrder }, ReleaseHolds]`. The lifecycle emits nothing for a void under a `Cancellation` claim, so the session unwinds the provisional order itself.
+- `FoundCaptured { captured }` under that claim: the provider captured after all. The attempt ends `Cancelled` with `StartCompensationRefund { amount: captured, provider_tx_id }` ([decision 0009](../decisions/0009-lifecycle-replay-and-claim-fixes.md)), and the session ends `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds` after it.
+- `ClaimedOperationFailed` under that claim: the claim stays and the session stays `Paying`. The consumer retries the void under the same operation id. A `Cancellation` claim is never released, so a capture can't follow.
+
+`Cancel` while any claim is held returns `ClaimConflict`, including a replayed `Cancel`. `Expire` stays refused while the void is pending.
+
+`StartCancellationVoid` is a new session effect rather than a reused attempt effect. `StartCompensationVoid` is an unclaimed compensation keyed by `provider_tx_id` whose result the machine never hears of; the cancellation void needs its claim's operation id, so its result settles the claim.
 
 ### Forwarding rules
 
@@ -119,7 +135,7 @@ Readings of the table:
 - a `number` of 0 or above `attempts.len()`,
 - `RecordRefund`: refunds after payment go through `CancelLines` and `RefundSucceeded`, so the session's refund ledger matches the attempt's,
 - `CancelInvoice` with a non-zero `new_amount_due`: a partial invoice cancellation would lower the attempt's amount below the accepted quote; cancel in full instead,
-- `AcquireClaim` with `ClaimKind::Cancellation`: the session models no cancellation before payment, so a void under that claim would skip `UnwindProvisionalOrder`. Unwind an authorization with a `Void` or `Expiry` claim.
+- `AcquireClaim` with `ClaimKind::Cancellation`: only `Cancel` takes that claim, under its derived operation id, so the session can end `Cancelled` and unwind the order when the void settles. Unwind an authorization without ending the session with a `Void` or `Expiry` claim.
 
 Every other attempt event is forwarded as is, and the lifecycle contract decides the result.
 
@@ -144,6 +160,7 @@ Guard order: stored state, then stage, then the event's own guards, then the com
 4. Holds acquired at `open` are held while the stage is `Quoted` or `Paying` and end exactly once: `ConvertHolds` on reaching `Paid`, `ReleaseHolds` on `Expired` or `Cancelled`.
 5. Attempt `n`'s evidence never transitions attempt `m != n`, since their references differ.
 6. A refused transition changes nothing and emits no effects.
+7. A `Cancellation` claim is taken only by `Cancel`, under the operation id `{id}-{n}-cancel`. Once taken, the session stays `Paying` or ends `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds`; it never returns to `Quoted` or reaches `Paid`.
 
 ## Serialization
 
@@ -151,6 +168,6 @@ With `feature = "serde"`, every session type derives `Serialize` and `Deserializ
 
 - `SessionState` and `OrderCancellation` are plain structs with their field names: `{"id":"checkout-17","quote":{"schema_version":1,...},"revision":1,"attempts":[...],"stage":{"type":"quoted","offered":null}}`.
 - `SessionStage`, `SessionEvent` and `SessionEffect` are internally tagged by a snake_case `"type"` key, including unit variants: `{"type":"paying"}`, `{"type":"expire"}`.
-- Wrapped lifecycle values keep their own shapes under a named key: `{"type":"attempt","number":1,"event":{"type":"send_ambiguous"}}`, `{"type":"attempt","number":1,"effect":{"type":"start_provider_operation"}}`, `{"type":"cancellation","cancellation_id":"c1","effect":"apply_order_cancellation"}`.
+- Wrapped lifecycle values keep their own shapes under a named key: `{"type":"attempt","number":1,"event":{"type":"send_ambiguous"}}`, `{"type":"attempt","number":1,"effect":{"type":"start_provider_operation"}}`, `{"type":"cancellation","cancellation_id":"c1","effect":"apply_order_cancellation"}`. `StartCancellationVoid` is flat: `{"type":"start_cancellation_void","number":1,"operation_id":"checkout-17-1-cancel","provider_tx_id":"tx_1"}`.
 - `Quoted.offered` serializes as `null` when empty and its key is required on deserialize. Line maps (`CancelLines.lines`, `OrderCancellation.lines`) are JSON objects from line key to quantity, sorted by key.
 - Quotes load through `Quote`'s own deserializer, which re-checks every invariant and rejects unknown fields. The session types themselves, like the lifecycle types, do not reject unknown fields and do no cross-field validation on load; the stored state checks above run on the next transition.

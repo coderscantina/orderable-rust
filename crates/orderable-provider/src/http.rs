@@ -102,7 +102,7 @@ fn is_sensitive(name: &str) -> bool {
 }
 
 /// Header pairs with sensitive values replaced, for `Debug` output.
-fn redacted(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+pub(crate) fn redacted(headers: &[(String, String)]) -> Vec<(&str, &str)> {
     headers
         .iter()
         .map(|(name, value)| {
