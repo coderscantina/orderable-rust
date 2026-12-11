@@ -9,5 +9,12 @@ documentation = "https://docs.rs/orderable-provider"
 keywords = ["payments", "checkout", "provider", "orderable"]
 categories = ["finance"]
 
+[features]
+reqwest = ["dep:reqwest"]
+
 [dependencies]
 orderable.workspace = true
+reqwest = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -22,6 +22,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod http;
+
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
