@@ -30,6 +30,6 @@ None.
 
 ## Next
 
-1. Run the ignored live and MySQL suites and fix what they show ([milestone 13 evidence](evidence/m13-joint-publish-gate.md#open-before-publish)).
+1. Run the ignored live sandbox tests and fix what they show ([milestone 13 evidence](evidence/m13-joint-publish-gate.md#open-before-publish)).
 2. Follow-ups: partial invoice cancellation before full payment (waits for the first consumer), PostgreSQL has no suite.
 3. Add `repository`, rerun the gate, publish on Mike's go.

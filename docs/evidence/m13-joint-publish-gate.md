@@ -25,6 +25,6 @@ Three reviewers covered Stripe and PayPal, mPAY24 and the HTTP seam, and the Lar
 ## Open before publish
 
 - Live sandbox runs for Stripe, PayPal and mPAY24 (fixtures are written from documented shapes, not recorded traffic). They settle: PayPal's capture and authorize responses carrying `payee.merchant_id` and `custom_id`, which transaction mPAY24 returns when several share a Tid, mPAY24's callback IP ranges and Basic auth user format.
-- The MySQL suite of `orderable-laravel`, and the scheduled jobs in a real worker.
+- The scheduled jobs in a real worker. (The MySQL suite passed on MariaDB 11 and MySQL 8.4 on 2026-12-11.)
 - MSRV 1.99 (no 1.99 toolchain installed).
 - `repository` in every manifest once the git remote exists.
