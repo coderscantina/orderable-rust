@@ -305,7 +305,9 @@ impl<C: HttpClient> PayPal<C> {
             .ok_or(ProviderError::Ambiguous)?;
         let [unit] =
             <[_; 1]>::try_from(order.purchase_units).map_err(|_| ProviderError::Mismatch)?;
-        let mut captures = unit.payments.captures.into_iter();
+        let mut captures = unit.payments.captures.into_iter().filter(|capture| {
+            !matches!(capture.status.as_str(), "DECLINED" | "FAILED" | "CANCELLED")
+        });
         match (captures.next(), captures.next()) {
             (capture, None) => Ok(capture),
             _ => Err(ProviderError::InvalidRequest),
@@ -364,12 +366,18 @@ impl<C: HttpClient> PayPal<C> {
         &self,
         request: &ConfirmRequest,
     ) -> Result<VerifiedEvidence, ProviderError> {
+        if request.expected.account != self.config.merchant_id {
+            return Err(ProviderError::InvalidRequest);
+        }
         let id = path_id(&request.provider_ref)?;
         let order = self.order(id).await?.ok_or(ProviderError::InvalidRequest)?;
-        // Checks reference and payee before acting on the order.
+        // Checks reference, payee and amount before acting on the order.
         let evidence = api::evidence(&order, &request.expected, &self.config.merchant_id)?;
         if order.status != "APPROVED" {
             return Ok(evidence);
+        }
+        if evidence.amount != request.expected.amount {
+            return Err(ProviderError::Mismatch);
         }
         let action = match order.intent.as_str() {
             "CAPTURE" => "capture",

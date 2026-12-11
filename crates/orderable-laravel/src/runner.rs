@@ -563,26 +563,35 @@ impl Checkout {
         )
         .select_as::<String>()
         .await?;
+        let mut still_paying = Vec::new();
         for session_id in paying {
-            if let Err(error) = self.end_abandoned(&session_id).await {
-                laravel::report(error.context(format!(
-                    "checkout session {session_id} could not end its abandoned attempt"
-                )));
+            match self.end_abandoned(&session_id).await {
+                Ok(true) => {}
+                Ok(false) => still_paying.push(session_id),
+                Err(error) => {
+                    laravel::report(error.context(format!(
+                        "checkout session {session_id} could not end its abandoned attempt"
+                    )));
+                    still_paying.push(session_id);
+                }
             }
         }
 
-        let sessions = db::query!(
+        let quoted = db::query!(
             "SELECT id FROM orderable_sessions
-             WHERE stage IN ('quoted', 'paying') AND created_at < {cutoff}
+             WHERE stage = 'quoted' AND created_at < {cutoff}
              ORDER BY updated_at LIMIT {PASS_LIMIT}"
         )
         .select_as::<String>()
         .await?;
-        for session_id in sessions {
+        for session_id in quoted.into_iter().chain(still_paying) {
             if let Err(error) = self.apply(&session_id, SessionEvent::Expire).await {
                 laravel::report(
                     error.context(format!("checkout session {session_id} did not expire")),
                 );
+                if let Err(touch) = store::touch_session(&session_id).await {
+                    laravel::report(touch);
+                }
             }
         }
         Ok(())
@@ -596,12 +605,16 @@ impl Checkout {
     /// still open is `VerifiedCancel`, since the provider then guarantees no
     /// money moves, or the late payment is compensated. Attempts that are
     /// `Unknown`, `Authorized` or have a confirm in flight are left alone.
-    async fn end_abandoned(&self, session_id: &str) -> laravel::Result<()> {
-        let Some((number, cancel)) = self
+    ///
+    /// Returns `true` when the session is no longer `Paying`.
+    async fn end_abandoned(&self, session_id: &str) -> laravel::Result<bool> {
+        let (number, cancel) = match self
             .transact(async |tx| self.queue_cancel(tx, session_id).await)
             .await?
-        else {
-            return Ok(());
+        {
+            CancelQueue::LeftPaying => return Ok(true),
+            CancelQueue::Skip => return Ok(false),
+            CancelQueue::Queued(number, cancel) => (number, cancel),
         };
         let answer = self.send(&cancel).await?;
         let accepted = matches!(answer, Answer::Cancelled(Ok(())));
@@ -635,21 +648,21 @@ impl Checkout {
         if applied.recorded > 0 {
             self.dispatch(session_id).await;
         }
-        Ok(())
+        Ok(applied.state.stage != SessionStage::Paying)
     }
 
     /// Under the session lock: the `cancel_attempt` operation to send for
-    /// the session's abandoned last attempt, already `Sending`, or `None`
-    /// when the attempt must not be cancelled now. A cancel left `Queued` by
-    /// an earlier pass is sent again; one in flight waits.
+    /// the session's abandoned last attempt, already `Sending`, or why the
+    /// attempt must not be cancelled now. A cancel left `Queued` by an
+    /// earlier pass is sent again; one in flight waits.
     async fn queue_cancel(
         &self,
         tx: &mut AnyTransaction<'_>,
         session_id: &str,
-    ) -> laravel::Result<Option<(u32, OperationRow)>> {
+    ) -> laravel::Result<CancelQueue> {
         let state = store::lock_session(tx, session_id).await?.state;
         if state.stage != SessionStage::Paying {
-            return Ok(None);
+            return Ok(CancelQueue::LeftPaying);
         }
         let number = attempt_number(state.attempts.len())?;
         let (AttemptState::Pending { mode, .. } | AttemptState::RequiresAction { mode, .. }) =
@@ -658,25 +671,25 @@ impl Checkout {
                 .last()
                 .ok_or_else(|| refused(TransitionError::InvalidTransition))?
         else {
-            return Ok(None);
+            return Ok(CancelQueue::Skip);
         };
         if !matches!(mode, AttemptMode::Immediate | AttemptMode::Authorize) {
-            return Ok(None);
+            return Ok(CancelQueue::Skip);
         }
         let Some(payment) = store::payment_operation(tx, session_id, number).await? else {
-            return Ok(None);
+            return Ok(CancelQueue::Skip);
         };
         let Some(provider_ref) = payment.provider_op_ref else {
-            return Ok(None);
+            return Ok(CancelQueue::Skip);
         };
         if confirming(tx, session_id, number).await? {
-            return Ok(None);
+            return Ok(CancelQueue::Skip);
         }
         let cancels =
             store::open_operations(tx, session_id, number, OperationKind::CancelAttempt).await?;
         let id = match cancels.first() {
             Some(cancel) if cancel.state()? == OperationState::Queued => cancel.id.clone(),
-            Some(_) => return Ok(None),
+            Some(_) => return Ok(CancelQueue::Skip),
             None => {
                 let id = store::new_operation_id();
                 let operation = NewOperation {
@@ -697,8 +710,15 @@ impl Checkout {
         let (sending, _) =
             transition_operation(&row.state()?, OperationEvent::Dispatch).map_err(refused)?;
         store::update_operation(tx, &id, sending, None, None).await?;
-        Ok(Some((number, row)))
+        Ok(CancelQueue::Queued(number, Box::new(row)))
     }
+}
+
+/// Whether `queue_cancel` queued a provider cancel for an abandoned attempt.
+enum CancelQueue {
+    LeftPaying,
+    Skip,
+    Queued(u32, Box<OperationRow>),
 }
 
 /// What an abandoned attempt's lookup after a cancel means: final evidence
@@ -718,11 +738,18 @@ fn abandoned_event(
         )
     });
     match evidence {
-        Some(evidence) if !open => evidence_event(state, number, evidence, false, confirming),
-        _ if accepted => Some(SessionEvent::Attempt {
-            number,
-            event: AttemptEvent::VerifiedCancel,
-        }),
+        Some(evidence) if !open => evidence_event(state, number, evidence, confirming),
+        _ if accepted => {
+            let index = usize::try_from(number).ok()?.checked_sub(1)?;
+            matches!(
+                state.attempts.get(index),
+                Some(AttemptState::Pending { .. } | AttemptState::RequiresAction { .. })
+            )
+            .then_some(SessionEvent::Attempt {
+                number,
+                event: AttemptEvent::VerifiedCancel,
+            })
+        }
         _ => None,
     }
 }
@@ -879,5 +906,72 @@ fn operation_follow_up(
             OperationOutcome::Failed,
         ) => attempt_event(row, AttemptEvent::ClaimedOperationFailed { operation_id }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orderable::lifecycle::{AttemptEvent, AttemptMode, ProviderOutcome, VerifiedEvidence};
+    use orderable::session::{SessionEvent, SessionState, transition_session};
+    use orderable::{Currency, Line, Money, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
+
+    use super::abandoned_event;
+
+    fn paying_session() -> SessionState {
+        let eur = Currency::new("EUR", 2).unwrap();
+        let line = Line {
+            key: "tour".into(),
+            quantity: 1,
+            unit_gross: Money::new(5_000, eur),
+            tax: TaxPolicy::Inclusive(TaxRule {
+                id: "vat_20".into(),
+                rate: Rate::percent("20").unwrap(),
+                method: TaxMethod::Extract,
+                label: "20% VAT".into(),
+            }),
+            discount_base_cap: None,
+        };
+        let quote = orderable::quote(eur, Rounding::PerUnit, &[line], &[]).unwrap();
+        let (opened, _) = SessionState::open("checkout-17".into(), quote.clone()).unwrap();
+        let (paying, _) = transition_session(
+            &opened,
+            SessionEvent::StartPayment {
+                mode: AttemptMode::Immediate,
+                account: "acct_1".into(),
+                quote,
+            },
+        )
+        .unwrap();
+        paying
+    }
+
+    #[test]
+    fn abandoned_cancel_does_not_cancel_an_unknown_attempt() {
+        let paying = paying_session();
+        let (unknown, _) = transition_session(
+            &paying,
+            SessionEvent::Attempt {
+                number: 1,
+                event: AttemptEvent::SendAmbiguous,
+            },
+        )
+        .unwrap();
+        let stale = VerifiedEvidence {
+            amount: unknown.quote.total(),
+            account: "acct_1".into(),
+            reference: "checkout-17-1".into(),
+            provider_tx_id: "pay_1".into(),
+            outcome: ProviderOutcome::Pending,
+        };
+
+        assert_eq!(abandoned_event(&unknown, 1, Some(stale), true, false), None);
+        assert_eq!(abandoned_event(&unknown, 1, None, true, false), None);
+        assert!(matches!(
+            abandoned_event(&paying, 1, None, true, false),
+            Some(SessionEvent::Attempt {
+                number: 1,
+                event: AttemptEvent::VerifiedCancel,
+            })
+        ));
     }
 }

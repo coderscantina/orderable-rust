@@ -480,14 +480,17 @@ impl Checkout {
                 let SessionStage::Paid { cancellations } = &state.stage else {
                     return Err(refused(TransitionError::InvalidTransition));
                 };
-                let rest = cancellations
+                let (rest, settled) = cancellations
                     .get(cancellation_id)
                     .and_then(|cancellation| match &cancellation.state {
                         CancellationState::Applied {
-                            obligations_total, ..
+                            obligations_total,
+                            settled_obligations,
                         } => obligations_total
                             .checked_sub(cancellation.state.obligations_settled()?)
-                            .ok(),
+                            .ok()
+                            .filter(|rest| rest.minor() > 0)
+                            .map(|rest| (rest, settled_obligations)),
                         _ => None,
                     })
                     .ok_or_else(|| refused(TransitionError::InvalidTransition))?;
@@ -497,7 +500,7 @@ impl Checkout {
                 for refund in &refunds {
                     match refund.state()? {
                         OperationState::Failed => failed = true,
-                        OperationState::Succeeded => {}
+                        OperationState::Succeeded if settled.contains_key(&refund.id) => {}
                         _ => return Err(refused(TransitionError::InvalidTransition)),
                     }
                 }
@@ -524,7 +527,11 @@ impl Checkout {
             .transact(async |tx| {
                 let state = store::lock_session(tx, session_id).await?.state;
                 let number = attempt_number(state.attempts.len())?;
-                let Some(AttemptState::Authorized { provider_tx_id, .. }) = state.attempts.last()
+                let Some(AttemptState::Authorized {
+                    expected,
+                    provider_tx_id,
+                    ..
+                }) = state.attempts.last()
                 else {
                     return Err(refused(TransitionError::InvalidTransition));
                 };
@@ -547,7 +554,16 @@ impl Checkout {
                 } else {
                     OperationKind::Void
                 };
-                let currency = state.quote.total().currency();
+                let currency = expected.amount.currency();
+                let op_request = request(provider_tx_id.clone(), currency);
+                if let OperationRequest::Capture { amount, .. } = op_request {
+                    if amount.currency() != currency || amount.minor() <= 0 {
+                        return Err(refused(TransitionError::InvalidTransition));
+                    }
+                    if amount.minor() > expected.amount.minor() {
+                        return Err(refused(TransitionError::OverSettlement));
+                    }
+                }
                 store::insert_operation(
                     tx,
                     &id,
@@ -558,7 +574,7 @@ impl Checkout {
                         kind: operation_kind,
                         provider: &payment.provider,
                         provider_tx_id: Some(provider_tx_id),
-                        request: request(provider_tx_id.clone(), currency),
+                        request: op_request,
                     },
                 )
                 .await?;
@@ -851,17 +867,39 @@ impl Checkout {
         let applied = self
             .transact(async |tx| {
                 let outcome = evidence.outcome;
+                let reference = evidence.reference.clone();
                 let evidence = evidence.clone();
                 store::lock_session(tx, session_id).await?;
                 let confirming = confirming(tx, session_id, number).await?;
-                let applied = self
+                let mut applied = self
                     .apply_with(
                         tx,
                         session_id,
-                        |state| evidence_event(state, number, evidence, confirm, confirming),
+                        |state| evidence_event(state, number, evidence, confirming),
                         None,
                     )
                     .await?;
+                if confirm && !confirming && outcome == ProviderOutcome::RequiresAction {
+                    let confirmed = self
+                        .apply_with(
+                            tx,
+                            session_id,
+                            |state| {
+                                matches!(
+                                    attempt(state, number).ok(),
+                                    Some(AttemptState::RequiresAction { .. })
+                                )
+                                .then(|| SessionEvent::Attempt {
+                                    number,
+                                    event: AttemptEvent::ConfirmApproval { reference },
+                                })
+                            },
+                            None,
+                        )
+                        .await?;
+                    applied.state = confirmed.state;
+                    applied.recorded += confirmed.recorded;
+                }
                 resolve_operations(tx, session_id, number, outcome, &provider_ref).await?;
                 Ok(applied)
             })
@@ -976,7 +1014,6 @@ pub(crate) fn evidence_event(
     state: &SessionState,
     number: u32,
     evidence: VerifiedEvidence,
-    confirm: bool,
     confirming: bool,
 ) -> Option<SessionEvent> {
     let index = usize::try_from(number).ok()?.checked_sub(1)?;
@@ -992,13 +1029,6 @@ pub(crate) fn evidence_event(
         return None;
     }
     let event = match state.attempts.get(index)? {
-        AttemptState::RequiresAction { .. }
-            if confirm && evidence.outcome == ProviderOutcome::RequiresAction =>
-        {
-            AttemptEvent::ConfirmApproval {
-                reference: evidence.reference,
-            }
-        }
         AttemptState::Pending { .. }
         | AttemptState::RequiresAction { .. }
         | AttemptState::Unknown { .. } => AttemptEvent::VerifiedOutcome(evidence),

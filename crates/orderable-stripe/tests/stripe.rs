@@ -367,6 +367,23 @@ fn confirm_confirms_only_an_intent_that_needs_it() {
 }
 
 #[test]
+fn confirm_refuses_a_mismatched_amount_before_confirming() {
+    let wrong_amount =
+        intent("requires_confirmation").replace("\"amount\": 10000", "\"amount\": 20000");
+    let fake = Fake::default().answer(200, wrong_amount);
+    let request = ConfirmRequest {
+        expected: expected(),
+        provider_ref: "pi_3QabcEUR".into(),
+        idempotency_key: "op-confirm-1".into(),
+    };
+    assert_eq!(
+        ready(stripe(&fake).confirm(&request)),
+        Err(ProviderError::Mismatch)
+    );
+    assert_eq!(fake.sent().len(), 1);
+}
+
+#[test]
 fn capture_sends_the_amount_and_reads_what_was_received() {
     let body = intent("succeeded").replace("\"amount_received\": 0", "\"amount_received\": 6000");
     let fake = Fake::default().answer(200, body);
@@ -834,5 +851,23 @@ fn a_signed_event_without_an_object_id_is_ignorable() {
     assert_eq!(
         stripe(&fake).verify_webhook_at(&webhook(body, Some(header)), NOW),
         Ok(None)
+    );
+}
+
+#[test]
+fn empty_webhook_secret_rejects_forged_signatures() {
+    let stripe = Stripe::new(
+        StripeConfig {
+            secret_key: "sk_test_abc".into(),
+            webhook_secret: String::new(),
+            account: "acct_1".into(),
+        },
+        Fake::default(),
+    );
+    let body = fixture("event_payment_intent_succeeded");
+    let header = format!("t={NOW},v1={}", sign(&body, NOW, ""));
+    assert_eq!(
+        stripe.verify_webhook_at(&webhook(&body, Some(header)), NOW),
+        Err(ProviderError::InvalidWebhook)
     );
 }

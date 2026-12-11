@@ -413,6 +413,28 @@ async fn confirm_refuses_another_order_before_capturing_it() {
 }
 
 #[tokio::test]
+async fn confirm_refuses_wrong_amount_or_account_before_capturing() {
+    let mut wrong_amount = fixture_json("order_approved.json");
+    wrong_amount["purchase_units"][0]["amount"]["value"] = json!("200.00");
+    let paypal_amount = paypal(vec![token(), ok_json(&wrong_amount)]);
+
+    assert_eq!(
+        paypal_amount.confirm(&confirm_request()).await,
+        Err(ProviderError::Mismatch)
+    );
+    assert_eq!(paypal_amount.calls().len(), 1);
+
+    let mut wrong_account = confirm_request();
+    wrong_account.expected.account = "OTHER_MERCHANT".into();
+    let paypal_account = paypal(vec![]);
+    assert_eq!(
+        paypal_account.confirm(&wrong_account).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(paypal_account.sent().is_empty());
+}
+
+#[tokio::test]
 async fn lookup_maps_order_and_payment_statuses() {
     let order = |intent: &str, status: &str, payments: Value| {
         let mut order = fixture_json("order_approved.json");
@@ -847,6 +869,41 @@ async fn a_refund_of_an_authorization_refunds_its_capture() {
         ]
     );
     assert_eq!(header(&calls[3], "PayPal-Request-Id"), Some("op-refund"));
+}
+
+#[tokio::test]
+async fn refund_by_authorization_ignores_earlier_declined_captures() {
+    let mut declined = fixture_json("capture.json");
+    declined["id"] = json!("DECLINED_CAP_1");
+    declined["status"] = json!("DECLINED");
+    let mut order = fixture_json("order_authorized.json");
+    order["purchase_units"][0]["payments"]["captures"] =
+        json!([declined, fixture_json("capture.json")]);
+    let paypal = paypal(vec![
+        token(),
+        answer(404, fixture("not_found.json")),
+        ok("authorization.json"),
+        ok_json(&order),
+        ok("refund.json"),
+    ]);
+
+    let refunded = paypal
+        .refund(&RefundRequest {
+            provider_tx_id: "0AW2184448108334S".into(),
+            amount: eur(2_550),
+            idempotency_key: "op-refund".into(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        refunded.provider_op_ref.as_deref(),
+        Some("1JU08902781691411")
+    );
+    assert_eq!(
+        path(&paypal.calls()[3]),
+        "/v2/payments/captures/2GG279541U471931P/refund"
+    );
 }
 
 #[tokio::test]

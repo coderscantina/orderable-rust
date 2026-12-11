@@ -54,14 +54,18 @@ pub fn configure() -> ApplicationBuilder {
 pub struct FakeState {
     /// What a payment lookup finds; `None` is "not found yet".
     pub outcome: Mutex<Option<ProviderOutcome>>,
+    /// Overrides the amount returned by `lookup` when set.
+    pub lookup_amount: Mutex<Option<Money>>,
     /// Errors for the next starts; empty means the start answers.
     pub start_errors: Mutex<VecDeque<ProviderError>>,
     /// Answers for the next refunds; empty means `Succeeded`.
     pub refund_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
     /// What an operation lookup finds.
     pub operation_lookup: Mutex<Option<OperationOutcome>>,
-    /// Errors for the next confirms; empty means `InvalidRequest`.
+    /// Errors for the next confirms; empty means `confirm_outcome` or `InvalidRequest`.
     pub confirm_errors: Mutex<VecDeque<ProviderError>>,
+    /// Outcome returned by `confirm` when `confirm_errors` is empty.
+    pub confirm_outcome: Mutex<Option<ProviderOutcome>>,
     /// Runs inside the next start, before it answers.
     pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
     pub starts: AtomicUsize,
@@ -114,11 +118,26 @@ impl Provider for Fake {
 
     fn confirm<'a>(
         &'a self,
-        _: &'a ConfirmRequest,
+        request: &'a ConfirmRequest,
     ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>> {
         self.0.confirms.fetch_add(1, Ordering::SeqCst);
         let error = self.0.confirm_errors.lock().unwrap().pop_front();
-        Box::pin(async { Err(error.unwrap_or(ProviderError::InvalidRequest)) })
+        let outcome = *self.0.confirm_outcome.lock().unwrap();
+        Box::pin(async move {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            match outcome {
+                Some(outcome) => Ok(VerifiedEvidence {
+                    amount: request.expected.amount,
+                    account: request.expected.account.clone(),
+                    reference: request.expected.reference.clone(),
+                    provider_tx_id: request.provider_ref.clone(),
+                    outcome,
+                }),
+                None => Err(ProviderError::InvalidRequest),
+            }
+        })
     }
 
     fn capture<'a>(
@@ -157,9 +176,15 @@ impl Provider for Fake {
         request: &'a LookupRequest,
     ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>> {
         let outcome = *self.0.outcome.lock().unwrap();
+        let amount = self
+            .0
+            .lookup_amount
+            .lock()
+            .unwrap()
+            .unwrap_or(request.expected.amount);
         Box::pin(async move {
             Ok(outcome.map(|outcome| VerifiedEvidence {
-                amount: request.expected.amount,
+                amount,
                 account: request.expected.account.clone(),
                 reference: request.expected.reference.clone(),
                 provider_tx_id: request.provider_ref.clone(),
@@ -750,4 +775,170 @@ pub async fn the_return_route_is_rate_limited(app: Application) {
     app.get("/orderable/return/fake?session=checkout-17")
         .await
         .assert_status(429);
+}
+
+pub async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let eur = Currency::new("EUR", 2).unwrap();
+    let usd = Currency::new("USD", 2).unwrap();
+    let total = priced().total().minor();
+
+    for (amount, expected_err) in [
+        (
+            Money::new(0, eur),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(-100, eur),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(1_000, usd),
+            orderable::lifecycle::TransitionError::InvalidTransition,
+        ),
+        (
+            Money::new(total + 1, eur),
+            orderable::lifecycle::TransitionError::OverSettlement,
+        ),
+    ] {
+        let error = checkout
+            .capture("checkout-17", amount)
+            .await
+            .expect_err("invalid capture amount must be refused");
+        assert_eq!(error.status(), 409);
+        assert_eq!(
+            error.downcast_ref::<orderable::lifecycle::TransitionError>(),
+            Some(&expected_err)
+        );
+    }
+
+    assert_eq!(
+        app.resolve::<FakeState>()
+            .await
+            .captures
+            .load(Ordering::SeqCst),
+        0
+    );
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.attempts[0],
+        AttemptState::Authorized { claim: None, .. }
+    ));
+}
+
+pub async fn retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ProviderError::Ambiguous));
+
+    let lines = BTreeMap::from([("tour".to_owned(), 1)]);
+    checkout
+        .cancel_lines("checkout-17", "cancel-1", lines)
+        .await
+        .unwrap();
+    checkout
+        .retry_refund("checkout-17", "cancel-1")
+        .await
+        .unwrap();
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+
+    // Simulate a refund that succeeded at the provider while the session
+    // update failed to record it in settled_obligations.
+    laravel::db::query!(
+        "UPDATE orderable_operations SET state = 'succeeded' WHERE kind = 'refund' AND state = 'unknown'"
+    )
+    .update()
+    .await
+    .unwrap();
+
+    let error = checkout
+        .retry_refund("checkout-17", "cancel-1")
+        .await
+        .expect_err("an uncounted succeeded refund must block a retry");
+    assert_eq!(error.status(), 409);
+    assert_eq!(
+        error.downcast_ref::<orderable::lifecycle::TransitionError>(),
+        Some(&orderable::lifecycle::TransitionError::InvalidTransition)
+    );
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+}
+
+pub async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence(
+    app: Application,
+) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    *fake.confirm_outcome.lock().unwrap() = Some(ProviderOutcome::Paid);
+
+    // A RequiresAction attempt must reject mismatched lookup evidence before confirming.
+    start(&checkout, "checkout-bad").await;
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    checkout.refresh("checkout-bad").await.unwrap();
+    *fake.lookup_amount.lock().unwrap() = Some(Money::new(100, Currency::new("EUR", 2).unwrap()));
+    app.get("/orderable/return/fake?session=checkout-bad")
+        .await
+        .assert_redirect_to("/checkout/checkout-bad");
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 0);
+
+    // A fresh Pending redirect attempt that returns RequiresAction confirms on return.
+    *fake.lookup_amount.lock().unwrap() = None;
+    start(&checkout, "checkout-ok").await;
+    app.get("/orderable/return/fake?session=checkout-ok")
+        .await
+        .assert_redirect_to("/checkout/checkout-ok");
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        session(&checkout, "checkout-ok").await.stage,
+        SessionStage::Paid { .. }
+    ));
+}
+
+pub async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let quote = priced();
+
+    // Fill an entire 100-row expiry batch with unpaid invoice sessions.
+    for index in 0..100 {
+        let id = format!("invoice-{index:03}");
+        checkout.open(&id, quote.clone()).await.unwrap();
+        checkout
+            .start_payment(
+                &id,
+                PaymentRequest {
+                    mode: AttemptMode::Invoice,
+                    provider: None,
+                    account: "acct_1".into(),
+                    quote: quote.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    app.travel(1.second());
+    checkout.open("z-quoted", quote).await.unwrap();
+    start(&checkout, "z-abandoned").await;
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(
+        session(&checkout, "z-quoted").await.stage,
+        SessionStage::Expired
+    );
+    assert_eq!(
+        session(&checkout, "z-abandoned").await.stage,
+        SessionStage::Expired
+    );
 }
