@@ -341,47 +341,25 @@ fn evidence_that_does_not_belong_to_the_request_is_a_mismatch() {
 }
 
 #[test]
-fn confirm_confirms_only_an_intent_that_needs_it() {
-    let fake = Fake::default()
-        .answer(200, intent("requires_confirmation"))
-        .answer(200, intent("succeeded"));
+fn confirm_only_reads_the_intent() {
     let request = ConfirmRequest {
         expected: expected(),
         provider_ref: "pi_3QabcEUR".into(),
         idempotency_key: "op-confirm-1".into(),
     };
-    let evidence = ready(stripe(&fake).confirm(&request)).unwrap();
-    assert_eq!(evidence.outcome, ProviderOutcome::Paid);
-    let sent = fake.sent();
-    assert_request(&sent[0], Method::Get, "/payment_intents/pi_3QabcEUR", None);
-    assert_request(
-        &sent[1],
-        Method::Post,
-        "/payment_intents/pi_3QabcEUR/confirm",
-        Some("op-confirm-1"),
-    );
-
-    let fake = Fake::default().answer(200, intent("processing"));
-    let evidence = ready(stripe(&fake).confirm(&request)).unwrap();
-    assert_eq!(evidence.outcome, ProviderOutcome::Pending);
-    assert_eq!(fake.sent().len(), 1);
-}
-
-#[test]
-fn confirm_refuses_a_mismatched_amount_before_confirming() {
-    let wrong_amount =
-        intent("requires_confirmation").replace("\"amount\": 10000", "\"amount\": 20000");
-    let fake = Fake::default().answer(200, wrong_amount);
-    let request = ConfirmRequest {
-        expected: expected(),
-        provider_ref: "pi_3QabcEUR".into(),
-        idempotency_key: "op-confirm-1".into(),
-    };
-    assert_eq!(
-        ready(stripe(&fake).confirm(&request)),
-        Err(ProviderError::Mismatch)
-    );
-    assert_eq!(fake.sent().len(), 1);
+    // Stripe.js confirms in the browser; an intent still waiting for it is
+    // pending, and nothing is posted.
+    for (status, outcome) in [
+        ("requires_confirmation", ProviderOutcome::Pending),
+        ("succeeded", ProviderOutcome::Paid),
+    ] {
+        let fake = Fake::default().answer(200, intent(status));
+        let evidence = ready(stripe(&fake).confirm(&request)).unwrap();
+        assert_eq!(evidence.outcome, outcome);
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 1);
+        assert_request(&sent[0], Method::Get, "/payment_intents/pi_3QabcEUR", None);
+    }
 }
 
 #[test]

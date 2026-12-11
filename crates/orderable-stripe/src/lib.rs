@@ -348,24 +348,15 @@ impl<C: HttpClient> Stripe<C> {
         })
     }
 
+    /// The page confirms through Stripe.js, which carries the `return_url`
+    /// Stripe requires, so confirming here only reads the outcome.
     async fn confirm_intent(
         &self,
         request: &ConfirmRequest,
     ) -> Result<VerifiedEvidence, ProviderError> {
         self.check_account(&request.expected)?;
         let intent = self.get_intent(&request.provider_ref).await?;
-        let evidence = self.evidence_for(&intent, &request.provider_ref, &request.expected)?;
-        if intent.status != IntentStatus::RequiresConfirmation {
-            return Ok(evidence);
-        }
-        if evidence.amount != request.expected.amount {
-            return Err(ProviderError::Mismatch);
-        }
-        let path = format!("/payment_intents/{}/confirm", intent.id);
-        let confirmed: PaymentIntent = self
-            .post(&path, &request.idempotency_key, Form::default())
-            .await?;
-        self.evidence_for(&confirmed, &request.provider_ref, &request.expected)
+        self.evidence_for(&intent, &request.provider_ref, &request.expected)
     }
 
     async fn capture_intent(
