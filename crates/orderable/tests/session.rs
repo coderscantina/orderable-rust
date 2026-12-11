@@ -528,6 +528,39 @@ fn a_capture_found_under_the_cancel_claim_is_refunded_and_cancels_the_session() 
 }
 
 #[test]
+fn a_capture_found_by_a_staff_void_pays_the_session() {
+    let voiding = step(
+        &authorized(),
+        attempt(
+            1,
+            AttemptEvent::AcquireClaim {
+                operation_id: "op_void".into(),
+                kind: ClaimKind::Void,
+            },
+        ),
+    )
+    .0;
+    let found = attempt(
+        1,
+        AttemptEvent::FoundCaptured {
+            captured: money(11_500),
+        },
+    );
+    let (state, effects) = step(&voiding, found);
+    assert!(matches!(state.stage, SessionStage::Paid { .. }));
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::FinalizeOrder,
+            },
+            holds(convert),
+        ]
+    );
+}
+
+#[test]
 fn a_failed_void_under_the_cancel_claim_keeps_the_claim_for_a_retry() {
     let failed = attempt(
         1,

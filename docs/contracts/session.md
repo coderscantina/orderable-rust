@@ -88,7 +88,7 @@ A failed or cancelled attempt keeps the holds, so the customer can retry without
 | `Quoted { offered: None }` | `StartPayment { mode, account, quote }` | `diff` is empty, `AttemptState::start(mode, expected)` accepts, the attempt is not `Paid` | `Paying`, attempt `n = attempts.len() + 1` appended | `[ExtendHolds]` then each start effect as `Attempt { n, .. }` |
 | `Quoted { offered: None }` | `StartPayment { mode: Free, account, quote }` | `diff` is empty, `quote.total()` is zero | `Paid { cancellations: {} }`, attempt `n` appended | `[Attempt { n, FinalizeOrder }, ConvertHolds]` |
 | `Quoted { offered: Some(q) }` | `AcceptQuote { revision }` | `revision == state.revision` | `Quoted { offered: None }`, `quote = q` | `[AcquireHolds]` |
-| `Paying` | `Attempt { number, event }` | `number` is the last attempt, the event passes the [forwarding rules](#forwarding-rules), the attempt ends `Paid` | `Paid { cancellations: {} }` | attempt effects as `Attempt { number, .. }`, then `ConvertHolds` |
+| `Paying` | `Attempt { number, event }` | `number` is the last attempt, the event passes the [forwarding rules](#forwarding-rules), the attempt ends `Paid` (including `FoundCaptured` under a `Void` or `Expiry` claim) | `Paid { cancellations: {} }` | attempt effects as `Attempt { number, .. }`, then `ConvertHolds` |
 | `Paying` | `Attempt { number, event }` | as above, the attempt was under a `Cancellation` claim and ends `Cancelled` (`VoidSucceeded` or `FoundCaptured`) | `Cancelled` | attempt effects, then `Attempt { number, UnwindProvisionalOrder }`, then `ReleaseHolds` |
 | `Paying` | `Attempt { number, event }` | as above, the attempt ends `Failed` or `Cancelled` with no `Cancellation` claim | `Quoted { offered: None }` | attempt effects |
 | `Paying` | `Attempt { number, event }` | as above, the attempt stays active | `Paying` | attempt effects |
@@ -135,7 +135,7 @@ Readings of the table:
 - a `number` of 0 or above `attempts.len()`,
 - `RecordRefund`: refunds after payment go through `CancelLines` and `RefundSucceeded`, so the session's refund ledger matches the attempt's,
 - `CancelInvoice` with a non-zero `new_amount_due`: a partial invoice cancellation would lower the attempt's amount below the accepted quote; cancel in full instead,
-- `AcquireClaim` with `ClaimKind::Cancellation`: only `Cancel` takes that claim, under its derived operation id, so the session can end `Cancelled` and unwind the order when the void settles. Unwind an authorization without ending the session with a `Void` or `Expiry` claim.
+- `AcquireClaim` with `ClaimKind::Cancellation`: only `Cancel` takes that claim, under its derived operation id, so the session can end `Cancelled` and unwind the order when the void settles. Unwind an authorization without ending the session with a `Void` or `Expiry` claim. A `FoundCaptured` under either claim pays the attempt and the session ends `Paid` with `FinalizeOrder` and `ConvertHolds`, like any other payment ([decision 0011](../decisions/0011-captured-void-and-failed-void-recheck.md)); staff can refund it afterwards.
 
 Every other attempt event is forwarded as is, and the lifecycle contract decides the result.
 

@@ -691,15 +691,27 @@ fn claimed_void_cancels_and_unwinds_unless_it_was_a_cancellation() {
 }
 
 #[test]
-fn expiry_that_finds_a_capture_finalizes() {
-    let event = E::FoundCaptured { captured: m(8_000) };
-    assert_eq!(
-        step(&authorized(Some(("op_1", ClaimKind::Expiry))), event),
-        (
-            paid(AttemptMode::Authorize, 8_000, &[], Some("tx_1")),
-            vec![Fx::FinalizeOrder]
-        )
-    );
+fn void_or_expiry_that_finds_a_capture_finalizes() {
+    for kind in [ClaimKind::Void, ClaimKind::Expiry] {
+        let state = authorized(Some(("op_1", kind)));
+        let found = |captured| {
+            transition_attempt(
+                &state,
+                E::FoundCaptured {
+                    captured: m(captured),
+                },
+            )
+        };
+        assert_eq!(
+            found(8_000),
+            Ok((
+                paid(AttemptMode::Authorize, 8_000, &[], Some("tx_1")),
+                vec![Fx::FinalizeOrder]
+            ))
+        );
+        assert_eq!(found(0), Err(TransitionError::InvalidTransition));
+        assert_eq!(found(10_001), Err(TransitionError::OverSettlement));
+    }
 }
 
 #[test]
@@ -731,13 +743,9 @@ fn cancellation_that_finds_a_capture_cancels_and_refunds_it() {
 }
 
 #[test]
-fn found_capture_needs_an_expiry_or_cancellation_claim() {
+fn found_capture_needs_a_void_expiry_or_cancellation_claim() {
     let event = E::FoundCaptured { captured: m(8_000) };
-    for claim in [
-        None,
-        Some(("op_1", ClaimKind::Capture)),
-        Some(("op_1", ClaimKind::Void)),
-    ] {
+    for claim in [None, Some(("op_1", ClaimKind::Capture))] {
         assert_eq!(
             transition_attempt(&authorized(claim), event.clone()),
             Err(TransitionError::ClaimConflict)

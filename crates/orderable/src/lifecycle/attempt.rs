@@ -265,7 +265,7 @@ pub enum AttemptEvent {
         /// The claiming operation.
         operation_id: String,
     },
-    /// An expiry or cancellation void found that the authorization was
+    /// A staff, expiry or cancellation void found that the authorization was
     /// captured after all.
     FoundCaptured {
         /// Amount captured.
@@ -753,8 +753,12 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
             },
             E::FoundCaptured { captured },
         ) => {
-            let kind = held(claim, None, &[ClaimKind::Expiry, ClaimKind::Cancellation])?;
-            if kind == ClaimKind::Expiry {
+            let kind = held(
+                claim,
+                None,
+                &[ClaimKind::Void, ClaimKind::Cancellation, ClaimKind::Expiry],
+            )?;
+            if kind != ClaimKind::Cancellation {
                 return captured_paid(expected, provider_tx_id, captured);
             }
             let amount = add_within(zero(expected), captured, expected.amount)?;

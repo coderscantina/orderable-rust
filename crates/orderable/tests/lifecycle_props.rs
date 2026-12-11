@@ -357,6 +357,13 @@ proptest! {
 
             let Ok((next, effects)) = result else { continue };
 
+            // A capture found while voiding keeps the order unless the
+            // customer cancelled it.
+            if matches!(event, AttemptEvent::FoundCaptured { .. }) {
+                let cancelling = cancellation_claim(&state).is_some();
+                prop_assert_eq!(matches!(next, AttemptState::Paid { .. }), !cancelling);
+            }
+
             // 2. An ambiguous send always lands in Unknown.
             if event == AttemptEvent::SendAmbiguous {
                 let unknown = matches!(next, AttemptState::Unknown { .. });
