@@ -9,5 +9,6 @@ A headless checkout toolkit for Rust: exact order pricing, pure payment lifecycl
 | [`orderable-stripe`](crates/orderable-stripe) | Stripe PaymentIntents. |
 | [`orderable-paypal`](crates/orderable-paypal) | PayPal Orders v2. |
 | [`orderable-mpay24`](crates/orderable-mpay24) | mPAY24 cards over SOAP. |
+| [`orderable-laravel`](crates/orderable-laravel) | Laravel Rust 0.2 integration: migrations, `Checkout` service, outbox runner, webhook and return routes, jobs. |
 
 Licensed under the [MIT license](LICENSE-MIT).
