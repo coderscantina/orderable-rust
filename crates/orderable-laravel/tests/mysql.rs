@@ -236,3 +236,21 @@ async fn a_cancellation_void_that_finds_a_capture_refunds_it(app: Application) {
 async fn an_old_authorization_the_provider_released_expires(app: Application) {
     common::an_old_authorization_the_provider_released_expires(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn authorization_expiry_does_not_void_a_newer_attempt(app: Application) {
+    common::authorization_expiry_does_not_void_a_newer_attempt(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn failing_authorization_expiries_do_not_starve_later_ones(app: Application) {
+    common::failing_authorization_expiries_do_not_starve_later_ones(app).await;
+}

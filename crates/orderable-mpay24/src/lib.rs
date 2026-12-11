@@ -552,8 +552,17 @@ impl<C: HttpClient> Provider for Mpay24<C> {
                 element("mpayTID", mpay_tid),
                 element("amount", &amount.to_string())
             );
-            self.operation("ManualCredit", &children, mpay_tid, "CREDITED")
-                .await
+            let result = self
+                .operation("ManualCredit", &children, mpay_tid, "CREDITED")
+                .await?;
+            // Without a `stateID`, `lookup_operation` cannot tie a later
+            // `CREDITED` to this refund; returning `Pending` would strand it
+            // where reconciliation never reports it and `resolve_operation`
+            // refuses it.
+            if result.outcome == OperationOutcome::Pending && result.provider_op_ref.is_none() {
+                return Err(ProviderError::Ambiguous);
+            }
+            Ok(result)
         })
     }
 
