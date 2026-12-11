@@ -22,14 +22,13 @@ None.
 
 ## Waiting on Mike
 
-- Approving three PayPal sandbox orders as a sandbox buyer for the guided run (`PAYPAL_PAYER_APPROVES=1`, see `crates/orderable-paypal/tests/sandbox.rs`). The first attempt timed out unapproved.
 - The fix for Stripe's server-side confirm without `return_url` ([milestone 13 evidence](evidence/m13-joint-publish-gate.md#open-before-publish)); recommended: drop it and treat `requires_confirmation` as `Pending`.
 - mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path.
 - Go to push `main` to `origin`, then approval to tag `v0.1.0` and publish the six crates in dependency order.
 
 ## Next
 
-1. Finish the live runs: PayPal through approval, mPAY24 once credentials arrive.
+1. Run mPAY24 live once credentials arrive. Stripe and PayPal passed their full live runs on 2026-12-11.
 2. Rerun the MySQL suite on MariaDB 11 and MySQL 8.4 after decision 0012.
 3. Follow-ups: after a partial capture, a lowering requote or `CancelLines` still refunds the full difference; partial invoice cancellation before full payment now goes through `Requote`; PostgreSQL has no suite.
 4. Rerun the gate, publish on Mike's go.
