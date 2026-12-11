@@ -757,16 +757,62 @@ impl Checkout {
             .map(|(evidence, _)| evidence)
             .filter(|evidence| evidence.outcome == ProviderOutcome::Paid);
         let Some(evidence) = captured else {
-            self.claim(
-                session_id,
-                ClaimKind::Expiry,
-                |provider_tx_id, currency, claim| OperationRequest::Void {
-                    provider_tx_id,
-                    currency,
-                    claim: Some(claim),
-                },
-            )
-            .await?;
+            let claimed = self
+                .transact(async |tx| {
+                    let state = store::lock_session(tx, session_id).await?.state;
+                    let Some(AttemptState::Authorized {
+                        expected,
+                        provider_tx_id,
+                        claim: None,
+                    }) = state.attempts.last()
+                    else {
+                        return Ok(false);
+                    };
+                    if attempt_number(state.attempts.len())? != number {
+                        return Ok(false);
+                    }
+                    let payment = store::payment_operation(tx, session_id, number)
+                        .await?
+                        .ok_or_else(|| {
+                            laravel::Error::msg("the attempt has no provider payment")
+                        })?;
+                    let id = store::new_operation_id();
+                    let event = SessionEvent::Attempt {
+                        number,
+                        event: AttemptEvent::AcquireClaim {
+                            operation_id: id.clone(),
+                            kind: ClaimKind::Expiry,
+                        },
+                    };
+                    self.apply_with(tx, session_id, |_| Some(event), None)
+                        .await?;
+                    store::insert_operation(
+                        tx,
+                        &id,
+                        NewOperation {
+                            session_id,
+                            attempt: Some(number),
+                            cancellation_id: None,
+                            kind: OperationKind::Void,
+                            provider: &payment.provider,
+                            provider_tx_id: Some(provider_tx_id),
+                            request: OperationRequest::Void {
+                                provider_tx_id: provider_tx_id.clone(),
+                                currency: expected.amount.currency(),
+                                claim: Some(id.clone()),
+                            },
+                        },
+                    )
+                    .await?;
+                    store::insert_effect(tx, session_id, None, Some(&id)).await?;
+                    Ok(true)
+                })
+                .await?;
+            if claimed {
+                self.dispatch(session_id).await;
+            } else {
+                store::touch_session(session_id).await?;
+            }
             return Ok(());
         };
         same_payment(&evidence, expected)?;
@@ -800,6 +846,8 @@ impl Checkout {
             .await?;
         if recorded > 0 {
             self.dispatch(session_id).await;
+        } else {
+            store::touch_session(session_id).await?;
         }
         Ok(())
     }

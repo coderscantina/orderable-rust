@@ -78,6 +78,8 @@ pub struct FakeState {
     pub cancel_errors: Mutex<VecDeque<ProviderError>>,
     /// Runs inside the next start, before it answers.
     pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
+    /// Runs inside the next lookup, before it answers.
+    pub during_lookup: Mutex<Option<BoxFuture<'static, ()>>>,
     pub starts: AtomicUsize,
     pub confirms: AtomicUsize,
     pub cancels: AtomicUsize,
@@ -192,14 +194,18 @@ impl Provider for Fake {
         &'a self,
         request: &'a LookupRequest,
     ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>> {
-        let outcome = *self.0.outcome.lock().unwrap();
-        let amount = self
-            .0
-            .lookup_amount
-            .lock()
-            .unwrap()
-            .unwrap_or(request.expected.amount);
+        let during = self.0.during_lookup.lock().unwrap().take();
+        let state = Arc::clone(&self.0);
         Box::pin(async move {
+            if let Some(during) = during {
+                during.await;
+            }
+            let outcome = *state.outcome.lock().unwrap();
+            let amount = state
+                .lookup_amount
+                .lock()
+                .unwrap()
+                .unwrap_or(request.expected.amount);
             Ok(outcome.map(|outcome| VerifiedEvidence {
                 amount,
                 account: request.expected.account.clone(),
@@ -1225,4 +1231,48 @@ pub async fn an_old_authorization_the_provider_released_expires(app: Application
     ));
     assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
     assert_eq!(app.resolve::<Recorder>().await.count(released), 1);
+}
+
+pub async fn authorization_expiry_does_not_void_a_newer_attempt(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let reports = app.resolve::<Reports>().await;
+
+    // While the expiry job looks up the old attempt 1, staff voids attempt 1
+    // and the customer authorizes a brand-new attempt 2.
+    let during_checkout = app.resolve::<Checkout>().await;
+    let during_fake = app.resolve::<FakeState>().await;
+    *fake.during_lookup.lock().unwrap() = Some(Box::pin(async move {
+        during_checkout.void("checkout-17").await.unwrap();
+        during_checkout
+            .start_payment(
+                "checkout-17",
+                PaymentRequest {
+                    mode: AttemptMode::Authorize,
+                    provider: Some("fake".into()),
+                    account: "acct_1".into(),
+                    quote: priced(),
+                    description: None,
+                },
+            )
+            .await
+            .unwrap();
+        during_fake.set_outcome(ProviderOutcome::Authorized);
+        during_checkout.refresh("checkout-17").await.unwrap();
+    }));
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    let state = session(&checkout, "checkout-17").await;
+    assert_eq!(state.stage, SessionStage::Paying);
+    assert_eq!(state.attempts.len(), 2);
+    assert!(matches!(
+        state.attempts[1],
+        AttemptState::Authorized { claim: None, .. }
+    ));
+    // Only the staff void of attempt 1 ran; the fresh attempt 2 was not voided.
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    assert_eq!(reports.mention("checkout-17"), 0);
 }
