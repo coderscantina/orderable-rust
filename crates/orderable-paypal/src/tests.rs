@@ -413,6 +413,28 @@ async fn confirm_refuses_another_order_before_capturing_it() {
 }
 
 #[tokio::test]
+async fn confirm_refuses_wrong_amount_or_account_before_capturing() {
+    let mut wrong_amount = fixture_json("order_approved.json");
+    wrong_amount["purchase_units"][0]["amount"]["value"] = json!("200.00");
+    let paypal_amount = paypal(vec![token(), ok_json(&wrong_amount)]);
+
+    assert_eq!(
+        paypal_amount.confirm(&confirm_request()).await,
+        Err(ProviderError::Mismatch)
+    );
+    assert_eq!(paypal_amount.calls().len(), 1);
+
+    let mut wrong_account = confirm_request();
+    wrong_account.expected.account = "OTHER_MERCHANT".into();
+    let paypal_account = paypal(vec![]);
+    assert_eq!(
+        paypal_account.confirm(&wrong_account).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(paypal_account.sent().is_empty());
+}
+
+#[tokio::test]
 async fn lookup_maps_order_and_payment_statuses() {
     let order = |intent: &str, status: &str, payments: Value| {
         let mut order = fixture_json("order_approved.json");
