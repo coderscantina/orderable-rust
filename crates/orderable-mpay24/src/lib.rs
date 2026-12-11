@@ -1,0 +1,743 @@
+//! mPAY24 card payments for `orderable`, over the SOAP ETP interface v1.5.
+//!
+//! [`Mpay24`] implements [`orderable_provider::Provider`] on top of any
+//! [`HttpClient`]:
+//!
+//! - `start` opens the mPAY24 payment page (`SelectPayment`) restricted to
+//!   credit cards and redirects the customer there.
+//! - `lookup` and `confirm` build [`VerifiedEvidence`] only from a
+//!   `TransactionStatus` answer, never from callback fields.
+//! - `capture`, `void` and `refund` send `ManualClear`, `ManualReverse` and
+//!   `ManualCredit`. `lookup_operation` reads `TransactionStatus`.
+//! - `verify_webhook` only reads the `TID` from the unsigned confirmation
+//!   callback; the consumer must look it up.
+//!
+//! mPAY24 takes no idempotency keys. The consumer's `Operation` machine
+//! never resends an operation in `Sending` or `Unknown`; it reconciles with
+//! `lookup_operation` instead. See the crate README for the full mapping.
+//!
+//! ```
+//! use std::time::Duration;
+//! use orderable_mpay24::{Environment, Mpay24, Mpay24Config};
+//! use orderable_provider::Provider;
+//! use orderable_provider::http::ReqwestClient;
+//!
+//! let config = Mpay24Config {
+//!     merchant_id: "91234".into(),
+//!     soap_password: "secret".into(),
+//!     environment: Environment::Test,
+//!     confirmation_url: Some("https://shop.test/mpay24/confirm".into()),
+//! };
+//! let client = ReqwestClient::new(Duration::from_secs(30))?;
+//! let provider: Box<dyn Provider> = Box::new(Mpay24::new(config, client)?);
+//! assert_eq!(provider.id(), "mpay24");
+//! # Ok::<(), orderable_provider::ProviderError>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+mod callback;
+mod soap;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+
+use orderable::lifecycle::ProviderOutcome;
+use orderable_provider::http::{HttpClient, HttpRequest, Method};
+use orderable_provider::{
+    AttemptMode, BoxFuture, CaptureRequest, ConfirmRequest, Currency, ExpectedPayment,
+    LookupRequest, Money, NextAction, OperationKind, OperationLookup, OperationOutcome,
+    OperationResult, Provider, ProviderError, RefundRequest, StartRequest, Started,
+    VerifiedEvidence, VoidRequest, Webhook, WebhookRef,
+};
+
+use crate::soap::element;
+
+/// Longest MDXI `Tid`, which is also the longest order reference.
+const TID_MAX: usize = 32;
+/// Longest MDXI `ShoppingCart/Description`.
+const DESCRIPTION_MAX: usize = 255;
+/// Longest MDXI document `SelectPayment` accepts.
+const MDXI_MAX: usize = 8192;
+/// Largest MDXI `Price` in cents (`\d{1,9}(\.\d{2})?`).
+const PRICE_MAX: i64 = 99_999_999_999;
+
+/// The mPAY24 system to talk to. Test and live have separate merchant ids
+/// (test ids start with `9`, live ids with `7`) and separate passwords.
+///
+/// ```
+/// use orderable_mpay24::Environment;
+///
+/// assert_eq!(Environment::Test.endpoint(), "https://test.mpay24.com/app/bin/etpproxy_v15");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Environment {
+    /// `test.mpay24.com`, no real money.
+    Test,
+    /// `www.mpay24.com`.
+    Live,
+}
+
+impl Environment {
+    /// The SOAP endpoint of the ETP interface v1.5.
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::Test => "https://test.mpay24.com/app/bin/etpproxy_v15",
+            Self::Live => "https://www.mpay24.com/app/bin/etpproxy_v15",
+        }
+    }
+
+    /// Whether `ip` is an address mPAY24 publishes for its confirmation
+    /// calls: `37.221.72.0/24` on live, `18.192.138.119` on test.
+    ///
+    /// Defense in depth only. Callbacks are unsigned and never evidence,
+    /// so a consumer that skips this check is still safe. Pass the TCP
+    /// peer address, not a forwarded header the client controls.
+    ///
+    /// ```
+    /// use orderable_mpay24::Environment;
+    ///
+    /// assert!(Environment::Live.is_confirmation_source("37.221.72.10".parse()?));
+    /// assert!(!Environment::Live.is_confirmation_source("37.221.73.10".parse()?));
+    /// assert!(Environment::Test.is_confirmation_source("18.192.138.119".parse()?));
+    /// # Ok::<(), std::net::AddrParseError>(())
+    /// ```
+    pub fn is_confirmation_source(self, ip: IpAddr) -> bool {
+        let IpAddr::V4(ip) = ip.to_canonical() else {
+            return false;
+        };
+        match self {
+            Self::Test => ip == Ipv4Addr::new(18, 192, 138, 119),
+            Self::Live => ip.octets()[..3] == [37, 221, 72],
+        }
+    }
+}
+
+/// Credentials and system for one mPAY24 merchant. `Debug` hides the
+/// password.
+///
+/// ```
+/// use orderable_mpay24::{Environment, Mpay24Config};
+///
+/// let config = Mpay24Config {
+///     merchant_id: "91234".into(),
+///     soap_password: "secret".into(),
+///     environment: Environment::Test,
+///     confirmation_url: None,
+/// };
+/// assert!(!format!("{config:?}").contains("secret"));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Mpay24Config {
+    /// The numeric merchant id. Sent as `merchantID` and, prefixed with
+    /// `u`, as the Basic auth user. Evidence reports it as `account`.
+    pub merchant_id: String,
+    /// The SOAP password mPAY24 issued for this merchant and system.
+    pub soap_password: String,
+    /// Test or live.
+    pub environment: Environment,
+    /// Where mPAY24 sends its confirmation callback (MDXI
+    /// `URL/Confirmation`). `None` leaves it to the merchant profile.
+    pub confirmation_url: Option<String>,
+}
+
+impl fmt::Debug for Mpay24Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mpay24Config")
+            .field("merchant_id", &self.merchant_id)
+            .field("soap_password", &"<redacted>")
+            .field("environment", &self.environment)
+            .field("confirmation_url", &self.confirmation_url)
+            .finish()
+    }
+}
+
+/// The mPAY24 card adapter. See the [crate docs](crate) for the mapping.
+///
+/// ```
+/// use orderable_mpay24::{Environment, Mpay24, Mpay24Config};
+/// use orderable_provider::{BoxFuture, ProviderError};
+/// use orderable_provider::http::{HttpClient, HttpRequest, HttpResponse};
+///
+/// struct Offline;
+/// impl HttpClient for Offline {
+///     fn send<'a>(&'a self, _: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, ProviderError>> {
+///         Box::pin(async { Err(ProviderError::NotSent) })
+///     }
+/// }
+///
+/// let config = Mpay24Config {
+///     merchant_id: "not a number".into(),
+///     soap_password: "secret".into(),
+///     environment: Environment::Test,
+///     confirmation_url: None,
+/// };
+/// assert_eq!(Mpay24::new(config, Offline).err(), Some(ProviderError::InvalidRequest));
+/// ```
+#[derive(Debug)]
+pub struct Mpay24<C> {
+    config: Mpay24Config,
+    client: C,
+}
+
+impl<C: HttpClient> Mpay24<C> {
+    /// Builds the adapter.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::InvalidRequest`] when `merchant_id` is not a number
+    /// or `confirmation_url` is not an `http(s)` URL mPAY24 accepts.
+    pub fn new(config: Mpay24Config, client: C) -> Result<Self, ProviderError> {
+        let valid = callback::is_number(&config.merchant_id)
+            && config.merchant_id.len() <= 10
+            && config.confirmation_url.as_deref().is_none_or(is_url);
+        if !valid {
+            return Err(ProviderError::InvalidRequest);
+        }
+        Ok(Self { config, client })
+    }
+
+    /// Sends one ETP operation and returns its `{operation}Response`.
+    async fn call(&self, operation: &str, children: &str) -> Result<Answer, ProviderError> {
+        let merchant = element("merchantID", &self.config.merchant_id);
+        let credentials = format!("u{}:{}", self.config.merchant_id, self.config.soap_password);
+        let request = HttpRequest::new(Method::Post, self.config.environment.endpoint())
+            .header("Content-Type", "text/xml; charset=utf-8")
+            .header("SOAPAction", format!("\"{operation}\""))
+            .header(
+                "Authorization",
+                format!("Basic {}", base64(credentials.as_bytes())),
+            )
+            .body(soap::envelope(operation, &format!("{merchant}{children}")));
+        let response = self.client.send(request).await?;
+        if matches!(response.status, 401 | 403) {
+            return Err(ProviderError::Unauthorized);
+        }
+        let tree = soap::parse(&response.body);
+        if let Some(fault) = tree.as_ref().and_then(|tree| tree.find("Fault")) {
+            // A `Client` fault means mPAY24 rejected the request itself;
+            // a `Server` fault leaves the outcome open.
+            let code = fault.child_text("faultcode").unwrap_or_default();
+            let code = code.rsplit(':').next().unwrap_or_default();
+            return Err(if code == "Client" {
+                ProviderError::InvalidRequest
+            } else {
+                ProviderError::Ambiguous
+            });
+        }
+        if !response.is_success() {
+            return Err(if (400..500).contains(&response.status) {
+                ProviderError::InvalidRequest
+            } else {
+                ProviderError::Ambiguous
+            });
+        }
+        let body = tree
+            .and_then(|tree| tree.into_find(&format!("{operation}Response")))
+            .ok_or(ProviderError::Ambiguous)?;
+        let ok = match body.child_text("status") {
+            Some("OK") => true,
+            Some("ERROR") => false,
+            _ => return Err(ProviderError::Ambiguous),
+        };
+        let return_code = body
+            .child_text("returnCode")
+            .filter(|code| !code.is_empty())
+            .ok_or(ProviderError::Ambiguous)?
+            .to_owned();
+        Ok(Answer {
+            ok,
+            return_code,
+            body,
+        })
+    }
+
+    /// `TransactionStatus` by `tid` or `mpayTID`. `None` when mPAY24 has no
+    /// such transaction.
+    async fn transaction_status(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<Option<Params>, ProviderError> {
+        let answer = self.call("TransactionStatus", &element(key, value)).await?;
+        if !answer.ok {
+            return match answer.return_code.as_str() {
+                "NOT_FOUND" | "NOTFOUND" => Ok(None),
+                "ACCESS_DENIED" => Err(ProviderError::Unauthorized),
+                _ => Err(ProviderError::Ambiguous),
+            };
+        }
+        let mut params = BTreeMap::new();
+        for parameter in answer.body.children_named("parameter") {
+            let (Some(name), Some(value)) =
+                (parameter.child_text("name"), parameter.child_text("value"))
+            else {
+                return Err(ProviderError::Ambiguous);
+            };
+            if params.insert(name.to_owned(), value.to_owned()).is_some() {
+                return Err(ProviderError::Ambiguous);
+            }
+        }
+        Ok((!params.is_empty()).then_some(Params(params)))
+    }
+
+    /// Builds evidence from a `TransactionStatus` answer for `tid`.
+    fn evidence(
+        &self,
+        expected: &ExpectedPayment,
+        tid: &str,
+        params: &Params,
+    ) -> Result<VerifiedEvidence, ProviderError> {
+        let currency = expected.amount.currency();
+        let provider_tx_id = params.require("MPAYTID")?;
+        if params.require("TID")? != tid
+            || !callback::is_number(provider_tx_id)
+            || params.require("CURRENCY")? != currency.code()
+        {
+            return Err(ProviderError::Mismatch);
+        }
+        let price = params.require("PRICE")?;
+        let minor = price
+            .parse::<i64>()
+            .ok()
+            .filter(|minor| callback::is_number(price) && (0..=PRICE_MAX).contains(minor))
+            .ok_or(ProviderError::Mismatch)?;
+        Ok(VerifiedEvidence {
+            amount: Money::new(minor, currency),
+            account: self.config.merchant_id.clone(),
+            reference: tid.to_owned(),
+            provider_tx_id: provider_tx_id.to_owned(),
+            outcome: payment_outcome(params.require("STATUS")?),
+        })
+    }
+
+    async fn lookup_payment(
+        &self,
+        expected: &ExpectedPayment,
+        tid: &str,
+    ) -> Result<Option<VerifiedEvidence>, ProviderError> {
+        if !is_text(tid, TID_MAX) {
+            return Err(ProviderError::InvalidRequest);
+        }
+        require_cents(expected.amount.currency())?;
+        match self.transaction_status("tid", tid).await? {
+            Some(params) => self.evidence(expected, tid, &params).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Sends a manual operation on `mpay_tid` and reads the transaction
+    /// state it reports. `done` is the state a finished operation leaves.
+    async fn operation(
+        &self,
+        operation: &str,
+        children: &str,
+        mpay_tid: &str,
+        done: &str,
+    ) -> Result<OperationResult, ProviderError> {
+        let answer = self.call(operation, children).await?;
+        if !answer.ok {
+            return Err(refused(answer.return_code));
+        }
+        let Some(transaction) = answer.body.child("transaction") else {
+            return Ok(operation_result(OperationOutcome::Pending, None));
+        };
+        if transaction.child_text("mpayTID") != Some(mpay_tid) {
+            return Err(ProviderError::Mismatch);
+        }
+        let outcome = match transaction.child_text("tStatus") {
+            Some(status) if status == done => OperationOutcome::Succeeded,
+            Some("FAILED") => OperationOutcome::Failed,
+            Some(_) => OperationOutcome::Pending,
+            None => return Err(ProviderError::Ambiguous),
+        };
+        let state_id = transaction
+            .child_text("stateID")
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        Ok(operation_result(outcome, state_id))
+    }
+
+    /// The MDXI order for the payment page.
+    fn mdxi(&self, request: &StartRequest, price: &str) -> String {
+        let manual_clearing = match request.mode {
+            AttemptMode::Authorize => "true",
+            _ => "false",
+        };
+        let description = request.description.as_deref().map(|text| {
+            text.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(DESCRIPTION_MAX)
+                .collect::<String>()
+        });
+        let cart = description
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                format!(
+                    "<ShoppingCart>{}</ShoppingCart>",
+                    element("Description", &text)
+                )
+            })
+            .unwrap_or_default();
+        let confirmation = self
+            .config
+            .confirmation_url
+            .as_deref()
+            .map(|url| element("Confirmation", url))
+            .unwrap_or_default();
+        format!(
+            r#"<Order>{tid}<PaymentTypes Enable="true"><Payment Type="CC"/></PaymentTypes>{cart}{clearing}{price}{currency}<URL>{success}{error}{confirmation}{cancel}</URL></Order>"#,
+            tid = element("Tid", &request.expected.reference),
+            clearing = element("ManualClearing", manual_clearing),
+            price = element("Price", price),
+            currency = element("Currency", request.expected.amount.currency().code()),
+            success = element("Success", &request.return_url),
+            error = element("Error", &request.return_url),
+            cancel = element("Cancel", &request.cancel_url),
+        )
+    }
+}
+
+impl<C: HttpClient> Provider for Mpay24<C> {
+    fn id(&self) -> &str {
+        "mpay24"
+    }
+
+    /// Opens the payment page with `SelectPayment`. `Tid` is the order
+    /// reference, which is also the returned `provider_ref`. `Authorize`
+    /// sets `ManualClearing` so the card is only reserved; `Immediate`
+    /// clears at once.
+    fn start<'a>(
+        &'a self,
+        request: &'a StartRequest,
+    ) -> BoxFuture<'a, Result<Started, ProviderError>> {
+        Box::pin(async move {
+            let tid = &request.expected.reference;
+            let valid = matches!(
+                request.mode,
+                AttemptMode::Immediate | AttemptMode::Authorize
+            ) && is_text(tid, TID_MAX)
+                && is_url(&request.return_url)
+                && is_url(&request.cancel_url);
+            if !valid {
+                return Err(ProviderError::InvalidRequest);
+            }
+            let price = price(request.expected.amount)?;
+            let mdxi = self.mdxi(request, &price);
+            if mdxi.len() > MDXI_MAX {
+                return Err(ProviderError::InvalidRequest);
+            }
+            let answer = self.call("SelectPayment", &element("mdxi", &mdxi)).await?;
+            if !answer.ok {
+                return Err(refused(answer.return_code));
+            }
+            let location = answer
+                .body
+                .child_text("location")
+                .filter(|url| url.starts_with("https://"))
+                .ok_or(ProviderError::Ambiguous)?;
+            Ok(Started {
+                provider_ref: tid.clone(),
+                next: NextAction::Redirect {
+                    url: location.to_owned(),
+                },
+                evidence: None,
+            })
+        })
+    }
+
+    /// mPAY24 never asks for a separate confirm, so this is a lookup. No
+    /// transaction yet is [`ProviderError::InvalidRequest`].
+    fn confirm<'a>(
+        &'a self,
+        request: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>> {
+        Box::pin(async move {
+            self.lookup_payment(&request.expected, &request.provider_ref)
+                .await?
+                .ok_or(ProviderError::InvalidRequest)
+        })
+    }
+
+    /// `ManualClear` for `amount`, at most the reserved amount.
+    fn capture<'a>(
+        &'a self,
+        request: &'a CaptureRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        Box::pin(async move {
+            let mpay_tid = mpay_tid(&request.provider_tx_id)?;
+            let amount = cents(request.amount)?;
+            let details = format!(
+                "<clearingDetails>{}{}</clearingDetails>",
+                element("mpayTID", mpay_tid),
+                element("amount", &amount.to_string())
+            );
+            self.operation("ManualClear", &details, mpay_tid, "BILLED")
+                .await
+        })
+    }
+
+    /// `ManualReverse` of a reservation.
+    fn void<'a>(
+        &'a self,
+        request: &'a VoidRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        Box::pin(async move {
+            let mpay_tid = mpay_tid(&request.provider_tx_id)?;
+            self.operation(
+                "ManualReverse",
+                &element("mpayTID", mpay_tid),
+                mpay_tid,
+                "REVERSED",
+            )
+            .await
+        })
+    }
+
+    /// `ManualCredit` for `amount`, at most the billed amount.
+    fn refund<'a>(
+        &'a self,
+        request: &'a RefundRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        Box::pin(async move {
+            let mpay_tid = mpay_tid(&request.provider_tx_id)?;
+            let amount = cents(request.amount)?;
+            let children = format!(
+                "{}{}",
+                element("mpayTID", mpay_tid),
+                element("amount", &amount.to_string())
+            );
+            self.operation("ManualCredit", &children, mpay_tid, "CREDITED")
+                .await
+        })
+    }
+
+    /// `TransactionStatus` by `tid` (the `provider_ref`).
+    fn lookup<'a>(
+        &'a self,
+        request: &'a LookupRequest,
+    ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>> {
+        Box::pin(self.lookup_payment(&request.expected, &request.provider_ref))
+    }
+
+    /// `TransactionStatus` by `mpayTID`, read against the operation kind.
+    /// A state that does not show the operation yet is `Ok(None)`.
+    fn lookup_operation<'a>(
+        &'a self,
+        request: &'a OperationLookup,
+    ) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>> {
+        Box::pin(async move {
+            let mpay_tid = mpay_tid(&request.provider_tx_id)?;
+            if !matches!(
+                request.kind,
+                OperationKind::Capture | OperationKind::Void | OperationKind::Refund
+            ) {
+                return Err(ProviderError::InvalidRequest);
+            }
+            let Some(params) = self.transaction_status("mpayTID", mpay_tid).await? else {
+                return Ok(None);
+            };
+            if params.require("MPAYTID")? != mpay_tid {
+                return Err(ProviderError::Mismatch);
+            }
+            let outcome = match (request.kind, params.require("STATUS")?) {
+                (OperationKind::Capture, "BILLED" | "CREDITED")
+                | (OperationKind::Void, "REVERSED")
+                | (OperationKind::Refund, "CREDITED") => OperationOutcome::Succeeded,
+                (OperationKind::Capture | OperationKind::Void, "RESERVED")
+                | (OperationKind::Refund, "BILLED") => return Ok(None),
+                (_, "ERROR")
+                | (OperationKind::Capture, "REVERSED")
+                | (OperationKind::Void, "BILLED" | "CREDITED")
+                | (OperationKind::Refund, "RESERVED" | "REVERSED") => OperationOutcome::Failed,
+                _ => OperationOutcome::Pending,
+            };
+            Ok(Some(operation_result(outcome, None)))
+        })
+    }
+
+    /// Reads `TID` from the confirmation callback. mPAY24 sends it as a
+    /// `GET`, so pass the raw query string (or the full request URL) as
+    /// `body`. Callbacks carry no signature; look the reference up.
+    fn verify_webhook<'a>(
+        &'a self,
+        webhook: &'a Webhook,
+    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>> {
+        Box::pin(async move {
+            callback::tid(&webhook.body)
+                .map(|provider_ref| WebhookRef { provider_ref })
+                .ok_or(ProviderError::InvalidWebhook)
+        })
+    }
+}
+
+/// A parsed `{operation}Response`.
+struct Answer {
+    ok: bool,
+    return_code: String,
+    body: soap::Element,
+}
+
+/// `TransactionStatus` name/value parameters.
+struct Params(BTreeMap<String, String>);
+
+impl Params {
+    /// A parameter every transaction has; missing means a malformed answer.
+    fn require(&self, name: &str) -> Result<&str, ProviderError> {
+        self.0
+            .get(name)
+            .map(String::as_str)
+            .ok_or(ProviderError::Ambiguous)
+    }
+}
+
+/// Maps the `STATUS` of a payment. States this adapter can't place, such
+/// as `SUSPENDED` or a chargeback, stay `Pending`.
+fn payment_outcome(status: &str) -> ProviderOutcome {
+    match status {
+        "RESERVED" => ProviderOutcome::Authorized,
+        "BILLED" | "CREDITED" => ProviderOutcome::Paid,
+        "REVERSED" => ProviderOutcome::Cancelled,
+        "ERROR" => ProviderOutcome::Failed,
+        _ => ProviderOutcome::Pending,
+    }
+}
+
+/// A definite `ERROR` answer to a payment or manual operation.
+fn refused(return_code: String) -> ProviderError {
+    if return_code == "ACCESS_DENIED" {
+        ProviderError::Unauthorized
+    } else {
+        ProviderError::Declined { code: return_code }
+    }
+}
+
+fn operation_result(outcome: OperationOutcome, provider_op_ref: Option<String>) -> OperationResult {
+    OperationResult {
+        outcome,
+        provider_op_ref,
+        amount: None,
+    }
+}
+
+/// mPAY24 counts in cents, so only two-decimal currencies fit.
+fn require_cents(currency: Currency) -> Result<(), ProviderError> {
+    if currency.exponent() == 2 {
+        Ok(())
+    } else {
+        Err(ProviderError::InvalidRequest)
+    }
+}
+
+/// MDXI `Price`, an exact two-decimal string such as `120.50`.
+fn price(amount: Money) -> Result<String, ProviderError> {
+    require_cents(amount.currency())?;
+    let minor = amount.minor();
+    if !(1..=PRICE_MAX).contains(&minor) {
+        return Err(ProviderError::InvalidRequest);
+    }
+    Ok(format!("{}.{:02}", minor / 100, minor % 100))
+}
+
+/// A SOAP `amount`, an unsigned 32-bit count of cents.
+fn cents(amount: Money) -> Result<u32, ProviderError> {
+    require_cents(amount.currency())?;
+    u32::try_from(amount.minor())
+        .ok()
+        .filter(|cents| *cents > 0)
+        .ok_or(ProviderError::InvalidRequest)
+}
+
+/// An `mpayTID`, an unsigned 64-bit number.
+fn mpay_tid(value: &str) -> Result<&str, ProviderError> {
+    if callback::is_number(value) && value.parse::<u64>().is_ok() {
+        Ok(value)
+    } else {
+        Err(ProviderError::InvalidRequest)
+    }
+}
+
+/// Non-empty, at most `max` characters, no control characters.
+fn is_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+}
+
+/// An MDXI `URLType`: `http://` or `https://` and 5 to 2040 more characters.
+fn is_url(value: &str) -> bool {
+    value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .is_some_and(|rest| rest.chars().count() >= 5 && is_text(rest, 2040))
+}
+
+/// Standard base64 with padding, for the Basic auth header.
+fn base64(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(bytes[0]) << 16 | u32::from(bytes[1]) << 8 | u32::from(bytes[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc_4648_vectors() {
+        let cases = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (input, output) in cases {
+            assert_eq!(base64(input.as_bytes()), output);
+        }
+    }
+
+    #[test]
+    fn price_is_exact_and_bounded() {
+        let eur = Currency::new("EUR", 2).unwrap();
+        assert_eq!(price(Money::new(12_050, eur)).unwrap(), "120.50");
+        assert_eq!(price(Money::new(7, eur)).unwrap(), "0.07");
+        assert_eq!(price(Money::new(PRICE_MAX, eur)).unwrap(), "999999999.99");
+        assert_eq!(
+            price(Money::new(PRICE_MAX + 1, eur)),
+            Err(ProviderError::InvalidRequest)
+        );
+        assert_eq!(
+            price(Money::new(0, eur)),
+            Err(ProviderError::InvalidRequest)
+        );
+        let jpy = Currency::new("JPY", 0).unwrap();
+        assert_eq!(
+            price(Money::new(100, jpy)),
+            Err(ProviderError::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn unknown_states_stay_pending() {
+        assert_eq!(payment_outcome("SUSPENDED"), ProviderOutcome::Pending);
+        assert_eq!(payment_outcome("BILLED_REVERSAL"), ProviderOutcome::Pending);
+    }
+}

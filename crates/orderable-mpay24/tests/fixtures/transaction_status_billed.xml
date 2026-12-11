@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:SOAP-ENC="http://schemas.xmlsoap.org/soap/encoding/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:etp="https://www.mpay24.com/soap/etp/1.5/ETP.wsdl">
+  <SOAP-ENV:Body>
+    <etp:TransactionStatusResponse>
+      <status>OK</status>
+      <returnCode>OK</returnCode>
+      <parameter><name>OPERATION</name><value>CONFIRMATION</value></parameter>
+      <parameter><name>TID</name><value>order-17</value></parameter>
+      <parameter><name>STATUS</name><value>BILLED</value></parameter>
+      <parameter><name>PRICE</name><value>12050</value></parameter>
+      <parameter><name>CURRENCY</name><value>EUR</value></parameter>
+      <parameter><name>P_TYPE</name><value>CC</value></parameter>
+      <parameter><name>BRAND</name><value>VISA</value></parameter>
+      <parameter><name>MPAYTID</name><value>1234567</value></parameter>
+      <parameter><name>USER_FIELD</name><value/></parameter>
+      <parameter><name>APPR_CODE</name><value>-test-</value></parameter>
+    </etp:TransactionStatusResponse>
+  </SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

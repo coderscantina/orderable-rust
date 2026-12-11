@@ -1,0 +1,30 @@
+[package]
+name = "orderable-mpay24"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "mPAY24 card payments for orderable over the SOAP ETP interface v1.5"
+documentation = "https://docs.rs/orderable-mpay24"
+readme = "README.md"
+keywords = ["payments", "mpay24", "checkout", "orderable"]
+categories = ["finance"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/Cargo.toml",
+]
+
+[dependencies]
+orderable.workspace = true
+orderable-provider.workspace = true
+quick-xml.workspace = true
+
+[dev-dependencies]
+orderable-provider = { workspace = true, features = ["reqwest"] }
+tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
