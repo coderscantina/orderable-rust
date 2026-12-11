@@ -223,7 +223,7 @@ Evidence only ever comes from `provider.lookup`. `Ok(None)` changes nothing. The
 
 While the attempt has a `confirm` in `queued`, `sending`, `pending` or `unknown`, `Pending` and `RequiresAction` evidence is ignored: it predates the confirm, and applying it would move the attempt back to `RequiresAction` and let the next return confirm a second time. The check runs under the session lock.
 
-Lookup errors answer 503. A refused transition (`EvidenceMismatch`, say) is reported and answered 200, because a retry cannot fix it.
+Lookup errors answer 503. So does a `VersionConflict` after the transaction's three tries: other writers kept changing the session, and the provider's resend applies the lookup to the settled state. A refused transition (`EvidenceMismatch`, say) is reported and answered 200, because a retry cannot fix it.
 
 The same lookup also resolves the attempt's own operations: a `payment` or `authorization` in `Unknown` becomes `Succeeded` with the found `provider_op_ref`, a `confirm` in `Unknown` becomes `Succeeded` on a `Paid` or `Authorized` outcome and `Failed` on `Failed` or `Cancelled`, and a `cancel_attempt` in `Unknown` becomes `Succeeded` on `Cancelled` and `Failed` on `Paid` or `Authorized`.
 

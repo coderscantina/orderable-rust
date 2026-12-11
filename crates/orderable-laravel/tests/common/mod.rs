@@ -1008,3 +1008,31 @@ pub async fn unsettled_confirms_and_cancels_are_reported(app: Application) {
     assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
     assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
 }
+
+/// `lose_version_checks(true)` makes every session write lose its version
+/// check, `false` lets them win again. Only the SQLite suite has a way to
+/// do that.
+#[allow(dead_code)]
+pub async fn a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(
+    app: Application,
+    lose_version_checks: impl AsyncFn(bool),
+) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+    fake.set_outcome(ProviderOutcome::Paid);
+    lose_version_checks(true).await;
+
+    webhook(&app, &provider_ref).await.assert_status(503);
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paying
+    );
+
+    lose_version_checks(false).await;
+    webhook(&app, &provider_ref).await.assert_ok();
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paid { .. }
+    ));
+}

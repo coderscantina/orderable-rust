@@ -146,3 +146,8 @@ Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.m
 - `Reconcile` gets a step after the paying-session refresh: `confirm` and `cancel_attempt` operations still `Unknown` after `sending_timeout` are reported on every pass with id, kind and provider, with the same message shape as an unsettled capture, refund or void. The refresh before it settles any the lookup can, so only the stuck ones are reported. `updated_at` dates the `Unknown` state, since lookups that change nothing don't touch these rows.
 - Docs on `Reconcile`, `resolve_operation` and the contract's reconcile steps say so.
 - Scenario `unsettled_confirms_and_cancels_are_reported`: an ambiguous confirm and an ambiguous expiry cancel are not reported right away, are reported once each after 11 minutes, and neither is sent again. The test app records reports through `Errors::report_all`; the fake provider takes queued `cancel_start` errors.
+
+### Webhooks retry after version conflicts (item 5)
+
+- `webhook` answers 503 instead of 409 when `refresh_payment` ends in `CheckoutError::VersionConflict` after its three tries, so the provider resends. It is not reported: a conflict is a client-status error, which `laravel::report` skips anyway.
+- Scenario `a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry`, SQLite only: a `BEFORE UPDATE` trigger with `RAISE(IGNORE)` drops every versioned session write, the webhook gets 503 and the session stays paying; without the trigger the resent webhook pays it. MySQL has no trigger that silently skips a row, so the MySQL suite doesn't run it.

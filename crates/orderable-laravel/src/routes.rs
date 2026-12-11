@@ -35,7 +35,8 @@ pub(crate) fn routes(route: &mut Router) {
 /// the payment up and applies what the provider reports.
 ///
 /// Answers 400 for an invalid webhook, 503 when the provider could not be
-/// asked (so it retries), 404 for an unknown provider and 200 otherwise.
+/// asked or other writers kept changing the session (so it retries), 404
+/// for an unknown provider and 200 otherwise.
 /// Evidence only ever comes from the provider lookup, never from the
 /// request.
 ///
@@ -85,6 +86,11 @@ pub async fn webhook(
         Ok(()) => Ok(ok()),
         Err(error) if error.downcast_ref::<ProviderError>().is_some() => {
             laravel::report(error);
+            Ok(retry_later())
+        }
+        Err(error)
+            if error.downcast_ref::<CheckoutError>() == Some(&CheckoutError::VersionConflict) =>
+        {
             Ok(retry_later())
         }
         Err(error) if error.downcast_ref::<TransitionError>().is_some() => {
