@@ -16,6 +16,9 @@ pub(crate) fn verify(
     secret: &str,
     now_unix_secs: u64,
 ) -> Result<Option<WebhookRef>, ProviderError> {
+    if secret.is_empty() {
+        return Err(ProviderError::InvalidWebhook);
+    }
     let header = webhook
         .header("Stripe-Signature")
         .ok_or(ProviderError::InvalidWebhook)?;

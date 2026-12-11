@@ -853,3 +853,21 @@ fn a_signed_event_without_an_object_id_is_ignorable() {
         Ok(None)
     );
 }
+
+#[test]
+fn empty_webhook_secret_rejects_forged_signatures() {
+    let stripe = Stripe::new(
+        StripeConfig {
+            secret_key: "sk_test_abc".into(),
+            webhook_secret: String::new(),
+            account: "acct_1".into(),
+        },
+        Fake::default(),
+    );
+    let body = fixture("event_payment_intent_succeeded");
+    let header = format!("t={NOW},v1={}", sign(&body, NOW, ""));
+    assert_eq!(
+        stripe.verify_webhook_at(&webhook(&body, Some(header)), NOW),
+        Err(ProviderError::InvalidWebhook)
+    );
+}
