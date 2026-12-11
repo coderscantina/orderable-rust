@@ -47,9 +47,9 @@
 use std::collections::BTreeMap;
 
 use crate::lifecycle::{
-    AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationEffect, CancellationEvent,
-    CancellationState, ClaimKind, ExpectedPayment, TransitionError, transition_attempt,
-    transition_cancellation,
+    AttemptClaim, AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationEffect,
+    CancellationEvent, CancellationState, ClaimKind, ExpectedPayment, TransitionError,
+    transition_attempt, transition_cancellation,
 };
 use crate::{Error, Money, Quote, RefundLine, allocate_refund, diff};
 
@@ -125,7 +125,8 @@ pub enum SessionStage {
     },
     /// The consumer expired the session. Terminal.
     Expired,
-    /// The customer cancelled the checkout before paying. Terminal.
+    /// The customer cancelled the checkout before paying, or cancelled an
+    /// authorization that was then voided or refunded. Terminal.
     Cancelled,
 }
 
@@ -198,8 +199,12 @@ pub enum SessionEvent {
     /// The consumer decided the session timed out. Refused while an attempt
     /// is active or after payment.
     Expire,
-    /// The customer cancelled the checkout before paying. Refused while an
-    /// attempt is active or after payment.
+    /// The customer cancelled the checkout before paying. With no attempt
+    /// active the session ends `Cancelled`. On an `Authorized` attempt with
+    /// no claim it takes a `Cancellation` claim and emits
+    /// [`SessionEffect::StartCancellationVoid`]; the session ends once the
+    /// void settles. Refused while an attempt in any other state is active,
+    /// while a claim is held (`ClaimConflict`) and after payment.
     Cancel,
     /// Cancel line quantities of the paid order.
     CancelLines {
@@ -266,6 +271,30 @@ pub enum SessionEffect {
         number: u32,
         /// The attempt effect.
         effect: AttemptEffect,
+    },
+    /// Void the authorization of attempt `number` under the `Cancellation`
+    /// claim [`SessionEvent::Cancel`] took. Queue the void with
+    /// `operation_id` as its id and idempotency key, and report its result
+    /// as `VoidSucceeded`, `FoundCaptured` or `ClaimedOperationFailed` with
+    /// that id. The id is `{session_id}-{number}-cancel`.
+    ///
+    /// ```
+    /// use orderable::session::SessionEffect;
+    ///
+    /// let effect = SessionEffect::StartCancellationVoid {
+    ///     number: 1,
+    ///     operation_id: "checkout-17-1-cancel".into(),
+    ///     provider_tx_id: "tx_1".into(),
+    /// };
+    /// assert!(matches!(effect, SessionEffect::StartCancellationVoid { number: 1, .. }));
+    /// ```
+    StartCancellationVoid {
+        /// The 1-based attempt number.
+        number: u32,
+        /// The claim's operation id, `{session_id}-{number}-cancel`.
+        operation_id: String,
+        /// The authorization to void.
+        provider_tx_id: String,
     },
     /// An effect of a cancellation after payment.
     Cancellation {
@@ -383,6 +412,7 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
         (_, E::Attempt { number, event }) => forward(state, number, event),
         (S::Quoted { .. }, E::Expire) => end(state, S::Expired),
         (S::Quoted { .. }, E::Cancel) => end(state, S::Cancelled),
+        (S::Paying, E::Cancel) => cancel_authorized(state),
         (
             S::Paid { cancellations },
             E::CancelLines {
@@ -440,6 +470,26 @@ fn expected(attempt: &AttemptState) -> &ExpectedPayment {
 /// The payment reference attempt `number` of session `id` expects.
 fn reference(id: &str, number: usize) -> String {
     format!("{id}-{number}")
+}
+
+/// The operation id of the `Cancellation` claim `Cancel` takes on attempt
+/// `number`.
+fn cancellation_operation(id: &str, number: u32) -> String {
+    format!("{id}-{number}-cancel")
+}
+
+/// Whether `attempt` is held by a `Cancellation` claim.
+fn cancelling(attempt: &AttemptState) -> bool {
+    matches!(
+        attempt,
+        AttemptState::Authorized {
+            claim: Some(AttemptClaim {
+                kind: ClaimKind::Cancellation,
+                ..
+            }),
+            ..
+        }
+    )
 }
 
 /// Refuses a stored state that breaks one of the contract's stored state
@@ -570,6 +620,18 @@ fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition
                     session_id: state.id.clone(),
                 });
             }
+            // The customer cancelled: the void or the refund of a capture
+            // found after all ends the session, and the order goes too.
+            Phase::Ended if cancelling(previous) => {
+                next.stage = SessionStage::Cancelled;
+                effects.push(SessionEffect::Attempt {
+                    number,
+                    effect: AttemptEffect::UnwindProvisionalOrder,
+                });
+                effects.push(SessionEffect::ReleaseHolds {
+                    session_id: state.id.clone(),
+                });
+            }
             Phase::Ended => next.stage = SessionStage::Quoted { offered: None },
         }
     } else if phase(&attempt) != phase(previous) {
@@ -578,6 +640,34 @@ fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition
         return Err(TransitionError::InvalidTransition);
     }
     next.attempts[index] = attempt;
+    Ok((next, effects))
+}
+
+/// `Cancel` on a paying session: takes a `Cancellation` claim on the
+/// authorized last attempt and asks for its void.
+fn cancel_authorized(state: &SessionState) -> Transition {
+    let (Some(last), Ok(number)) = (state.attempts.last(), u32::try_from(state.attempts.len()))
+    else {
+        return Err(TransitionError::InvalidTransition);
+    };
+    let AttemptState::Authorized { provider_tx_id, .. } = last else {
+        return Err(TransitionError::InvalidTransition);
+    };
+    let operation_id = cancellation_operation(&state.id, number);
+    let (attempt, _) = transition_attempt(
+        last,
+        AttemptEvent::AcquireClaim {
+            operation_id: operation_id.clone(),
+            kind: ClaimKind::Cancellation,
+        },
+    )?;
+    let effects = vec![SessionEffect::StartCancellationVoid {
+        number,
+        operation_id,
+        provider_tx_id: provider_tx_id.clone(),
+    }];
+    let mut next = state.clone();
+    next.attempts[state.attempts.len() - 1] = attempt;
     Ok((next, effects))
 }
 

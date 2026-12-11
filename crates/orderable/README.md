@@ -189,7 +189,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Forward provider events with `SessionEvent::Attempt { number, event }`; when the active attempt pays, the session reaches `Paid` and emits `ConvertHolds`. After payment, `CancelLines` prices a cancellation against the frozen quote and `RefundSucceeded` settles it, so refunds never exceed what was paid.
+Forward provider events with `SessionEvent::Attempt { number, event }`; when the active attempt pays, the session reaches `Paid` and emits `ConvertHolds`. `Cancel` on an authorized attempt cancels in one step: it takes a `Cancellation` claim under the id `{session id}-{n}-cancel` and emits `StartCancellationVoid`, and the void (or a refund, if the provider captured after all) ends the session `Cancelled` and releases the holds. After payment, `CancelLines` prices a cancellation against the frozen quote and `RefundSucceeded` settles it, so refunds never exceed what was paid.
 
 ## Feature flags
 
