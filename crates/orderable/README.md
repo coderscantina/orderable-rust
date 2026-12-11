@@ -9,6 +9,7 @@ Exact order pricing and pure payment lifecycle state machines for Rust.
 - **Verification** compares a stored quote with a server-side recomputation through `diff()`.
 - **Refunds** split gross, net and every tax id by line quantity against the frozen quote, so repeated partial refunds never return more than was paid.
 - **Lifecycle** state machines cover payment attempts, outbound provider operations and cancellations. Each transition returns the next state plus the effects to run.
+- **Checkout sessions** hold the accepted quote, ask the customer again when a server re-quote differs, run payment attempts one at a time, emit hold effects and own cancellations and refunds after payment.
 
 ```toml
 [dependencies]
@@ -156,11 +157,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Invoice settlements, refunds and cancellation obligations carry an id. A replay with the same id and amount changes nothing, and one with another amount is refused, so a redelivered success is never counted twice. Send capture confirmations through `CaptureSucceeded`, not `VerifiedOutcome`. A charge for the wrong amount fails the evidence check and needs a manual refund path outside the machine.
 
+## Checkout session
+
+`session::transition_session` drives one checkout. The session holds the frozen quote the customer accepted and checks it against a server re-quote when the customer pays: a differing quote starts no payment and is offered for acceptance instead. Attempts run one at a time, and attempt `n` expects the payment reference `{session id}-{n}`, so evidence for one attempt never matches another. The session never reads a clock: your expiry job sends `Expire`, which is refused while an attempt may still move money.
+
+```rust
+use orderable::lifecycle::AttemptMode;
+use orderable::session::{SessionEffect, SessionEvent, SessionStage, SessionState, transition_session};
+use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule, quote};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let eur = Currency::new("EUR", 2)?;
+    let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    let price = |unit: i64| -> Result<Quote, orderable::Error> {
+        let line = Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(unit, eur), tax: TaxPolicy::Inclusive(vat.clone()), discount_base_cap: None };
+        quote(eur, Rounding::PerUnit, &[line], &[])
+    };
+    let pay = |quote: Quote| SessionEvent::StartPayment { mode: AttemptMode::Immediate, account: "acct_1".into(), quote };
+
+    let (session, effects) = SessionState::open("checkout-17".into(), price(5_000)?)?;
+    assert_eq!(effects, [SessionEffect::AcquireHolds { session_id: "checkout-17".into() }]);
+
+    // The price went up before the customer paid: ask them to accept it.
+    let (session, effects) = transition_session(&session, pay(price(5_500)?))?;
+    assert_eq!(effects, [SessionEffect::RequestQuoteAcceptance { revision: 2 }]);
+
+    let (session, _) = transition_session(&session, SessionEvent::AcceptQuote { revision: 2 })?;
+    let (session, _) = transition_session(&session, pay(price(5_500)?))?;
+    assert_eq!(session.stage, SessionStage::Paying);
+    Ok(())
+}
+```
+
+Forward provider events with `SessionEvent::Attempt { number, event }`; when the active attempt pays, the session reaches `Paid` and emits `ConvertHolds`. After payment, `CancelLines` prices a cancellation against the frozen quote and `RefundSucceeded` settles it, so refunds never exceed what was paid.
+
 ## Feature flags
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `serde` | off | `Serialize` and `Deserialize` for money, rates, quotes, quote changes and lifecycle states, events and effects. Adds `serde` as the only runtime dependency. |
+| `serde` | off | `Serialize` and `Deserialize` for money, rates, quotes, quote changes, and lifecycle and session states, events and effects. Adds `serde` as the only runtime dependency. |
 
 ## Minimum supported Rust version
 

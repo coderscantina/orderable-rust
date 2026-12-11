@@ -1,0 +1,824 @@
+//! One focused test per row and reading of the session contract.
+
+use std::collections::BTreeMap;
+
+use orderable::lifecycle::{
+    AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationEffect, CancellationState,
+    ClaimKind, ProviderOutcome, TransitionError, VerifiedEvidence,
+};
+use orderable::session::{
+    OrderCancellation, SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
+};
+use orderable::{
+    Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule, quote,
+};
+
+const ID: &str = "checkout-17";
+
+fn eur() -> Currency {
+    Currency::new("EUR", 2).unwrap()
+}
+
+fn money(minor: i64) -> Money {
+    Money::new(minor, eur())
+}
+
+fn vat() -> TaxRule {
+    TaxRule {
+        id: "vat_20".into(),
+        rate: Rate::percent("20").unwrap(),
+        method: TaxMethod::Extract,
+        label: "20% VAT".into(),
+    }
+}
+
+fn line(key: &str, quantity: u32, unit: i64) -> Line {
+    Line {
+        key: key.into(),
+        quantity,
+        unit_gross: money(unit),
+        tax: TaxPolicy::Inclusive(vat()),
+        discount_base_cap: None,
+    }
+}
+
+/// Two tours at `unit` each plus one lunch at 15.00.
+fn priced(unit: i64) -> Quote {
+    quote(
+        eur(),
+        Rounding::PerUnit,
+        &[line("tour", 2, unit), line("lunch", 1, 1_500)],
+        &[],
+    )
+    .unwrap()
+}
+
+/// One free tour.
+fn free() -> Quote {
+    quote(eur(), Rounding::PerUnit, &[line("tour", 1, 0)], &[]).unwrap()
+}
+
+fn open() -> SessionState {
+    SessionState::open(ID.into(), priced(5_000)).unwrap().0
+}
+
+fn step(state: &SessionState, event: SessionEvent) -> (SessionState, Vec<SessionEffect>) {
+    transition_session(state, event).unwrap()
+}
+
+fn pay(mode: AttemptMode, quote: Quote) -> SessionEvent {
+    SessionEvent::StartPayment {
+        mode,
+        account: "acct_1".into(),
+        quote,
+    }
+}
+
+fn paying(mode: AttemptMode) -> SessionState {
+    step(&open(), pay(mode, priced(5_000))).0
+}
+
+fn evidence(number: u32, outcome: ProviderOutcome, tx: &str) -> VerifiedEvidence {
+    VerifiedEvidence {
+        amount: money(11_500),
+        account: "acct_1".into(),
+        reference: format!("{ID}-{number}"),
+        provider_tx_id: tx.into(),
+        outcome,
+    }
+}
+
+fn attempt(number: u32, event: AttemptEvent) -> SessionEvent {
+    SessionEvent::Attempt { number, event }
+}
+
+fn outcome(number: u32, outcome: ProviderOutcome) -> SessionEvent {
+    attempt(
+        number,
+        AttemptEvent::VerifiedOutcome(evidence(number, outcome, "tx_1")),
+    )
+}
+
+fn paid() -> SessionState {
+    step(
+        &paying(AttemptMode::Immediate),
+        outcome(1, ProviderOutcome::Paid),
+    )
+    .0
+}
+
+fn lines(entries: &[(&str, u32)]) -> BTreeMap<String, u32> {
+    entries
+        .iter()
+        .map(|(key, quantity)| ((*key).to_owned(), *quantity))
+        .collect()
+}
+
+fn cancel(id: &str, entries: &[(&str, u32)]) -> SessionEvent {
+    SessionEvent::CancelLines {
+        cancellation_id: id.into(),
+        lines: lines(entries),
+    }
+}
+
+fn refunded(cancellation_id: &str, operation_id: &str, amount: i64) -> SessionEvent {
+    SessionEvent::RefundSucceeded {
+        cancellation_id: cancellation_id.into(),
+        operation_id: operation_id.into(),
+        amount: money(amount),
+    }
+}
+
+fn holds(kind: fn(String) -> SessionEffect) -> SessionEffect {
+    kind(ID.into())
+}
+
+fn acquire(session_id: String) -> SessionEffect {
+    SessionEffect::AcquireHolds { session_id }
+}
+fn extend(session_id: String) -> SessionEffect {
+    SessionEffect::ExtendHolds { session_id }
+}
+fn release(session_id: String) -> SessionEffect {
+    SessionEffect::ReleaseHolds { session_id }
+}
+fn convert(session_id: String) -> SessionEffect {
+    SessionEffect::ConvertHolds { session_id }
+}
+
+fn refused(state: &SessionState, event: SessionEvent, error: TransitionError) {
+    assert_eq!(transition_session(state, event), Err(error));
+}
+
+#[test]
+fn open_acquires_holds_on_the_accepted_quote() {
+    let (state, effects) = SessionState::open(ID.into(), priced(5_000)).unwrap();
+    assert_eq!(state.quote, priced(5_000));
+    assert_eq!(state.revision, 1);
+    assert!(state.attempts.is_empty());
+    assert_eq!(state.stage, SessionStage::Quoted { offered: None });
+    assert_eq!(effects, [holds(acquire)]);
+    assert_eq!(
+        SessionState::open(String::new(), priced(5_000)),
+        Err(TransitionError::InvalidTransition)
+    );
+}
+
+#[test]
+fn a_differing_requote_is_offered_instead_of_starting_an_attempt() {
+    let (state, effects) = step(&open(), pay(AttemptMode::Immediate, priced(5_500)));
+    assert_eq!(
+        effects,
+        [SessionEffect::RequestQuoteAcceptance { revision: 2 }]
+    );
+    assert_eq!(state.revision, 2);
+    assert_eq!(state.quote, priced(5_000));
+    assert_eq!(
+        state.stage,
+        SessionStage::Quoted {
+            offered: Some(priced(5_500))
+        }
+    );
+    assert!(state.attempts.is_empty());
+}
+
+#[test]
+fn an_unchanged_requote_starts_an_attempt_with_the_session_reference() {
+    let (state, effects) = step(&open(), pay(AttemptMode::Immediate, priced(5_000)));
+    assert_eq!(state.stage, SessionStage::Paying);
+    assert_eq!(
+        effects,
+        [
+            holds(extend),
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::StartProviderOperation
+            }
+        ]
+    );
+    let AttemptState::Pending { mode, expected, .. } = &state.attempts[0] else {
+        panic!("expected a pending attempt");
+    };
+    assert_eq!(*mode, AttemptMode::Immediate);
+    assert_eq!(expected.amount, money(11_500));
+    assert_eq!(expected.account, "acct_1");
+    assert_eq!(expected.reference, "checkout-17-1");
+}
+
+#[test]
+fn a_free_quote_pays_at_once_and_converts_the_holds() {
+    let (state, _) = SessionState::open(ID.into(), free()).unwrap();
+    let (state, effects) = step(&state, pay(AttemptMode::Free, free()));
+    assert_eq!(
+        state.stage,
+        SessionStage::Paid {
+            cancellations: BTreeMap::new()
+        }
+    );
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::FinalizeOrder
+            },
+            holds(convert)
+        ]
+    );
+    // The mode's amount rule still applies.
+    refused(
+        &open(),
+        pay(AttemptMode::Free, priced(5_000)),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn accepting_the_offered_revision_replaces_the_quote_and_reacquires_holds() {
+    let (offered, _) = step(&open(), pay(AttemptMode::Immediate, priced(5_500)));
+    let (state, effects) = step(&offered, SessionEvent::AcceptQuote { revision: 2 });
+    assert_eq!(state.quote, priced(5_500));
+    assert_eq!(state.revision, 2);
+    assert_eq!(state.stage, SessionStage::Quoted { offered: None });
+    assert_eq!(effects, [holds(acquire)]);
+
+    // A stale revision and a replayed accept are refused.
+    refused(
+        &offered,
+        SessionEvent::AcceptQuote { revision: 1 },
+        TransitionError::InvalidTransition,
+    );
+    refused(
+        &state,
+        SessionEvent::AcceptQuote { revision: 2 },
+        TransitionError::InvalidTransition,
+    );
+
+    // The next payment uses the accepted re-quote's total.
+    let (state, _) = step(&state, pay(AttemptMode::Immediate, priced(5_500)));
+    let AttemptState::Pending { expected, .. } = &state.attempts[0] else {
+        panic!("expected a pending attempt");
+    };
+    assert_eq!(expected.amount, money(12_500));
+}
+
+#[test]
+fn a_paid_attempt_pays_the_session_and_converts_the_holds() {
+    let (state, effects) = step(
+        &paying(AttemptMode::Immediate),
+        outcome(1, ProviderOutcome::Paid),
+    );
+    assert!(matches!(state.stage, SessionStage::Paid { .. }));
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::FinalizeOrder
+            },
+            holds(convert)
+        ]
+    );
+}
+
+#[test]
+fn a_failed_attempt_returns_to_quoted_and_the_retry_gets_a_new_reference() {
+    let (state, effects) = step(
+        &paying(AttemptMode::Immediate),
+        outcome(1, ProviderOutcome::Failed),
+    );
+    assert_eq!(state.stage, SessionStage::Quoted { offered: None });
+    assert_eq!(
+        effects,
+        [SessionEffect::Attempt {
+            number: 1,
+            effect: AttemptEffect::ReleaseAttempt
+        }]
+    );
+
+    let (state, _) = step(&state, pay(AttemptMode::Immediate, priced(5_000)));
+    assert_eq!(state.attempts.len(), 2);
+    // Evidence for the first attempt never matches the second.
+    let stray = VerifiedEvidence {
+        reference: "checkout-17-1".into(),
+        ..evidence(2, ProviderOutcome::Paid, "tx_1")
+    };
+    refused(
+        &state,
+        attempt(2, AttemptEvent::VerifiedOutcome(stray)),
+        TransitionError::EvidenceMismatch,
+    );
+    let (state, _) = step(&state, outcome(2, ProviderOutcome::Paid));
+    assert!(matches!(state.stage, SessionStage::Paid { .. }));
+}
+
+#[test]
+fn an_attempt_that_stays_active_keeps_the_session_paying() {
+    let (state, effects) = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    );
+    assert_eq!(state.stage, SessionStage::Paying);
+    assert!(matches!(state.attempts[0], AttemptState::Authorized { .. }));
+    assert_eq!(
+        effects,
+        [SessionEffect::Attempt {
+            number: 1,
+            effect: AttemptEffect::CreateProvisionalOrder
+        }]
+    );
+}
+
+#[test]
+fn a_late_payment_on_an_ended_attempt_compensates_in_any_stage() {
+    let (failed, _) = step(
+        &paying(AttemptMode::Immediate),
+        outcome(1, ProviderOutcome::Failed),
+    );
+    let (expired, _) = step(&failed, SessionEvent::Expire);
+    let late = attempt(
+        1,
+        AttemptEvent::VerifiedLatePayment(evidence(1, ProviderOutcome::Paid, "tx_9")),
+    );
+    let (state, effects) = step(&expired, late.clone());
+    assert_eq!(state, expired);
+    assert_eq!(
+        effects,
+        [SessionEffect::Attempt {
+            number: 1,
+            effect: AttemptEffect::StartCompensationRefund {
+                amount: money(11_500),
+                provider_tx_id: "tx_9".into()
+            }
+        }]
+    );
+
+    // Also after a second attempt paid the session.
+    let (retry, _) = step(&failed, pay(AttemptMode::Immediate, priced(5_000)));
+    let (paid, _) = step(&retry, outcome(2, ProviderOutcome::Paid));
+    let (state, effects) = step(&paid, late);
+    assert_eq!(state, paid);
+    assert_eq!(effects.len(), 1);
+}
+
+#[test]
+fn expire_and_cancel_release_the_holds() {
+    let (offered, _) = step(&open(), pay(AttemptMode::Immediate, priced(5_500)));
+    for (event, stage) in [
+        (SessionEvent::Expire, SessionStage::Expired),
+        (SessionEvent::Cancel, SessionStage::Cancelled),
+    ] {
+        for state in [open(), offered.clone()] {
+            let (next, effects) = step(&state, event.clone());
+            assert_eq!(next.stage, stage);
+            assert_eq!(effects, [holds(release)]);
+            // Terminal: nothing but late payments moves it.
+            refused(&next, event.clone(), TransitionError::InvalidTransition);
+            refused(
+                &next,
+                pay(AttemptMode::Immediate, priced(5_000)),
+                TransitionError::InvalidTransition,
+            );
+        }
+    }
+}
+
+#[test]
+fn expire_and_cancel_are_refused_while_money_may_move_or_after_payment() {
+    let pending = paying(AttemptMode::Immediate);
+    let requires_action = step(&pending, outcome(1, ProviderOutcome::RequiresAction)).0;
+    let unknown = step(&pending, attempt(1, AttemptEvent::SendAmbiguous)).0;
+    let authorized = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0;
+    let invoice = paying(AttemptMode::Invoice);
+    for state in [
+        pending,
+        requires_action,
+        unknown,
+        authorized,
+        invoice,
+        paid(),
+    ] {
+        refused(
+            &state,
+            SessionEvent::Expire,
+            TransitionError::InvalidTransition,
+        );
+        refused(
+            &state,
+            SessionEvent::Cancel,
+            TransitionError::InvalidTransition,
+        );
+    }
+}
+
+#[test]
+fn start_payment_is_refused_while_paying_or_while_a_requote_waits() {
+    refused(
+        &paying(AttemptMode::Immediate),
+        pay(AttemptMode::Immediate, priced(5_000)),
+        TransitionError::InvalidTransition,
+    );
+    let (offered, _) = step(&open(), pay(AttemptMode::Immediate, priced(5_500)));
+    refused(
+        &offered,
+        pay(AttemptMode::Immediate, priced(5_500)),
+        TransitionError::InvalidTransition,
+    );
+    refused(
+        &paid(),
+        pay(AttemptMode::Immediate, priced(5_000)),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn cancel_lines_applies_a_cancellation_against_the_frozen_quote() {
+    let (state, effects) = step(&paid(), cancel("c1", &[("tour", 1)]));
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Cancellation {
+                cancellation_id: "c1".into(),
+                effect: CancellationEffect::ApplyOrderCancellation
+            },
+            SessionEffect::Cancellation {
+                cancellation_id: "c1".into(),
+                effect: CancellationEffect::QueueObligationOperations
+            }
+        ]
+    );
+    let SessionStage::Paid { cancellations } = &state.stage else {
+        panic!("expected a paid session");
+    };
+    assert_eq!(
+        cancellations["c1"],
+        OrderCancellation {
+            lines: lines(&[("tour", 1)]),
+            state: CancellationState::Applied {
+                obligations_total: money(5_000),
+                settled_obligations: BTreeMap::new()
+            }
+        }
+    );
+}
+
+#[test]
+fn a_replayed_cancellation_changes_nothing() {
+    let (state, _) = step(&paid(), cancel("c1", &[("tour", 1)]));
+    assert_eq!(
+        step(&state, cancel("c1", &[("tour", 1)])),
+        (state.clone(), vec![])
+    );
+    refused(
+        &state,
+        cancel("c1", &[("tour", 2)]),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn cancel_lines_never_cancels_more_than_the_quote_holds() {
+    let (state, _) = step(&paid(), cancel("c1", &[("tour", 2)]));
+    refused(
+        &state,
+        cancel("c2", &[("tour", 1)]),
+        TransitionError::OverSettlement,
+    );
+    for bad in [
+        cancel("c2", &[("boat", 1)]),
+        cancel("c2", &[("lunch", 0)]),
+        cancel("c2", &[]),
+        cancel("", &[("lunch", 1)]),
+    ] {
+        refused(&state, bad, TransitionError::InvalidTransition);
+    }
+    refused(
+        &paying(AttemptMode::Immediate),
+        cancel("c1", &[("tour", 1)]),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn a_refund_settles_the_cancellation_and_counts_on_the_paid_attempt() {
+    let (state, _) = step(&paid(), cancel("c1", &[("tour", 1)]));
+    let (part, effects) = step(&state, refunded("c1", "op_1", 2_000));
+    assert!(effects.is_empty());
+    let (done, effects) = step(&part, refunded("c1", "op_2", 3_000));
+    assert_eq!(
+        effects,
+        [SessionEffect::Cancellation {
+            cancellation_id: "c1".into(),
+            effect: CancellationEffect::MarkCancellationSettled
+        }]
+    );
+    assert_eq!(done.attempts[0].refunded(), Some(money(5_000)));
+    let SessionStage::Paid { cancellations } = &done.stage else {
+        panic!("expected a paid session");
+    };
+    assert!(matches!(
+        cancellations["c1"].state,
+        CancellationState::Settled { .. }
+    ));
+
+    // Replays change nothing, also after settling.
+    assert_eq!(
+        step(&done, refunded("c1", "op_1", 2_000)),
+        (done.clone(), vec![])
+    );
+    refused(
+        &done,
+        refunded("c1", "op_1", 1_000),
+        TransitionError::InvalidTransition,
+    );
+    // Over the cancellation's total.
+    refused(
+        &part,
+        refunded("c1", "op_2", 3_001),
+        TransitionError::OverSettlement,
+    );
+    // A refund id from another cancellation is not counted twice.
+    let (two, _) = step(&part, cancel("c2", &[("lunch", 1)]));
+    refused(
+        &two,
+        refunded("c2", "op_1", 2_000),
+        TransitionError::InvalidTransition,
+    );
+    refused(
+        &two,
+        refunded("c9", "op_9", 100),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn a_partial_capture_caps_every_cancellation() {
+    let authorized = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0;
+    let claimed = step(
+        &authorized,
+        attempt(
+            1,
+            AttemptEvent::AcquireClaim {
+                operation_id: "cap_1".into(),
+                kind: ClaimKind::Capture,
+            },
+        ),
+    )
+    .0;
+    let (state, effects) = step(
+        &claimed,
+        attempt(
+            1,
+            AttemptEvent::CaptureSucceeded {
+                operation_id: "cap_1".into(),
+                captured: money(6_000),
+            },
+        ),
+    );
+    assert!(matches!(state.stage, SessionStage::Paid { .. }));
+    assert_eq!(effects.last(), Some(&holds(convert)));
+
+    let (state, _) = step(&state, cancel("c1", &[("tour", 1)]));
+    refused(
+        &state,
+        cancel("c2", &[("lunch", 1)]),
+        TransitionError::OverSettlement,
+    );
+}
+
+#[test]
+fn forwarding_refuses_events_the_session_owns_or_cannot_model() {
+    let paid = paid();
+    refused(
+        &paid,
+        attempt(
+            1,
+            AttemptEvent::RecordRefund {
+                amount: money(100),
+                operation_id: "op_1".into(),
+            },
+        ),
+        TransitionError::InvalidTransition,
+    );
+    refused(
+        &paying(AttemptMode::Invoice),
+        attempt(
+            1,
+            AttemptEvent::CancelInvoice {
+                new_amount_due: money(5_000),
+                refund_id: "r1".into(),
+            },
+        ),
+        TransitionError::InvalidTransition,
+    );
+    let authorized = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0;
+    refused(
+        &authorized,
+        attempt(
+            1,
+            AttemptEvent::AcquireClaim {
+                operation_id: "op_1".into(),
+                kind: ClaimKind::Cancellation,
+            },
+        ),
+        TransitionError::InvalidTransition,
+    );
+    for number in [0, 2, u32::MAX] {
+        refused(
+            &paid,
+            attempt(number, AttemptEvent::SendAmbiguous),
+            TransitionError::InvalidTransition,
+        );
+    }
+}
+
+#[test]
+fn an_invoice_pays_on_full_settlement_or_returns_to_quoted_when_cancelled() {
+    let invoice = paying(AttemptMode::Invoice);
+    let settle = |amount, reference: &str| {
+        attempt(
+            1,
+            AttemptEvent::RecordSettlement {
+                amount: money(amount),
+                reference: reference.into(),
+            },
+        )
+    };
+    let (part, _) = step(&invoice, settle(1_500, "bank_1"));
+    assert_eq!(part.stage, SessionStage::Paying);
+    let (state, effects) = step(&part, settle(10_000, "bank_2"));
+    assert!(matches!(state.stage, SessionStage::Paid { .. }));
+    assert_eq!(
+        effects,
+        [
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::MarkOrderPaid
+            },
+            holds(convert)
+        ]
+    );
+
+    let full = attempt(
+        1,
+        AttemptEvent::CancelInvoice {
+            new_amount_due: money(0),
+            refund_id: "r1".into(),
+        },
+    );
+    let (state, effects) = step(&part, full);
+    assert_eq!(state.stage, SessionStage::Quoted { offered: None });
+    assert_eq!(
+        effects,
+        [SessionEffect::Attempt {
+            number: 1,
+            effect: AttemptEffect::RecordManualRefund {
+                amount: money(1_500),
+                refund_id: "r1".into()
+            }
+        }]
+    );
+}
+
+#[test]
+fn a_stored_state_that_breaks_an_invariant_fails_its_next_transition() {
+    let paying = paying(AttemptMode::Immediate);
+    let paid = paid();
+    let mut wrong_reference = paying.clone();
+    wrong_reference.id = "checkout-18".into();
+    let mut empty_id = open();
+    empty_id.id = String::new();
+    let mut revision_zero = open();
+    revision_zero.revision = 0;
+    let mut paying_without_attempt = open();
+    paying_without_attempt.stage = SessionStage::Paying;
+    let mut quoted_with_active = paying.clone();
+    quoted_with_active.stage = SessionStage::Quoted { offered: None };
+    let mut paid_on_another_quote = paid.clone();
+    paid_on_another_quote.quote = priced(5_500);
+    let mut two_active = paying.clone();
+    let mut second = paying.attempts[0].clone();
+    if let AttemptState::Pending { expected, .. } = &mut second {
+        expected.reference = format!("{ID}-2");
+    }
+    two_active.attempts.push(second);
+
+    for state in [
+        wrong_reference,
+        empty_id,
+        revision_zero,
+        paying_without_attempt,
+        quoted_with_active,
+        paid_on_another_quote,
+        two_active,
+    ] {
+        refused(
+            &state,
+            attempt(1, AttemptEvent::SendAmbiguous),
+            TransitionError::InvalidTransition,
+        );
+        refused(
+            &state,
+            SessionEvent::Expire,
+            TransitionError::InvalidTransition,
+        );
+    }
+}
+
+#[cfg(feature = "serde")]
+mod serde {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_paid_session_round_trips_with_snake_case_tags() {
+        let (state, _) = step(&paid(), cancel("c1", &[("tour", 1)]));
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["id"], "checkout-17");
+        assert_eq!(json["revision"], 1);
+        assert_eq!(json["quote"]["schema_version"], 1);
+        assert_eq!(json["attempts"][0]["type"], "paid");
+        assert_eq!(json["stage"]["type"], "paid");
+        assert_eq!(
+            json["stage"]["cancellations"]["c1"]["lines"],
+            json!({"tour": 1})
+        );
+        assert_eq!(
+            json["stage"]["cancellations"]["c1"]["state"]["type"],
+            "applied"
+        );
+        let back: SessionState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, state);
+    }
+
+    #[test]
+    fn events_and_effects_wrap_lifecycle_values_under_a_key() {
+        let event = attempt(1, AttemptEvent::SendAmbiguous);
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            json!({"type": "attempt", "number": 1, "event": {"type": "send_ambiguous"}})
+        );
+        let effect = SessionEffect::Cancellation {
+            cancellation_id: "c1".into(),
+            effect: CancellationEffect::ApplyOrderCancellation,
+        };
+        assert_eq!(
+            serde_json::to_value(&effect).unwrap(),
+            json!({"type": "cancellation", "cancellation_id": "c1", "effect": "apply_order_cancellation"})
+        );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::Expire).unwrap(),
+            json!({"type": "expire"})
+        );
+        assert_eq!(
+            serde_json::to_value(holds(release)).unwrap(),
+            json!({"type": "release_holds", "session_id": "checkout-17"})
+        );
+        for value in [event, SessionEvent::AcceptQuote { revision: 2 }] {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<SessionEvent>(&json).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn the_offered_key_is_required_and_null_when_empty() {
+        let json = serde_json::to_value(open()).unwrap();
+        assert_eq!(json["stage"], json!({"type": "quoted", "offered": null}));
+
+        let mut missing = json.clone();
+        missing["stage"] = json!({"type": "quoted"});
+        assert!(serde_json::from_value::<SessionState>(missing).is_err());
+
+        let mut paying = json;
+        paying["stage"] = json!({"type": "paying"});
+        paying["unknown"] = Value::Bool(true);
+        let state: SessionState = serde_json::from_value(paying).unwrap();
+        assert_eq!(state.stage, SessionStage::Paying);
+        // Loads without cross-field checks, then fails its next transition.
+        refused(
+            &state,
+            SessionEvent::Expire,
+            TransitionError::InvalidTransition,
+        );
+    }
+
+    #[test]
+    fn a_tampered_quote_fails_to_load() {
+        let json = serde_json::to_string(&open()).unwrap();
+        let tampered = json.replacen(r#""total":11500"#, r#""total":9000"#, 1);
+        assert_ne!(tampered, json);
+        assert!(serde_json::from_str::<SessionState>(&tampered).is_err());
+    }
+}

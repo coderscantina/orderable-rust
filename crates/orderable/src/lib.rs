@@ -63,6 +63,16 @@
 //! [`Operation`]: lifecycle::transition_operation
 //! [`Cancellation`]: lifecycle::transition_cancellation
 //!
+//! # Checkout session
+//!
+//! [`session`] ties one checkout together: it holds the frozen quote the
+//! customer accepted, asks them to accept a server re-quote that differs,
+//! runs payment attempts one after another with at most one active, emits
+//! hold effects, expires only when the consumer says so, and owns
+//! cancellations and refunds after payment. It drives the lifecycle machines
+//! instead of copying their rules; [`session::transition_session`] has the
+//! same shape as the lifecycle transitions.
+//!
 //! # Features
 //!
 //! - `serde` (off by default) derives `Serialize` and `Deserialize` without
@@ -71,8 +81,8 @@
 //!   invariant when they load, so a tampered snapshot fails. The currency
 //!   appears once on the quote, so its lines, portions, discounts and taxes
 //!   serialize on their own but only load as part of a quote. [`QuoteChange`]
-//!   and every lifecycle state, event and effect serialize too, so states can
-//!   be stored and effects queued. Pricing inputs and refund plans do not
+//!   and every lifecycle and session state, event and effect serialize too,
+//!   so states can be stored and effects queued. Pricing inputs and refund plans do not
 //!   serialize.
 
 #![forbid(unsafe_code)]
@@ -85,6 +95,7 @@ mod money;
 mod pricing;
 mod quote;
 mod rate;
+pub mod session;
 mod tax;
 
 pub use error::Error;
