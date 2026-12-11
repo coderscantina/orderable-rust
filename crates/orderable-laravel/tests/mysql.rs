@@ -274,3 +274,39 @@ async fn a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captu
 ) {
     common::a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_staff_void_that_finds_a_capture_pays_the_session(app: Application) {
+    common::a_staff_void_that_finds_a_capture_pays_the_session(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn reconcile_ends_a_failed_cancellation_the_provider_released(app: Application) {
+    common::reconcile_ends_a_failed_cancellation_the_provider_released(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn reconcile_refunds_a_failed_cancellation_the_provider_captured(app: Application) {
+    common::reconcile_refunds_a_failed_cancellation_the_provider_captured(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn reconcile_reports_a_failed_cancellation_still_open(app: Application) {
+    common::reconcile_reports_a_failed_cancellation_still_open(app).await;
+}

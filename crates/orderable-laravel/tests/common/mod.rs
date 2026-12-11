@@ -1398,3 +1398,109 @@ pub async fn failing_authorization_expiries_do_not_starve_later_ones(app: Applic
     );
     assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
 }
+
+pub async fn a_staff_void_that_finds_a_capture_pays_the_session(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    fake.void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    fake.set_outcome(ProviderOutcome::Paid);
+
+    checkout.void("checkout-17").await.unwrap();
+
+    let paid = session(&checkout, "checkout-17").await;
+    assert!(matches!(paid.stage, SessionStage::Paid { .. }));
+    assert!(matches!(
+        paid.attempts[0],
+        AttemptState::Paid { captured, .. } if captured == priced().total()
+    ));
+    assert_eq!(hooks.count(finalized), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ConvertHolds { .. })),
+        1
+    );
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 0);
+}
+
+/// Cancels authorized session `checkout-17` with a void the provider
+/// refuses, so the session keeps paying under its cancellation claim.
+async fn cancel_with_a_failed_void(app: &Application) {
+    authorized(app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    app.resolve::<FakeState>()
+        .await
+        .void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    checkout.cancel("checkout-17").await.unwrap();
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paying
+    );
+}
+
+pub async fn reconcile_ends_a_failed_cancellation_the_provider_released(app: Application) {
+    cancel_with_a_failed_void(&app).await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.set_outcome(ProviderOutcome::Cancelled);
+
+    app.job(Reconcile).await.assert_succeeded();
+
+    let cancelled = session(&checkout, "checkout-17").await;
+    assert_eq!(cancelled.stage, SessionStage::Cancelled);
+    assert!(matches!(
+        cancelled.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    app.assert_database_count("orderable_operations", 2).await;
+    let hooks = app.resolve::<Recorder>().await;
+    assert_eq!(hooks.count(unwound), 1);
+    assert_eq!(hooks.count(released), 1);
+}
+
+pub async fn reconcile_refunds_a_failed_cancellation_the_provider_captured(app: Application) {
+    cancel_with_a_failed_void(&app).await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.set_outcome(ProviderOutcome::Paid);
+
+    app.job(Reconcile).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(Reconcile).await.assert_succeeded();
+
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Cancelled
+    );
+    assert_eq!(*fake.refunded.lock().unwrap(), vec![priced().total()]);
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    assert_eq!(app.resolve::<Recorder>().await.count(released), 1);
+}
+
+pub async fn reconcile_reports_a_failed_cancellation_still_open(app: Application) {
+    cancel_with_a_failed_void(&app).await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let reports = app.resolve::<Reports>().await;
+    let failed = "the void of cancelled checkout session checkout-17 failed";
+    assert_eq!(reports.mention(failed), 1);
+
+    app.job(Reconcile).await.assert_succeeded();
+
+    let paying = session(&checkout, "checkout-17").await;
+    assert_eq!(paying.stage, SessionStage::Paying);
+    assert!(matches!(
+        paying.attempts[0],
+        AttemptState::Authorized { claim: Some(_), .. }
+    ));
+    assert_eq!(reports.mention(failed), 2);
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    app.assert_database_count("orderable_operations", 2).await;
+}

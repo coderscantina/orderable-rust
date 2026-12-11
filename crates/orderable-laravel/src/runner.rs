@@ -8,7 +8,7 @@ use orderable::lifecycle::{
     AttemptEvent, AttemptMode, AttemptState, ClaimKind, ExpectedPayment, OperationEvent,
     OperationKind, OperationState, ProviderOutcome, TransitionError, transition_operation,
 };
-use orderable::session::{SessionEvent, SessionStage};
+use orderable::session::{SessionEvent, SessionStage, SessionState};
 use orderable_provider::{
     CancelStartRequest, CaptureRequest, ConfirmRequest, NextAction, OperationLookup,
     OperationOutcome, OperationResult, ProviderError, RefundRequest, StartRequest, Started,
@@ -16,8 +16,8 @@ use orderable_provider::{
 };
 
 use crate::checkout::{
-    Checkout, CheckoutError, attempt, attempt_number, confirming, evidence_event, provider_failed,
-    refused, report, resolve_operations,
+    Checkout, CheckoutError, attempt, attempt_number, claim_voids, confirming, evidence_event,
+    provider_failed, refused, report, resolve_operations,
 };
 use crate::hooks::AppEffect;
 use crate::store::{self, NewOperation, OperationRequest, OperationRow};
@@ -441,6 +441,34 @@ impl Checkout {
             }
         }
 
+        let cancelling = db::query!(
+            "SELECT id FROM orderable_sessions WHERE stage = 'paying' AND EXISTS (
+                SELECT 1 FROM orderable_operations
+                WHERE orderable_operations.session_id = orderable_sessions.id
+                  AND kind = 'void' AND state = 'failed')
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<String>()
+        .await?;
+        for session_id in cancelling {
+            match self.recheck_cancellation(&session_id).await {
+                Ok(true) => self.dispatch(&session_id).await,
+                Ok(false) => {
+                    if let Err(error) = store::touch_session(&session_id).await {
+                        report(error);
+                    }
+                }
+                Err(error) => {
+                    report(error.context(format!(
+                        "checkout session {session_id} could not re-check its failed cancellation void"
+                    )));
+                    if let Err(touch) = store::touch_session(&session_id).await {
+                        report(touch);
+                    }
+                }
+            }
+        }
+
         let unsettled = db::query!(
             "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
              FROM orderable_operations
@@ -603,11 +631,10 @@ impl Checkout {
 
     /// What a failed void under claim `claim_id` means once attempt
     /// `number`'s payment is looked up: `VoidSucceeded` when the provider
-    /// reports it cancelled, `FoundCaptured` when it was captured under a
-    /// `Cancellation` or `Expiry` claim, see `captured_outside` (a `Void`
-    /// claim is released and the next lookup pays the session), `None` for
-    /// a plain failure. A failed cancellation void is reported, since the
-    /// session keeps its holds until [`Checkout::retry_cancel`].
+    /// reports it cancelled, `FoundCaptured` when it was captured, see
+    /// `captured_outside`, `None` for a plain failure. A failed cancellation
+    /// void is reported, since the session keeps its holds until a void goes
+    /// through or the reconcile re-check finds the payment settled.
     async fn void_lookup(
         &self,
         session_id: &str,
@@ -634,7 +661,7 @@ impl Checkout {
                     operation_id: claim_id.to_owned(),
                 })
             }
-            Some(evidence) if claim.kind != ClaimKind::Void => {
+            Some(evidence) => {
                 same_payment(&evidence, expected)?;
                 self.captured_outside(provider, provider_tx_id, &evidence, claim_id)
                     .await?
@@ -692,6 +719,53 @@ impl Checkout {
             ))),
             _ => Ok((evidence.outcome == ProviderOutcome::Paid).then_some(evidence.amount)),
         }
+    }
+
+    /// Looks a cancelled checkout up again when its void failed: the last
+    /// attempt is `Authorized` under a `Cancellation` claim and every void of
+    /// that claim is final with at least one `Failed`. The provider may have
+    /// released or captured the authorization since, so `void_lookup`
+    /// decides: `VoidSucceeded` or `FoundCaptured` under the claim, applied
+    /// under the session lock while the claim still has no void in flight.
+    /// Otherwise nothing changes and `void_lookup` reports the session. Never
+    /// sends a void; [`Checkout::retry_cancel`] does.
+    ///
+    /// Returns `true` when the session recorded effects.
+    async fn recheck_cancellation(&self, session_id: &str) -> laravel::Result<bool> {
+        let failed = db::transaction(async |tx| {
+            let Some(state) = store::find_session(tx, session_id).await? else {
+                return Ok(None);
+            };
+            failed_cancellation_void(tx, &state).await
+        })
+        .await?;
+        let Some((number, claim_id, provider)) = failed else {
+            return Ok(false);
+        };
+        let Some(event) = self
+            .void_lookup(session_id, &provider, number, &claim_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let recorded = self
+            .transact(async |tx| {
+                let state = store::lock_session(tx, session_id).await?.state;
+                let still = failed_cancellation_void(tx, &state).await?;
+                if still.is_none_or(|(n, id, _)| n != number || id != claim_id) {
+                    return Ok(0);
+                }
+                let event = SessionEvent::Attempt {
+                    number,
+                    event: event.clone(),
+                };
+                let applied = self
+                    .apply_with(tx, session_id, |_| Some(event), None)
+                    .await?;
+                Ok(applied.recorded)
+            })
+            .await?;
+        Ok(recorded > 0)
     }
 
     async fn after_reconcile(&self, session_id: &str, recorded: laravel::Result<usize>) {
@@ -1035,6 +1109,34 @@ impl Checkout {
 /// Checks that a lookup's evidence is about the authorization `expected`
 /// describes: its reference, account and currency. A mismatch is a `500`,
 /// so it reaches the reporters.
+/// The attempt number, claim id and provider of a session whose last
+/// attempt is `Authorized` under a `Cancellation` claim, when every void of
+/// that claim is final and at least one `Failed`, so none is in flight.
+async fn failed_cancellation_void(
+    tx: &mut Transaction<'_>,
+    state: &SessionState,
+) -> laravel::Result<Option<(u32, String, String)>> {
+    let Some(AttemptState::Authorized {
+        claim: Some(claim), ..
+    }) = state.attempts.last()
+    else {
+        return Ok(None);
+    };
+    if state.stage != SessionStage::Paying || claim.kind != ClaimKind::Cancellation {
+        return Ok(None);
+    }
+    let number = attempt_number(state.attempts.len())?;
+    let mut failed = None;
+    for void in claim_voids(tx, &state.id, number, &claim.operation_id).await? {
+        match void.state()? {
+            OperationState::Failed => failed = Some(void.provider),
+            OperationState::Succeeded => {}
+            _ => return Ok(None),
+        }
+    }
+    Ok(failed.map(|provider| (number, claim.operation_id.clone(), provider)))
+}
+
 fn same_payment(evidence: &VerifiedEvidence, expected: &ExpectedPayment) -> laravel::Result<()> {
     if evidence.reference != expected.reference
         || evidence.account != expected.account

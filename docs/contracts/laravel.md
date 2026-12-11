@@ -198,10 +198,10 @@ A void also fails when the provider already released the authorization (Stripe c
 | Lookup | Follow-up |
 | --- | --- |
 | `Cancelled`, with the attempt's reference, account and currency | `VoidSucceeded { operation_id: claim }` |
-| Captured, matching, under a `Cancellation` or `Expiry` claim | `FoundCaptured { captured }`: a cancellation refunds it through a compensation and ends `Cancelled`, an expiry pays the session |
-| anything else, or a capture under a `Void` claim | `ClaimedOperationFailed { operation_id: claim }`; a released `Void` claim lets the next lookup pay the session |
+| Captured, matching | `FoundCaptured { captured }`: a cancellation refunds it through a compensation and ends `Cancelled`, a staff void or an expiry pays the session ([decision 0011](../decisions/0011-captured-void-and-failed-void-recheck.md)) |
+| anything else | `ClaimedOperationFailed { operation_id: claim }` |
 
-Captured means `lookup_operation` with `OperationKind::Capture` on the authorization reports `Succeeded` with an amount, and that exact amount is `captured`: a lookup alone can't tell, since PayPal reports a captured authorization as `Authorized` and Stripe reports the authorized amount, not the captured one. When the capture lookup finds nothing or is still `Pending`, a lookup reporting `Paid` counts, with its amount. A `Succeeded` capture without an amount can't be settled and is reported, like a failed capture lookup, so the failure goes through. The capture lookup runs only under a `Cancellation` or `Expiry` claim.
+Captured means `lookup_operation` with `OperationKind::Capture` on the authorization reports `Succeeded` with an amount, and that exact amount is `captured`: a lookup alone can't tell, since PayPal reports a captured authorization as `Authorized` and Stripe reports the authorized amount, not the captured one. When the capture lookup finds nothing or is still `Pending`, a lookup reporting `Paid` counts, with its amount. A `Succeeded` capture without an amount can't be settled and is reported, like a failed capture lookup, so the failure goes through.
 
 The operation keeps the provider's answer, `Failed`; only the follow-up changes. A lookup that fails, or finds `Cancelled` or `Paid` evidence for another payment, is reported and the failure goes through. `resolve_operation` skips the lookup: the operator already checked by hand.
 
@@ -209,7 +209,9 @@ The operation keeps the provider's answer, `Failed`; only the follow-up changes.
 
 `Cancel` on a session whose last attempt `n` is `Authorized` takes a `Cancellation` claim with the operation id `{id}-{n}-cancel` and emits `StartCancellationVoid` ([session contract](session.md#cancelling-an-authorization)). The adapter doesn't use that id as the row id: `orderable_operations.id` is 26 characters and the provider idempotency key, and an app's session id makes `{id}-{n}-cancel` arbitrarily long. The void row gets a ULID and stores the claim's id in `request.claim`, and its follow-up names the claim. `VoidSucceeded` ends the session `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds`.
 
-A void that failed, after the [lookup](#provider-calls) found neither a cancelled nor a captured payment, sends `ClaimedOperationFailed`, and the runner reports it: the session keeps the claim and stays `Paying` with its holds. `Checkout::retry_cancel(id)` queues a new void with a fresh ULID (a provider replays a failed answer for a reused idempotency key) and the same `claim`. It is refused with `InvalidTransition` unless the last attempt holds a `Cancellation` claim and every void stored for that claim is `Failed`, so at most one is ever open. Nothing retries on its own, since most refusals (`InvalidRequest`, `Unauthorized`) need someone to fix the cause first; staff call it.
+A void that failed, after the [lookup](#provider-calls) found neither a cancelled nor a captured payment, sends `ClaimedOperationFailed`, and the runner reports it: the session keeps the claim and stays `Paying` with its holds. `Checkout::retry_cancel(id)` queues a new void with a fresh ULID (a provider replays a failed answer for a reused idempotency key) and the same `claim`. It is refused with `InvalidTransition` unless the last attempt holds a `Cancellation` claim and every void stored for that claim is `Failed`, so at most one is ever open. Nothing sends a void on its own, since most refusals (`InvalidRequest`, `Unauthorized`) need someone to fix the cause first; staff call it.
+
+The provider may still release or capture the authorization on its own, so each `Reconcile` pass re-checks these sessions (step 5 below) with the same lookup that follows a failed void: `Cancelled` sends `VoidSucceeded` under the claim and ends the session `Cancelled`, a capture sends `FoundCaptured` and refunds it, and anything else changes nothing and reports the session again. The re-check never sends a void.
 
 ## Routes
 
@@ -266,8 +268,9 @@ Both are scheduled every minute by the service provider and have a 10 minute job
 2. `capture`, `refund` and `void` operations in `Pending` or `Unknown`: `lookup_operation`. A `Succeeded` or `Failed` answer applies `ReconcileSucceeded` or `ReconcileFailed` with the same follow-up as a send. `Ok(None)` and `Pending` change nothing. An `Unknown` operation the provider has no record of is never sent again: once it has been `Unknown` for `sending_timeout`, every pass reports it with its id, kind and provider, and an operator settles it with `Checkout::resolve_operation`.
 3. `payment` and `authorization` operations in `Unknown`: call `start` again with the same request and the operation id as idempotency key, without a new `Dispatch`. Starting never moves money and providers replay a create with the same key (see the [provider contract](providers.md#adapter-rules)), so the answer settles the operation: `ReconcileSucceeded` with the `provider_ref`, redirect and any evidence, or `ReconcileFailed` and `VerifiedCancel` for a refusal. `Ambiguous` and `NotSent` leave it `Unknown` for the next pass. The attempt stays `Pending` throughout, so it never waits in `Unknown` without a provider payment.
 4. Sessions in `paying`: refresh the last attempt through `lookup`, as a webhook does.
-5. `confirm` and `cancel_attempt` operations `Unknown` for longer than `sending_timeout`: a lookup settles them only on a final outcome, so one still `Unknown` (the payment still open, or the provider has no record) is reported with its id, kind and provider on every pass, like an unsettled capture, refund or void, for `Checkout::resolve_operation`. Neither is sent again.
-6. Sessions with `pending` outbox rows untouched for a minute: run them.
+5. Sessions in `paying` with a `failed` void: when the last attempt is `Authorized` under a `Cancellation` claim and every void of that claim is final with at least one `Failed`, the [lookup after a failed void](#provider-calls) runs. `VoidSucceeded` or `FoundCaptured` is applied under the session lock, after checking again that the claim has no void in flight. Otherwise nothing changes and the session is reported. No void is sent.
+6. `confirm` and `cancel_attempt` operations `Unknown` for longer than `sending_timeout`: a lookup settles them only on a final outcome, so one still `Unknown` (the payment still open, or the provider has no record) is reported with its id, kind and provider on every pass, like an unsettled capture, refund or void, for `Checkout::resolve_operation`. Neither is sent again.
+7. Sessions with `pending` outbox rows untouched for a minute: run them.
 Errors are reported per item and do not stop the job.
 
 ### `ExpireSessions` (`orderable.expire_sessions`)
@@ -288,7 +291,7 @@ Reported:
 - a session that refused an operation's follow-up, and an operation answered after it left `Sending`,
 - refused evidence from a webhook, the return route or the reconcile refresh (`EvidenceMismatch`, say),
 - `Unknown` operations only `resolve_operation` can settle, every pass,
-- a failed cancellation void, which keeps the session paying with its holds,
+- a failed cancellation void, which keeps the session paying with its holds, again on every reconcile pass until the provider settles it or a retried void goes through,
 - a lookup that reports a capture or cancellation of another payment,
 - failures of the outbox runner, the reconcile and expiry steps, and job dispatch.
 
@@ -311,7 +314,7 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `cancel(id)` | `Cancel`. On an `Authorized` last attempt the session takes the `Cancellation` claim and stays `Paying` until the [cancellation void](#cancellation-voids) settles, then ends `Cancelled` |
 | `cancel_lines(id, cancellation_id, lines)` | `CancelLines` |
 | `capture(id, amount)` | `AcquireClaim { kind: Capture }` on the authorized last attempt plus a `capture` operation, in one transaction; the provider's answer sends `CaptureSucceeded` or `ClaimedOperationFailed` |
-| `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again |
+| `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again. A void that fails on an authorization someone captured pays the session with `FoundCaptured`; staff refund it with `cancel_lines` |
 | `retry_cancel(id)` | no event: a new `void` under the session's `Cancellation` claim, when every earlier void of that claim `Failed`, see [cancellation voids](#cancellation-voids) |
 | `retry_refund(id, cancellation_id)` | no event: a new `refund` operation for `obligations_total - obligations_settled()` of an `Applied` cancellation, when every earlier refund of it is final and at least one `Failed` |
 | `resolve_operation(operation_id, succeeded)` | an audited operator decision on an `Unknown` operation: under the session and operation locks, `OperatorResolved { succeeded }`, then the follow-up a provider answer would send (capture and claimed void settle or release their claim, a cancellation refund settles its obligation, a failed start sends `VerifiedCancel`; confirm and cancel_attempt wait for a lookup). An unknown id is a `404` wrapping `CheckoutError::OperationNotFound`, any other state a `409` |

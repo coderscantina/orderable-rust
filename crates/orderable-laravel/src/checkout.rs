@@ -21,7 +21,7 @@ use orderable_provider::{LookupRequest, Provider, ProviderError};
 use crate::OrderableConfig;
 use crate::hooks::{CheckoutHooks, Providers};
 use crate::jobs::RunEffects;
-use crate::store::{self, NewOperation, OperationRequest};
+use crate::store::{self, NewOperation, OperationRequest, OperationRow};
 
 /// How often a transaction reruns after losing an optimistic version check.
 const CONFLICT_TRIES: u32 = 3;
@@ -377,8 +377,10 @@ impl Checkout {
     /// the session ends `Cancelled` with the provisional order unwound and the
     /// holds released. When the provider captured after all, the capture is
     /// refunded and the session ends `Cancelled` too. A void that fails keeps
-    /// the claim; [`retry_cancel`](Self::retry_cancel) sends it again. A
-    /// held claim refuses with `ClaimConflict`.
+    /// the claim; [`retry_cancel`](Self::retry_cancel) sends it again, and
+    /// every reconcile pass looks the payment up in case the provider
+    /// released or captured it meanwhile. A held claim refuses with
+    /// `ClaimConflict`.
     ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
@@ -468,7 +470,10 @@ impl Checkout {
     /// Voids an authorized payment and keeps the session open. Takes a
     /// `Void` claim and queues the void in one transaction. Once the provider
     /// confirms, the attempt is cancelled and the session is quoted again for
-    /// another attempt. To end the session, use [`cancel`](Self::cancel).
+    /// another attempt. When the void fails because someone already captured
+    /// the authorization, the session is paid with the captured amount; staff
+    /// can refund it afterwards. To end the session, use
+    /// [`cancel`](Self::cancel).
     ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
@@ -551,9 +556,9 @@ impl Checkout {
     ///
     /// Refused with `InvalidTransition` unless the last attempt is under a
     /// `Cancellation` claim and every void sent for it has failed, so at most
-    /// one void per claim is ever open. Nothing retries on its own: a failed
-    /// cancellation void is reported, and staff call this once the cause is
-    /// fixed.
+    /// one void per claim is ever open. Nothing sends a void on its own: a
+    /// failed cancellation void is reported, and staff call this once the
+    /// cause is fixed. Each reconcile pass only looks the payment up.
     ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
@@ -576,26 +581,12 @@ impl Checkout {
                 if claim.kind != ClaimKind::Cancellation {
                     return Err(refused(TransitionError::InvalidTransition));
                 }
-                let voids =
-                    store::attempt_operations_of_kind(tx, session_id, number, OperationKind::Void)
-                        .await?;
-                let mut failed = false;
-                for void in &voids {
-                    let OperationRequest::Void {
-                        claim: Some(id), ..
-                    } = &void.request
-                    else {
-                        continue;
-                    };
-                    if *id != claim.operation_id {
-                        continue;
-                    }
-                    if void.state()? != OperationState::Failed {
-                        return Err(refused(TransitionError::InvalidTransition));
-                    }
-                    failed = true;
-                }
-                if !failed {
+                let voids = claim_voids(tx, session_id, number, &claim.operation_id).await?;
+                let states = voids
+                    .iter()
+                    .map(OperationRow::state)
+                    .collect::<laravel::Result<Vec<_>>>()?;
+                if states.is_empty() || states.iter().any(|s| *s != OperationState::Failed) {
                     return Err(refused(TransitionError::InvalidTransition));
                 }
                 let id = insert_cancellation_void(
@@ -1243,6 +1234,24 @@ async fn compensate(
     )
     .await?;
     Ok(Route::Operation(id))
+}
+
+/// The `void` operations of attempt `number` sent under claim `claim_id`,
+/// oldest first.
+pub(crate) async fn claim_voids(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    number: u32,
+    claim_id: &str,
+) -> laravel::Result<Vec<OperationRow>> {
+    let voids =
+        store::attempt_operations_of_kind(tx, session_id, number, OperationKind::Void).await?;
+    Ok(voids
+        .into_iter()
+        .filter(|void| {
+            matches!(&void.request, OperationRequest::Void { claim: Some(id), .. } if id == claim_id)
+        })
+        .collect())
 }
 
 /// A `void` of attempt `number`'s authorization under the session's
