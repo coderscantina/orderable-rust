@@ -739,10 +739,17 @@ fn abandoned_event(
     });
     match evidence {
         Some(evidence) if !open => evidence_event(state, number, evidence, confirming),
-        _ if accepted => Some(SessionEvent::Attempt {
-            number,
-            event: AttemptEvent::VerifiedCancel,
-        }),
+        _ if accepted => {
+            let index = usize::try_from(number).ok()?.checked_sub(1)?;
+            matches!(
+                state.attempts.get(index),
+                Some(AttemptState::Pending { .. } | AttemptState::RequiresAction { .. })
+            )
+            .then_some(SessionEvent::Attempt {
+                number,
+                event: AttemptEvent::VerifiedCancel,
+            })
+        }
         _ => None,
     }
 }
@@ -899,5 +906,72 @@ fn operation_follow_up(
             OperationOutcome::Failed,
         ) => attempt_event(row, AttemptEvent::ClaimedOperationFailed { operation_id }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orderable::lifecycle::{AttemptEvent, AttemptMode, ProviderOutcome, VerifiedEvidence};
+    use orderable::session::{SessionEvent, SessionState, transition_session};
+    use orderable::{Currency, Line, Money, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
+
+    use super::abandoned_event;
+
+    fn paying_session() -> SessionState {
+        let eur = Currency::new("EUR", 2).unwrap();
+        let line = Line {
+            key: "tour".into(),
+            quantity: 1,
+            unit_gross: Money::new(5_000, eur),
+            tax: TaxPolicy::Inclusive(TaxRule {
+                id: "vat_20".into(),
+                rate: Rate::percent("20").unwrap(),
+                method: TaxMethod::Extract,
+                label: "20% VAT".into(),
+            }),
+            discount_base_cap: None,
+        };
+        let quote = orderable::quote(eur, Rounding::PerUnit, &[line], &[]).unwrap();
+        let (opened, _) = SessionState::open("checkout-17".into(), quote.clone()).unwrap();
+        let (paying, _) = transition_session(
+            &opened,
+            SessionEvent::StartPayment {
+                mode: AttemptMode::Immediate,
+                account: "acct_1".into(),
+                quote,
+            },
+        )
+        .unwrap();
+        paying
+    }
+
+    #[test]
+    fn abandoned_cancel_does_not_cancel_an_unknown_attempt() {
+        let paying = paying_session();
+        let (unknown, _) = transition_session(
+            &paying,
+            SessionEvent::Attempt {
+                number: 1,
+                event: AttemptEvent::SendAmbiguous,
+            },
+        )
+        .unwrap();
+        let stale = VerifiedEvidence {
+            amount: unknown.quote.total(),
+            account: "acct_1".into(),
+            reference: "checkout-17-1".into(),
+            provider_tx_id: "pay_1".into(),
+            outcome: ProviderOutcome::Pending,
+        };
+
+        assert_eq!(abandoned_event(&unknown, 1, Some(stale), true, false), None);
+        assert_eq!(abandoned_event(&unknown, 1, None, true, false), None);
+        assert!(matches!(
+            abandoned_event(&paying, 1, None, true, false),
+            Some(SessionEvent::Attempt {
+                number: 1,
+                event: AttemptEvent::VerifiedCancel,
+            })
+        ));
     }
 }
