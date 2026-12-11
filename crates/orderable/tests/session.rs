@@ -153,7 +153,10 @@ fn queued(id: &str) -> SessionEffect {
 
 /// What a paid session owes back per id, and what is due by hand.
 fn ledger(state: &SessionState) -> (Vec<(&str, i64)>, i64) {
-    let SessionStage::Paid { cancellations, due } = &state.stage else {
+    let SessionStage::Paid {
+        cancellations, due, ..
+    } = &state.stage
+    else {
         panic!("expected a paid session");
     };
     let owed = cancellations
@@ -172,6 +175,61 @@ fn ledger(state: &SessionState) -> (Vec<(&str, i64)>, i64) {
         })
         .collect();
     (owed, due.minor())
+}
+
+/// What a paid session left uncollected.
+fn uncollected(state: &SessionState) -> i64 {
+    let SessionStage::Paid { uncollected, .. } = &state.stage else {
+        panic!("expected a paid session");
+    };
+    uncollected.minor()
+}
+
+/// Two tours at `unit` each plus one lunch at 30.00: 100.00 at 35.00.
+fn hundred(unit: i64) -> Quote {
+    quote(
+        eur(),
+        Rounding::PerUnit,
+        &[line("tour", 2, unit), line("lunch", 1, 3_000)],
+        &[],
+    )
+    .unwrap()
+}
+
+/// A session on `hundred(3_500)` authorized for 100.00, of which `amount`
+/// was captured.
+fn partly_captured(amount: i64) -> SessionState {
+    let (state, _) = SessionState::open(ID.into(), hundred(3_500)).unwrap();
+    let (state, _) = step(&state, pay(AttemptMode::Authorize, hundred(3_500)));
+    let authorized = VerifiedEvidence {
+        amount: money(10_000),
+        ..evidence(1, ProviderOutcome::Authorized, "tx_1")
+    };
+    let (state, _) = step(
+        &state,
+        attempt(1, AttemptEvent::VerifiedOutcome(authorized)),
+    );
+    let (state, _) = step(
+        &state,
+        attempt(
+            1,
+            AttemptEvent::AcquireClaim {
+                operation_id: "cap_1".into(),
+                kind: ClaimKind::Capture,
+            },
+        ),
+    );
+    step(
+        &state,
+        attempt(
+            1,
+            AttemptEvent::CaptureSucceeded {
+                operation_id: "cap_1".into(),
+                captured: money(amount),
+            },
+        ),
+    )
+    .0
 }
 
 fn holds(kind: fn(String) -> SessionEffect) -> SessionEffect {
@@ -258,7 +316,8 @@ fn a_free_quote_pays_at_once_and_converts_the_holds() {
         state.stage,
         SessionStage::Paid {
             cancellations: BTreeMap::new(),
-            due: money(0)
+            due: money(0),
+            uncollected: money(0)
         }
     );
     assert_eq!(
@@ -773,40 +832,57 @@ fn a_refund_settles_the_cancellation_and_counts_on_the_paid_attempt() {
 }
 
 #[test]
-fn a_partial_capture_caps_every_cancellation() {
-    let authorized = step(
-        &paying(AttemptMode::Authorize),
-        outcome(1, ProviderOutcome::Authorized),
-    )
-    .0;
-    let claimed = step(
-        &authorized,
-        attempt(
-            1,
-            AttemptEvent::AcquireClaim {
-                operation_id: "cap_1".into(),
-                kind: ClaimKind::Capture,
-            },
-        ),
-    )
-    .0;
-    let (state, effects) = step(
-        &claimed,
-        attempt(
-            1,
-            AttemptEvent::CaptureSucceeded {
-                operation_id: "cap_1".into(),
-                captured: money(6_000),
-            },
-        ),
+fn a_partial_capture_leaves_its_shortfall_uncollected() {
+    let state = partly_captured(8_000);
+    assert_eq!(
+        state.stage,
+        SessionStage::Paid {
+            cancellations: BTreeMap::new(),
+            due: money(0),
+            uncollected: money(2_000)
+        }
     );
-    assert!(matches!(state.stage, SessionStage::Paid { .. }));
-    assert_eq!(effects.last(), Some(&holds(convert)));
+}
 
-    let (state, _) = step(&state, cancel("c1", &[("tour", 1)]));
+#[test]
+fn a_full_payment_leaves_nothing_uncollected() {
+    assert_eq!(uncollected(&paid()), 0);
+    assert_eq!(uncollected(&partly_captured(10_000)), 0);
+    let settle = attempt(
+        1,
+        AttemptEvent::RecordSettlement {
+            amount: money(11_500),
+            reference: "bank_1".into(),
+        },
+    );
+    assert_eq!(
+        uncollected(&step(&paying(AttemptMode::Invoice), settle).0),
+        0
+    );
+}
+
+#[test]
+fn a_cancellation_after_a_partial_capture_refunds_only_what_was_collected() {
+    // 100.00 authorized, 80.00 captured: the 30.00 lunch takes the 20.00
+    // left uncollected and refunds 10.00.
+    let (state, effects) = step(&partly_captured(8_000), cancel("c1", &[("lunch", 1)]));
+    assert_eq!(effects.last(), Some(&queued("c1")));
+    assert_eq!(ledger(&state), (vec![("c1", 1_000)], 0));
+    assert_eq!(uncollected(&state), 0);
+
+    // With nothing left uncollected, a tour refunds in full.
+    let (state, _) = step(&state, cancel("c2", &[("tour", 1)]));
+    assert_eq!(ledger(&state), (vec![("c1", 1_000), ("c2", 3_500)], 0));
+
+    // `captured` still caps the refunds of a state that lost its
+    // uncollected amount.
+    let mut lost = partly_captured(8_000);
+    if let SessionStage::Paid { uncollected, .. } = &mut lost.stage {
+        *uncollected = money(0);
+    }
     refused(
-        &state,
-        cancel("c2", &[("lunch", 1)]),
+        &lost,
+        cancel("c1", &[("tour", 2), ("lunch", 1)]),
         TransitionError::OverSettlement,
     );
 }
@@ -826,7 +902,10 @@ fn a_lower_requote_refunds_the_difference_under_its_id() {
             refund_by_hand: false,
         }
     );
-    let SessionStage::Paid { cancellations, due } = &state.stage else {
+    let SessionStage::Paid {
+        cancellations, due, ..
+    } = &state.stage
+    else {
         panic!("expected a paid session");
     };
     assert_eq!(*due, money(0));
@@ -971,30 +1050,35 @@ fn a_replayed_requote_changes_nothing() {
 }
 
 #[test]
-fn a_requote_never_refunds_more_than_was_captured() {
-    let authorized = step(
-        &paying(AttemptMode::Authorize),
-        outcome(1, ProviderOutcome::Authorized),
-    )
-    .0;
-    let claim = AttemptEvent::AcquireClaim {
-        operation_id: "cap_1".into(),
-        kind: ClaimKind::Capture,
-    };
-    let capture = AttemptEvent::CaptureSucceeded {
-        operation_id: "cap_1".into(),
-        captured: money(1_000),
-    };
-    let (state, _) = step(&step(&authorized, attempt(1, claim)).0, attempt(1, capture));
+fn a_lower_requote_after_a_partial_capture_refunds_nothing_uncollected() {
+    // 100.00 authorized, 80.00 captured, the order now costs 85.00: the
+    // 15.00 comes off the 20.00 left uncollected.
+    let (state, effects) = step(&partly_captured(8_000), requote("q1", hundred(2_750)));
+    assert_eq!(effects, [applied("q1")]);
+    assert_eq!(ledger(&state), (vec![], 0));
+    assert_eq!(uncollected(&state), 500);
 
-    // 10.00 of 115.00 captured: a requote 20.00 lower would refund 20.00.
-    refused(
-        &state,
-        requote("q1", priced(4_000)),
-        TransitionError::OverSettlement,
-    );
-    let (state, _) = step(&state, requote("q1", priced(4_500)));
-    assert_eq!(ledger(&state), (vec![("q1", 1_000)], 0));
+    // 15.00 more takes the last 5.00 and refunds 10.00.
+    let (state, effects) = step(&state, requote("q2", hundred(2_000)));
+    assert_eq!(effects, [applied("q2"), queued("q2")]);
+    assert_eq!(ledger(&state), (vec![("q2", 1_000)], 0));
+    assert_eq!(uncollected(&state), 0);
+}
+
+#[test]
+fn a_higher_requote_leaves_uncollected_alone() {
+    // 100.00 authorized, 80.00 captured, the order now costs 115.00.
+    let (raised, effects) = step(&partly_captured(8_000), requote("q1", hundred(4_250)));
+    assert_eq!(effects, [applied("q1")]);
+    assert_eq!(ledger(&raised), (vec![], 1_500));
+    assert_eq!(uncollected(&raised), 2_000);
+
+    // Down to 90.00: the 25.00 takes the 15.00 due, then 10.00 of the
+    // uncollected 20.00, and refunds nothing.
+    let (state, effects) = step(&raised, requote("q2", hundred(3_000)));
+    assert_eq!(effects, [applied("q2")]);
+    assert_eq!(ledger(&state), (vec![], 0));
+    assert_eq!(uncollected(&state), 1_000);
 }
 
 #[test]
@@ -1230,6 +1314,14 @@ fn a_stored_state_that_breaks_an_invariant_fails_its_next_transition() {
     if let SessionStage::Paid { due, .. } = &mut negative_due.stage {
         *due = money(-1);
     }
+    let mut negative_uncollected = paid.clone();
+    if let SessionStage::Paid { uncollected, .. } = &mut negative_uncollected.stage {
+        *uncollected = money(-1);
+    }
+    let mut uncollected_in_dollars = paid.clone();
+    if let SessionStage::Paid { uncollected, .. } = &mut uncollected_in_dollars.stage {
+        *uncollected = Money::new(0, Currency::new("USD", 2).unwrap());
+    }
 
     for state in [
         wrong_reference,
@@ -1241,6 +1333,8 @@ fn a_stored_state_that_breaks_an_invariant_fails_its_next_transition() {
         two_active,
         requoted_on_another_quote,
         negative_due,
+        negative_uncollected,
+        uncollected_in_dollars,
     ] {
         refused(
             &state,
@@ -1293,6 +1387,10 @@ mod serde {
         assert_eq!(
             json["stage"]["due"],
             serde_json::to_value(money(1_000)).unwrap()
+        );
+        assert_eq!(
+            json["stage"]["uncollected"],
+            serde_json::to_value(money(0)).unwrap()
         );
         let back: SessionState = serde_json::from_value(json).unwrap();
         assert_eq!(back, state);

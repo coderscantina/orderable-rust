@@ -346,13 +346,11 @@ fn attempt_event(state: &SessionState, seed: &Seed) -> SessionEvent {
 }
 
 /// What the run has seen: every quote the customer accepted or a requote
-/// put in force, whether the session holds inventory, and the paid
-/// session's balance when it was first paid. All read from transitions and
-/// effects only.
+/// put in force, and whether the session holds inventory. All read from
+/// transitions and effects only.
 struct Model {
     accepted: Vec<Quote>,
     holding: bool,
-    balance: Option<i64>,
 }
 
 fn obligations(cancellations: &BTreeMap<String, OrderCancellation>) -> i64 {
@@ -508,7 +506,12 @@ fn check(
 
     // Paid on the total of the quote in force, or requoted since; refunds
     // within what was paid.
-    if let SessionStage::Paid { cancellations, due } = &after.stage {
+    if let SessionStage::Paid {
+        cancellations,
+        due,
+        uncollected,
+    } = &after.stage
+    {
         let Some(AttemptState::Paid {
             expected, captured, ..
         }) = after.attempts.last()
@@ -537,34 +540,29 @@ fn check(
         assert_eq!(settled, refunded.minor(), "refund ledgers out of step");
 
         // The books balance: what is left of the quote in force is what
-        // was captured, minus what is owed back, plus what is due by hand.
-        // A partial capture shifts that by what it left uncollected, fixed
-        // when paid; money settled beyond an invoice's amount is owed back
-        // from the start.
-        assert!(!due.is_negative());
-        let balance =
-            after.quote.total().minor() - cancelled(after, cancellations) - captured.minor()
-                + obligations
-                - due.minor();
-        if model.balance.is_none() {
-            let uncollected = (expected.amount.minor() - captured.minor()).max(0);
-            assert_eq!(balance, uncollected, "paid with money unaccounted for");
-        }
+        // was captured, minus what is owed back, plus what is due by hand
+        // and what was left uncollected. Money settled beyond an invoice's
+        // amount is owed back from the start.
+        assert!(!due.is_negative() && !uncollected.is_negative());
         assert_eq!(
-            *model.balance.get_or_insert(balance),
-            balance,
+            after.quote.total().minor() - cancelled(after, cancellations),
+            captured.minor() - obligations + due.minor() + uncollected.minor(),
             "money appeared or vanished"
         );
 
         // Money that was never collected is never refunded: a step that
-        // owes a new refund leaves nothing due by hand.
+        // owes a new refund leaves nothing due by hand and nothing
+        // uncollected.
         if let SessionStage::Paid {
             cancellations: earlier,
             ..
         } = &before.stage
             && obligations > self::obligations(earlier)
         {
-            assert!(due.is_zero(), "refunded while money was due by hand");
+            assert!(
+                due.is_zero() && uncollected.is_zero(),
+                "refunded money that was never collected"
+            );
         }
     } else {
         assert!(
@@ -582,7 +580,7 @@ proptest! {
     #[test]
     fn session_invariants_hold(seeds in prop::collection::vec(seed(), 1..60)) {
         let (mut state, effects) = SessionState::open("s-1".into(), quotes()[0].clone()).unwrap();
-        let mut model = Model { accepted: vec![state.quote.clone()], holding: false, balance: None };
+        let mut model = Model { accepted: vec![state.quote.clone()], holding: false };
         assert_eq!(effects, [SessionEffect::AcquireHolds { session_id: "s-1".into() }]);
         model.holding = true;
 

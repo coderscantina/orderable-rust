@@ -478,9 +478,10 @@ impl Checkout {
     /// `quote`, the price of the whole order as it stands now, without the
     /// lines cancelled earlier.
     ///
-    /// On a paid session a lower total refunds the difference under
-    /// `requote_id`, against the paid attempt's provider or through the
-    /// hooks like a cancellation's refund, and
+    /// On a paid session a lower total takes the difference off `due`,
+    /// then off `uncollected` (`SessionStage::Paid`), and refunds the rest
+    /// under `requote_id`, against the paid attempt's provider or through
+    /// the hooks like a cancellation's refund, and
     /// [`retry_refund`](Self::retry_refund) retries it. With
     /// `refund_by_hand` the refund always goes to the hooks as
     /// `QueueObligationOperations`, `retry_refund` refuses it, and the app

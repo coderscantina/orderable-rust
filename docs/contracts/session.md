@@ -33,7 +33,7 @@ A plain struct, so the fields every stage shares are written once:
 
 - `Quoted { offered: Option<Quote> }`: no attempt is active. `offered` is a server re-quote waiting for the customer to accept it.
 - `Paying`: the last attempt is active (`Pending`, `RequiresAction`, `Unknown` or `Authorized`). An `Authorized` attempt under a `Cancellation` claim means the customer cancelled and the void is on its way.
-- `Paid { cancellations: BTreeMap<String, OrderCancellation>, due: Money }`: the last attempt is `Paid`. `cancellations` holds the cancellations after payment by cancellation id, and the refund of every requote that owes one by requote id. `due` is what the customer owes on top of what was captured after requotes raised the total; the session never collects it, see [requotes](#requotes).
+- `Paid { cancellations: BTreeMap<String, OrderCancellation>, due: Money, uncollected: Money }`: the last attempt is `Paid`. `cancellations` holds the cancellations after payment by cancellation id, and the refund of every requote that owes one by requote id. `due` is what the customer owes on top of what was captured after requotes raised the total; the session never collects it, see [requotes](#requotes). `uncollected` is what the merchant did not collect of the paid attempt's `expected.amount`: the shortfall of a partial capture, set when the session gets paid. Nobody owes it and it is never shown as owed; that is `due`. See [decision 0013](../decisions/0013-uncollected-money-after-a-partial-capture.md).
 - `Expired`: terminal, ended by `Expire`.
 - `Cancelled`: terminal, the customer cancelled the checkout before paying, or cancelled an authorization that was then voided or refunded.
 
@@ -94,9 +94,9 @@ A failed or cancelled attempt keeps the holds, so the customer can retry without
 | --- | --- | --- | --- | --- |
 | `Quoted { offered: None }` | `StartPayment { mode, account, quote }` | `diff(state.quote, quote)` is not empty | `Quoted { offered: Some(quote) }`, `revision + 1` | `[RequestQuoteAcceptance { revision: revision + 1 }]` |
 | `Quoted { offered: None }` | `StartPayment { mode, account, quote }` | `diff` is empty, `AttemptState::start(mode, expected)` accepts, the attempt is not `Paid` | `Paying`, attempt `n = attempts.len() + 1` appended | `[ExtendHolds]` then each start effect as `Attempt { n, .. }` |
-| `Quoted { offered: None }` | `StartPayment { mode: Free, account, quote }` | `diff` is empty, `quote.total()` is zero | `Paid { cancellations: {} }`, attempt `n` appended | `[Attempt { n, FinalizeOrder }, ConvertHolds]` |
+| `Quoted { offered: None }` | `StartPayment { mode: Free, account, quote }` | `diff` is empty, `quote.total()` is zero | `Paid { cancellations: {}, due: 0, uncollected: 0 }`, attempt `n` appended | `[Attempt { n, FinalizeOrder }, ConvertHolds]` |
 | `Quoted { offered: Some(q) }` | `AcceptQuote { revision }` | `revision == state.revision` | `Quoted { offered: None }`, `quote = q` | `[AcquireHolds]` |
-| `Paying` | `Attempt { number, event }` | `number` is the last attempt, the event passes the [forwarding rules](#forwarding-rules), the attempt ends `Paid` (including `FoundCaptured` under a `Void` or `Expiry` claim) | `Paid { cancellations: {} }` | attempt effects as `Attempt { number, .. }`, then `ConvertHolds` |
+| `Paying` | `Attempt { number, event }` | `number` is the last attempt, the event passes the [forwarding rules](#forwarding-rules), the attempt ends `Paid` (including `FoundCaptured` under a `Void` or `Expiry` claim) | `Paid { cancellations: {}, due: 0, uncollected: max(0, expected.amount - captured) }` | attempt effects as `Attempt { number, .. }`, then `ConvertHolds` |
 | `Paying` | `Attempt { number, event }` | as above, the attempt was under a `Cancellation` claim and ends `Cancelled` (`VoidSucceeded` or `FoundCaptured`) | `Cancelled` | attempt effects, then `Attempt { number, UnwindProvisionalOrder }`, then `ReleaseHolds` |
 | `Paying` | `Attempt { number, event }` | as above, the attempt ends `Failed` or `Cancelled` with no `Cancellation` claim | `Quoted { offered: None }` | attempt effects |
 | `Paying` | `Attempt { number, event }` | as above, the attempt stays active | `Paying` | attempt effects |
@@ -104,13 +104,13 @@ A failed or cancelled attempt keeps the holds, so the customer can retry without
 | `Quoted` | `Expire` | none | `Expired` | `[ReleaseHolds]` |
 | `Quoted` | `Cancel` | none | `Cancelled` | `[ReleaseHolds]` |
 | `Paying` | `Cancel` | the last attempt `n` is `Authorized` with no claim | `Paying`, attempt `n` under `AttemptClaim { operation_id: "{id}-{n}-cancel", kind: Cancellation }` | `[StartCancellationVoid { number: n, operation_id, provider_tx_id }]` |
-| `Paid` | `CancelLines { cancellation_id, lines }` | non-empty `cancellation_id` new to `cancellations` and `requotes`, non-empty `lines`, `allocate_refund` accepts, `refund = gross - min(due, gross)`, every `obligations_total` plus `refund` is at most the paid attempt's `captured` | `Paid` with `cancellations[cancellation_id] = { lines, revision, state }`, `state` from `Recorded { obligations_total: refund }` + `Apply`, and `due - min(due, gross)` | the `Apply` effects as `Cancellation { cancellation_id, .. }` |
+| `Paid` | `CancelLines { cancellation_id, lines }` | non-empty `cancellation_id` new to `cancellations` and `requotes`, non-empty `lines`, `allocate_refund` accepts, `gross` comes off `due`, then off `uncollected` ([offsetting](#offsetting)), `refund` is the rest, every `obligations_total` plus `refund` is at most the paid attempt's `captured` | `Paid` with `cancellations[cancellation_id] = { lines, revision, state }`, `state` from `Recorded { obligations_total: refund }` + `Apply`, and the offset `due` and `uncollected` | the `Apply` effects as `Cancellation { cancellation_id, .. }` |
 | `Paid` | `CancelLines { cancellation_id, lines }` | `cancellation_id` known with the same `lines` | unchanged (replay) | `[]` |
 | `Paid` | `RefundSucceeded { cancellation_id, operation_id, amount }` | `cancellation_id` known, `operation_id` known to both the paid attempt's `refunds` and the cancellation's `settled_obligations` or to neither, `RecordRefund` on the attempt and `ObligationSucceeded` on the cancellation both accept | `Paid` with both updated | the cancellation's effects as `Cancellation { cancellation_id, .. }` |
-| `Paid` | `Requote { requote_id, quote }` | non-empty `requote_id` new to `requotes` and `cancellations`, `quote` in the session's currency, `change = quote.total() - kept >= 0` ([requotes](#requotes)) | `Paid` with `quote`, `revision + 1`, `requotes[requote_id] = { revision + 1, quote.total() }`, `due + change` | `[ApplyRequote { requote_id }]` |
-| `Paid` | `Requote { requote_id, quote }` | as above with `change < 0`, `refund = -change - min(due, -change)`, every `obligations_total` plus `refund` is at most the paid attempt's `captured` | as above with `due - min(due, -change)` and, when `refund > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }`, `state` from `Recorded { obligations_total: refund }` + `Apply` | `[ApplyRequote { requote_id }]`, then `Cancellation { requote_id, QueueObligationOperations }` when `refund > 0` |
+| `Paid` | `Requote { requote_id, quote }` | non-empty `requote_id` new to `requotes` and `cancellations`, `quote` in the session's currency, `change = quote.total() - kept >= 0` ([requotes](#requotes)) | `Paid` with `quote`, `revision + 1`, `requotes[requote_id] = { revision + 1, quote.total() }`, `due + change`, `uncollected` unchanged | `[ApplyRequote { requote_id }]` |
+| `Paid` | `Requote { requote_id, quote }` | as above with `change < 0`, `-change` comes off `due`, then off `uncollected` ([offsetting](#offsetting)), `refund` is the rest, every `obligations_total` plus `refund` is at most the paid attempt's `captured` | as above with the offset `due` and `uncollected` and, when `refund > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }`, `state` from `Recorded { obligations_total: refund }` + `Apply` | `[ApplyRequote { requote_id }]`, then `Cancellation { requote_id, QueueObligationOperations }` when `refund > 0` |
 | `Paying` | `Requote { requote_id, quote }` | the last attempt `n` is `Pending(Invoice)`, non-empty `requote_id` new to `requotes`, `quote` in the session's currency, `RepriceInvoice { amount: quote.total() }` accepts, the attempt stays `Pending` | `Paying` with `quote`, `revision + 1`, `requotes[requote_id]`, attempt `n` expecting `quote.total()` | `[AcquireHolds, ApplyRequote { requote_id }]` |
-| `Paying` | `Requote { requote_id, quote }` | as above, the settlements already cover `quote.total()` and the attempt ends `Paid` | `Paid { due: 0 }` with `quote`, `revision + 1`, `requotes[requote_id]` and, when `excess = settled() - quote.total() > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }` owing `excess` | `[AcquireHolds, ApplyRequote { requote_id }, Attempt { n, MarkOrderPaid }, ConvertHolds]`, then `Cancellation { requote_id, QueueObligationOperations }` when `excess > 0` |
+| `Paying` | `Requote { requote_id, quote }` | as above, the settlements already cover `quote.total()` and the attempt ends `Paid` | `Paid { due: 0, uncollected: 0 }` with `quote`, `revision + 1`, `requotes[requote_id]` and, when `excess = settled() - quote.total() > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }` owing `excess` | `[AcquireHolds, ApplyRequote { requote_id }, Attempt { n, MarkOrderPaid }, ConvertHolds]`, then `Cancellation { requote_id, QueueObligationOperations }` when `excess > 0` |
 | `Paying`, `Paid` | `Requote { requote_id, quote, refund_by_hand }` | `requote_id` known to `requotes` with the same quote and `refund_by_hand` | unchanged (replay) | `[]` |
 
 Any other `(stage, event)` pair returns `InvalidTransition`. Errors from the composed machines pass through unchanged, for example `EvidenceMismatch` from an attempt or `OverSettlement` from a refund.
@@ -124,10 +124,10 @@ Readings of the table:
 - A failed or cancelled attempt returns the session to `Quoted`, and the next `StartPayment` re-checks the quote and starts attempt `n + 1`.
 - Attempt events go to any attempt by number, in every stage, so a verified late payment on an earlier failed attempt, or after `Expire`, still emits its compensation. Only the last attempt can be active, and only it moves the stage.
 - A paid session never expires. `Expire` is refused while an attempt is active, whatever its state: money may be moving in `Pending` and `RequiresAction` as well as in `Unknown` and `Authorized`, and an invoice in `Pending` waits for settlements. The consumer first settles the attempt (verified outcome, `VerifiedCancel` after a provider lookup, a void of an authorization) and then expires the session. `Cancel` is refused the same way, except on an `Authorized` attempt with no claim.
-- `CancelLines` records and applies the cancellation in one step. Its preconditions hold by construction: the paid attempt has no capture in flight and no authorization to void. A zero refund, such as a free order or a gross that `due` covers, settles at once with `[ApplyOrderCancellation]`.
+- `CancelLines` records and applies the cancellation in one step. Its preconditions hold by construction: the paid attempt has no capture in flight and no authorization to void. A zero refund, such as a free order or a gross that `due` and `uncollected` cover, settles at once with `[ApplyOrderCancellation]`.
 - `allocate_refund` reads the history from the `lines` of every cancellation made against the quote in force, those whose `revision` is the session's. Cancellations made before a requote are part of the new quote already and are no history against it. `OverRefund` from it returns `OverSettlement`; every other pricing error returns `InvalidTransition`.
-- While money is `due`, a cancellation takes its gross off `due` first and refunds only the rest, see [requotes](#requotes). With nothing due, which is always the case before the first requote, the refund is the gross.
-- After a partial capture (`CaptureSucceeded` below `expected.amount`), `captured` caps every cancellation and requote refund, so a refund the capture never collected returns `OverSettlement`.
+- A cancellation takes its gross off `due` first, then off `uncollected`, and refunds only the rest, see [offsetting](#offsetting). With nothing due and nothing uncollected, the case after a full payment and before the first requote that raised the total, the refund is the gross.
+- A partial capture (`CaptureSucceeded` below `expected.amount`) leaves the shortfall in `uncollected`, so no cancellation or requote refunds money the capture never collected. `captured` still caps every cancellation and requote refund: one that would pass it returns `OverSettlement`.
 - `RefundSucceeded` keeps the paid attempt's `refunds` and the cancellations' `settled_obligations` in step. A refund id counted on the attempt but not on this cancellation, for example one reused from another cancellation, returns `InvalidTransition`.
 
 ### Requotes
@@ -144,14 +144,22 @@ change = quote.total() - kept
 The gross of the cancelled lines is one `allocate_refund` plan over the summed quantities of the current revision's cancellations, which equals the sum of their plans.
 
 - `change > 0`: the customer owes more. `due` grows by `change`. The session records it and collects nothing; the consumer collects it by hand.
-- `change < 0`: the customer gets `-change` back. It comes off `due` first, since that money was never collected, and only the rest becomes a refund. The refund is a cancellation without lines under the requote id, so `RefundSucceeded` settles it and the consumer routes and retries it like any cancellation refund.
+- `change < 0`: the customer gets `-change` back. It comes off `due`, then off `uncollected`, since neither was ever collected, and only the rest becomes a refund ([offsetting](#offsetting)). The refund is a cancellation without lines under the requote id, so `RefundSucceeded` settles it and the consumer routes and retries it like any cancellation refund.
 - `change == 0`: only the quote changes.
 
-`CancelLines` treats `due` the same way: the cancelled gross comes off `due` first and the rest is refunded. Example: 100.00 paid, a requote to 150.00 leaves 50.00 due. A requote back to 100.00 clears the due amount and refunds nothing. Cancelling lines worth 30.00 instead leaves 20.00 due and refunds nothing; cancelling lines worth 70.00 clears the due amount and refunds 20.00.
+A raise adds to `due` only and leaves `uncollected` as it is.
+
+#### Offsetting
+
+A cancellation's gross and a lower requote's `-change` come off two pools before anything is refunded: `due` first, then `uncollected`. Each pool gives what it holds up to what is left, and the rest is the refund. A step that owes a new refund therefore leaves both pools at zero.
+
+Example with `due`: 100.00 paid, a requote to 150.00 leaves 50.00 due. A requote back to 100.00 clears the due amount and refunds nothing. Cancelling lines worth 30.00 instead leaves 20.00 due and refunds nothing; cancelling lines worth 70.00 clears the due amount and refunds 20.00.
+
+Example with `uncollected`: 100.00 authorized, 80.00 captured, so `uncollected` is 20.00. Cancelling lines worth 30.00 leaves `uncollected` at 0 and refunds 10.00. A requote 15.00 lower instead leaves `uncollected` at 5.00 and refunds nothing. A requote 15.00 higher leaves 15.00 due and `uncollected` at 20.00; a requote 25.00 lower after it clears the due amount, leaves `uncollected` at 10.00 and refunds nothing.
 
 `due` is all the session knows about money collected by hand: how much more the order costs than what the session captured and still keeps. The session does not record whether the consumer collected it. A consumer that did compares what it collected with `due` and collects or returns the difference by hand; a provider refund never covers it.
 
-The paid attempt keeps `expected` and `captured` as they were paid. Refunds already made stay counted, and every `obligations_total` together stays within `captured`, so a requote whose refund would pass it returns `OverSettlement`. That needs a partial capture: after a full capture the refund of a requote always fits.
+The paid attempt keeps `expected` and `captured` as they were paid. Refunds already made stay counted, and every `obligations_total` together stays within `captured`, so a requote whose refund would pass it returns `OverSettlement`. With `uncollected` taking a partial capture's shortfall, the books of invariant 8 keep every refund within `captured`, so this guard only stops a stored state whose pools were tampered with.
 
 A requote is accepted while refunds of earlier cancellations or requotes are unsettled. Their obligations stay as they are, and the new requote adds to them or to `due`.
 
@@ -204,7 +212,7 @@ Every transition first checks the stored state and returns `InvalidTransition` w
 - Every attempt but the last is `Failed` or `Cancelled`.
 - `Quoted`, `Expired`, `Cancelled`: the last attempt, if any, is `Failed` or `Cancelled`.
 - `Paying`: the last attempt is active and its `expected.amount` equals `quote.total()`.
-- `Paid`: the last attempt is `Paid`. When a requote put the session's current revision in force, `quote.total()` equals that requote's recorded `total`; otherwise it equals the attempt's `expected.amount`. `due` is in the quote's currency and not negative.
+- `Paid`: the last attempt is `Paid`. When a requote put the session's current revision in force, `quote.total()` equals that requote's recorded `total`; otherwise it equals the attempt's `expected.amount`. `due` and `uncollected` are in the quote's currency and not negative.
 
 Guard order: stored state, then stage, then the event's own guards, then the composed machine's guards.
 
@@ -217,8 +225,8 @@ Guard order: stored state, then stage, then the event's own guards, then the com
 5. Attempt `n`'s evidence never transitions attempt `m != n`, since their references differ.
 6. A refused transition changes nothing and emits no effects.
 7. A `Cancellation` claim is taken only by `Cancel`, under the operation id `{id}-{n}-cancel`. Once taken, the session stays `Paying` or ends `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds`; it never returns to `Quoted` or reaches `Paid`.
-8. The books of a paid session balance: `quote.total()` minus the gross of the lines cancelled against it equals `captured` minus every `obligations_total` plus `due`, plus what a partial capture left uncollected when the session was paid. Cancellations and requotes never change that last amount.
-9. Money that was never collected is never refunded: `due` is never negative, and a cancellation or requote that owes a new refund leaves `due` at zero.
+8. The books of a paid session balance exactly: `quote.total()` minus the gross of the lines cancelled against it equals `captured` minus every `obligations_total` plus `due` plus `uncollected`.
+9. Money that was never collected is never refunded: neither `due` nor `uncollected` is ever negative, and a cancellation or requote that owes a new refund leaves both at zero.
 10. A replayed `Requote` changes nothing and emits no effects.
 
 ## Serialization
@@ -227,7 +235,7 @@ With `feature = "serde"`, every session type derives `Serialize` and `Deserializ
 
 - `SessionState`, `RequoteRecord` and `OrderCancellation` are plain structs with their field names: `{"id":"checkout-17","quote":{"schema_version":1,...},"revision":1,"attempts":[...],"requotes":{},"stage":{"type":"quoted","offered":null}}`. Every key is required, including `requotes` and `OrderCancellation.revision`.
 - `requotes` is a JSON object from requote id to record, sorted by id: `{"change-1":{"revision":2,"total":{"minor":10500,"currency":{"code":"EUR","exponent":2}},"refund_by_hand":false}}`.
-- `Paid` carries `due` as `Money`, required: `{"type":"paid","cancellations":{"change-1":{"lines":{},"revision":2,"state":{"type":"applied",...}}},"due":{"minor":0,"currency":{"code":"EUR","exponent":2}}}`.
+- `Paid` carries `due` and `uncollected` as `Money`, both required: `{"type":"paid","cancellations":{"change-1":{"lines":{},"revision":2,"state":{"type":"applied",...}}},"due":{"minor":0,"currency":{"code":"EUR","exponent":2}},"uncollected":{"minor":0,"currency":{"code":"EUR","exponent":2}}}`.
 - `SessionStage`, `SessionEvent` and `SessionEffect` are internally tagged by a snake_case `"type"` key, including unit variants: `{"type":"paying"}`, `{"type":"expire"}`.
 - Wrapped lifecycle values keep their own shapes under a named key: `{"type":"attempt","number":1,"event":{"type":"send_ambiguous"}}`, `{"type":"attempt","number":1,"effect":{"type":"start_provider_operation"}}`, `{"type":"cancellation","cancellation_id":"c1","effect":"apply_order_cancellation"}`. `StartCancellationVoid` is flat: `{"type":"start_cancellation_void","number":1,"operation_id":"checkout-17-1-cancel","provider_tx_id":"tx_1"}`. So are the requote event and effect: `{"type":"requote","requote_id":"change-1","quote":{"schema_version":1,...},"refund_by_hand":false}` and `{"type":"apply_requote","requote_id":"change-1"}`.
 - `Quoted.offered` serializes as `null` when empty and its key is required on deserialize. Line maps (`CancelLines.lines`, `OrderCancellation.lines`) are JSON objects from line key to quantity, sorted by key.

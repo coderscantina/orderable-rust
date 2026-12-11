@@ -804,7 +804,10 @@ pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Appli
         )
         .await
         .unwrap();
-    let SessionStage::Paid { cancellations, due } = state.stage else {
+    let SessionStage::Paid {
+        cancellations, due, ..
+    } = state.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(due.is_zero());

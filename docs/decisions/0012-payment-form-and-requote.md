@@ -46,7 +46,7 @@ Ticketing, orderable's first consumer, moves its checkout and payments onto `ord
 - New required fields: `StartRequest.payment_token`, `SessionState.requotes`, `Paid.due`, `OrderCancellation.revision`. Stored sessions from before don't load; nothing is deployed yet.
 - The provider contract now says a start moves no money unless it carries a token, and a token start never pays twice.
 - Hooks handle `ApplyRequote`, and `Cancellation` effects whose id is a requote id.
-- After a partial capture, a lowering requote or `CancelLines` still refunds the full difference, as `CancelLines` did before. Ticketing never authorizes, so this waits for a consumer that does.
+- After a partial capture, a lowering requote or `CancelLines` refunded the full difference, as `CancelLines` did before. [Decision 0013](0013-uncollected-money-after-a-partial-capture.md) fixed it: `Paid.uncollected` takes the capture's shortfall, and neither refunds it.
 - The tokenizer path has not run against mPAY24's test system: the `CreatePaymentToken` answer shape, `manualClearing` inside the token payment and the expired-token answer rest on ticketing's code and the SOAP reference.
 
 ## Affected contracts

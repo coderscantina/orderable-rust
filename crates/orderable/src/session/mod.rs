@@ -154,8 +154,15 @@ pub enum SessionStage {
         /// What the customer owes on top of what was captured, after
         /// requotes raised the total. The session never collects it: the
         /// consumer does, by hand. Later cancellations and lower requotes
-        /// take their money off it before they refund anything.
+        /// take their money off it, then off `uncollected`, before they
+        /// refund anything.
         due: Money,
+        /// What the merchant did not collect of the paid attempt's expected
+        /// amount, set when the session got paid: the shortfall of a partial
+        /// capture, zero otherwise. Nobody owes it and the session never
+        /// refunds it; cancellations and lower requotes take their money
+        /// off it after `due`.
+        uncollected: Money,
     },
     /// The consumer expired the session. Terminal.
     Expired,
@@ -257,10 +264,11 @@ pub enum SessionEvent {
     /// as it stands now, without the lines cancelled earlier. Accepted on a
     /// paid session and on a pending invoice.
     ///
-    /// On a paid session a lower price refunds the difference like a
-    /// cancellation under `requote_id`, and a higher one adds to
-    /// [`SessionStage::Paid::due`]. On a pending invoice the new total is
-    /// what the invoice is due for.
+    /// On a paid session a lower price takes the difference off
+    /// [`SessionStage::Paid::due`], then off
+    /// [`SessionStage::Paid::uncollected`], and refunds the rest like a
+    /// cancellation under `requote_id`. A higher one adds to `due`. On a
+    /// pending invoice the new total is what the invoice is due for.
     ///
     /// ```
     /// use orderable::lifecycle::{AttemptEvent, AttemptMode, CancellationEffect, ProviderOutcome, VerifiedEvidence};
@@ -527,7 +535,11 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
             },
         ) => requote_invoice(state, requote_id, quote, refund_by_hand),
         (
-            S::Paid { cancellations, due },
+            S::Paid {
+                cancellations,
+                due,
+                uncollected,
+            },
             E::Requote {
                 requote_id,
                 quote,
@@ -536,20 +548,34 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
         ) => requote_paid(
             state,
             cancellations,
-            *due,
+            (*due, *uncollected),
             requote_id,
             quote,
             refund_by_hand,
         ),
         (
-            S::Paid { cancellations, due },
+            S::Paid {
+                cancellations,
+                due,
+                uncollected,
+            },
             E::CancelLines {
                 cancellation_id,
                 lines,
             },
-        ) => cancel_lines(state, cancellations, *due, cancellation_id, lines),
+        ) => cancel_lines(
+            state,
+            cancellations,
+            (*due, *uncollected),
+            cancellation_id,
+            lines,
+        ),
         (
-            S::Paid { cancellations, due },
+            S::Paid {
+                cancellations,
+                due,
+                uncollected,
+            },
             E::RefundSucceeded {
                 cancellation_id,
                 operation_id,
@@ -558,7 +584,7 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
         ) => refund(
             state,
             cancellations,
-            *due,
+            (*due, *uncollected),
             cancellation_id,
             operation_id,
             amount,
@@ -650,15 +676,18 @@ fn check(state: &SessionState) -> Result<(), TransitionError> {
         }),
         // A requote after payment leaves the attempt's amount as it was
         // paid, so the quote answers to the requote's record instead.
-        SessionStage::Paid { due, .. } => last.is_some_and(|attempt| {
+        SessionStage::Paid {
+            due, uncollected, ..
+        } => last.is_some_and(|attempt| {
             let requoted = state
                 .requotes
                 .values()
                 .find(|requote| requote.revision == state.revision);
             phase(attempt) == Phase::Paid
                 && requoted.map_or(expected(attempt).amount, |requote| requote.total) == total
-                && due.currency() == total.currency()
-                && !due.is_negative()
+                && [due, uncollected]
+                    .iter()
+                    .all(|pool| pool.currency() == total.currency() && !pool.is_negative())
         }),
     };
     if state.id.is_empty() || state.revision == 0 || !references || !earlier_ended || !stage {
@@ -702,7 +731,6 @@ fn start_payment(
     let paid = phase(&attempt) == Phase::Paid;
 
     let mut next = state.clone();
-    next.attempts.push(attempt);
     let mut effects = Vec::with_capacity(attempt_effects.len() + 1);
     if !paid {
         effects.push(SessionEffect::ExtendHolds {
@@ -715,22 +743,33 @@ fn start_payment(
             .map(|effect| SessionEffect::Attempt { number, effect }),
     );
     if paid {
-        next.stage = paid_stage(state.quote.total().currency());
+        next.stage = paid_stage(&attempt)?;
         effects.push(SessionEffect::ConvertHolds {
             session_id: state.id.clone(),
         });
     } else {
         next.stage = SessionStage::Paying;
     }
+    next.attempts.push(attempt);
     Ok((next, effects))
 }
 
-/// A session that just got paid: nothing cancelled, nothing due.
-fn paid_stage(currency: Currency) -> SessionStage {
-    SessionStage::Paid {
+/// A session that `attempt` just paid: nothing cancelled, nothing due, and
+/// what a partial capture left of the expected amount uncollected.
+fn paid_stage(attempt: &AttemptState) -> Result<SessionStage, TransitionError> {
+    let AttemptState::Paid {
+        expected, captured, ..
+    } = attempt
+    else {
+        return Err(TransitionError::InvalidTransition);
+    };
+    let currency = expected.amount.currency();
+    let shortfall = i128::from(expected.amount.minor()) - i128::from(captured.minor());
+    Ok(SessionStage::Paid {
         cancellations: BTreeMap::new(),
         due: Money::new(0, currency),
-    }
+        uncollected: money(shortfall.max(0), currency)?,
+    })
 }
 
 fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition {
@@ -762,7 +801,7 @@ fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition
         match phase(&attempt) {
             Phase::Active => {}
             Phase::Paid => {
-                next.stage = paid_stage(state.quote.total().currency());
+                next.stage = paid_stage(&attempt)?;
                 effects.push(SessionEffect::ConvertHolds {
                     session_id: state.id.clone(),
                 });
@@ -876,15 +915,21 @@ fn money(minor: i128, currency: Currency) -> Result<Money, TransitionError> {
 }
 
 /// Takes `owed`, money the customer gets back, off what is due by hand
-/// first. Returns the new due and the rest, which is the refund to make:
-/// money that was never collected is never refunded.
-fn offset_due(due: Money, owed: Money) -> (Money, Money) {
+/// first and off what was left uncollected next. Returns the new
+/// `(due, uncollected)` and the rest, which is the refund to make: money
+/// that was never collected is never refunded.
+fn offset_due((due, uncollected): (Money, Money), owed: Money) -> ((Money, Money), Money) {
     let currency = owed.currency();
-    let covered = due.minor().min(owed.minor()).max(0);
-    (
-        Money::new(due.minor() - covered, currency),
-        Money::new(owed.minor() - covered, currency),
-    )
+    let take = |pool: Money, owed: Money| {
+        let covered = pool.minor().min(owed.minor()).max(0);
+        (
+            Money::new(pool.minor() - covered, currency),
+            Money::new(owed.minor() - covered, currency),
+        )
+    };
+    let (due, rest) = take(due, owed);
+    let (uncollected, refund) = take(uncollected, rest);
+    ((due, uncollected), refund)
 }
 
 /// Refuses a new refund of `amount` that would push the session's refund
@@ -925,7 +970,7 @@ fn owe(amount: Money) -> Result<(CancellationState, Vec<CancellationEffect>), Tr
 fn cancel_lines(
     state: &SessionState,
     cancellations: &BTreeMap<String, OrderCancellation>,
-    due: Money,
+    pools: (Money, Money),
     cancellation_id: String,
     lines: BTreeMap<String, u32>,
 ) -> Transition {
@@ -951,7 +996,7 @@ fn cancel_lines(
         Error::OverRefund => TransitionError::OverSettlement,
         _ => TransitionError::InvalidTransition,
     })?;
-    let (due, refund) = offset_due(due, plan.gross());
+    let ((due, uncollected), refund) = offset_due(pools, plan.gross());
     within_captured(state, cancellations, refund)?;
 
     let (cancellation, cancellation_effects) = owe(refund)?;
@@ -972,7 +1017,11 @@ fn cancel_lines(
         },
     );
     let next = SessionState {
-        stage: SessionStage::Paid { cancellations, due },
+        stage: SessionStage::Paid {
+            cancellations,
+            due,
+            uncollected,
+        },
         ..state.clone()
     };
     Ok((next, effects))
@@ -1072,7 +1121,7 @@ fn owe_requote_refund(
 fn requote_paid(
     state: &SessionState,
     cancellations: &BTreeMap<String, OrderCancellation>,
-    due: Money,
+    (due, uncollected): (Money, Money),
     requote_id: String,
     quote: Quote,
     refund_by_hand: bool,
@@ -1106,11 +1155,11 @@ fn requote_paid(
     let currency = quote.total().currency();
     let kept = i128::from(state.quote.total().minor()) - i128::from(cancelled.minor());
     let change = i128::from(quote.total().minor()) - kept;
-    let (due, refund) = if change >= 0 {
+    let ((due, uncollected), refund) = if change >= 0 {
         let due = money(i128::from(due.minor()) + change, currency)?;
-        (due, Money::new(0, currency))
+        ((due, uncollected), Money::new(0, currency))
     } else {
-        offset_due(due, money(-change, currency)?)
+        offset_due((due, uncollected), money(-change, currency)?)
     };
     within_captured(state, cancellations, refund)?;
 
@@ -1126,7 +1175,11 @@ fn requote_paid(
         refund,
     )?;
     let mut next = requoted(state, requote_id, quote, revision, refund_by_hand);
-    next.stage = SessionStage::Paid { cancellations, due };
+    next.stage = SessionStage::Paid {
+        cancellations,
+        due,
+        uncollected,
+    };
     Ok((next, effects))
 }
 
@@ -1181,9 +1234,11 @@ fn requote_invoice(
             revision,
             excess,
         )?;
+        // The settlements cover the new total, so nothing is uncollected.
         stage = SessionStage::Paid {
             cancellations,
             due: Money::new(0, total.currency()),
+            uncollected: Money::new(0, total.currency()),
         };
     }
     let mut next = requoted(state, requote_id, quote, revision, refund_by_hand);
@@ -1197,7 +1252,7 @@ fn requote_invoice(
 fn refund(
     state: &SessionState,
     cancellations: &BTreeMap<String, OrderCancellation>,
-    due: Money,
+    (due, uncollected): (Money, Money),
     cancellation_id: String,
     operation_id: String,
     amount: Money,
@@ -1256,6 +1311,10 @@ fn refund(
     if let Some(last) = next.attempts.last_mut() {
         *last = attempt;
     }
-    next.stage = SessionStage::Paid { cancellations, due };
+    next.stage = SessionStage::Paid {
+        cancellations,
+        due,
+        uncollected,
+    };
     Ok((next, effects))
 }
