@@ -431,7 +431,8 @@ impl<C: HttpClient> Provider for Mpay24<C> {
             let valid = matches!(
                 request.mode,
                 AttemptMode::Immediate | AttemptMode::Authorize
-            ) && is_text(tid, TID_MAX)
+            ) && request.expected.account == self.config.merchant_id
+                && is_text(tid, TID_MAX)
                 && is_url(&request.return_url)
                 && is_url(&request.cancel_url);
             if !valid {

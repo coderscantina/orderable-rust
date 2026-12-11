@@ -215,6 +215,19 @@ async fn invalid_starts_send_nothing() {
 }
 
 #[tokio::test]
+async fn start_refuses_a_mismatched_account_without_sending() {
+    let mut wrong_account = start_request(AttemptMode::Immediate);
+    wrong_account.expected.account = "99999".into();
+
+    let fake = Fake::default();
+    assert_eq!(
+        adapter(&fake).start(&wrong_account).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
 async fn refusals_and_credentials_map_to_errors() {
     let cases = [
         (
