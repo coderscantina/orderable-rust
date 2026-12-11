@@ -4,7 +4,7 @@ Updated 2026-12-11. Read by agents at the start of a thread; rewrite it before h
 
 ## Branches
 
-`main` is the branch of record, pushed to https://github.com/coderscantina/orderable-rust. Milestones 01 to 14 are complete and decisions 0001 to 0013 adopted. All six crates (`orderable`, `orderable-provider`, `orderable-stripe`, `orderable-paypal`, `orderable-mpay24`, `orderable-laravel`) are published on crates.io as 0.1.0 from `4658a02`, tagged `v0.1.0` ([milestone 14 evidence](evidence/m14-finish-and-release.md)). GitHub Actions runs the check set, MSRV 1.99 and the MySQL suite on MySQL 8.4 and MariaDB 11 on every push. No other branches or worktrees.
+`main` is the branch of record, pushed to https://github.com/coderscantina/orderable-rust. Milestones 01 to 14 are complete and decisions 0001 to 0014 adopted. All six crates (`orderable`, `orderable-provider`, `orderable-stripe`, `orderable-paypal`, `orderable-mpay24`, `orderable-laravel`) are published on crates.io as 0.1.0 from `4658a02`, tagged `v0.1.0` ([milestone 14 evidence](evidence/m14-finish-and-release.md)). `orderable-laravel` 0.1.1 (webhook confirm and `cancel_attempt`, [decision 0014](decisions/0014-webhook-confirm-and-cancel-attempt.md)) is published from `9d040b7`, tagged `orderable-laravel-v0.1.1`. GitHub Actions runs the check set, MSRV 1.99 and the MySQL suite on MySQL 8.4 and MariaDB 11 on every push. No other branches or worktrees.
 
 Mike lets agents merge checked work into `main` without asking. Pushing, tagging and publishing still need his go.
 
@@ -26,6 +26,6 @@ None.
 
 ## Next
 
-1. Ticketing switches from its file:// pin to crates.io 0.1.0 (its thread was told). Fixes it finds become 0.1.1.
+1. Ticketing pins `orderable-laravel = "=0.1.1"` (its thread was told). Further fixes it finds become the next patch release.
 2. Run mPAY24 live once credentials arrive.
 3. Follow-ups: `docs/development-workflow.md` still shows pre-workspace check commands and `src/` paths; PostgreSQL has no suite; the session proptest rarely reaches a cancellation after a partial capture that leaves money uncollected.
