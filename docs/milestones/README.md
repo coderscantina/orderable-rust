@@ -19,7 +19,7 @@ Mark a milestone complete only after its acceptance criteria pass and an evidenc
 | 11 | [Mpay24 adapter](11-mpay24-adapter.md) | 08 | Provider engineer | Complete ([evidence](../evidence/m11-mpay24-adapter.md)) |
 | 12 | [Laravel Rust adapter](12-laravel-rust-adapter.md) | 07 to 11 | Laravel engineer | Complete ([evidence](../evidence/m12-laravel-rust-adapter.md)) |
 | 13 | [Joint publish gate](13-joint-publish-gate.md) | 07 to 12 | Release integrator | Gate passed, open items before publish ([evidence](../evidence/m13-joint-publish-gate.md)) |
-| 14 | [Finish and release](14-finish-and-release.md) | 13, [decision 0012](../decisions/0012-payment-form-and-requote.md) | Session engineer, Laravel engineer, release integrator | Ready to pick up. Steps 1 to 5 run without Mike; step 6 (crates.io) waits for ticketing's staging rehearsal and his go |
+| 14 | [Finish and release](14-finish-and-release.md) | 13, [decision 0012](../decisions/0012-payment-form-and-requote.md) | Session engineer, Laravel engineer, release integrator | Complete, 0.1.0 published from `4658a02` ([evidence](../evidence/m14-finish-and-release.md)) |
 
 Milestone 01 starts first. Once 01 lands, milestones 02 (pricing engine) and 04 (lifecycle state machines) run in parallel in separate worktrees. Once 02 lands, milestone 03 runs (still parallel with 04 if 04 is in progress). Milestone 05 is the integrated `0.1.0` publish gate.
 

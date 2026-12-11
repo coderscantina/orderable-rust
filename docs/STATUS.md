@@ -4,7 +4,7 @@ Updated 2026-12-11. Read by agents at the start of a thread; rewrite it before h
 
 ## Branches
 
-`main` is the branch of record and holds milestones 01 to 13: the pure core with the checkout session, the provider trait, the Stripe, PayPal and mPAY24 adapters, and the Laravel Rust adapter ([decision 0008](decisions/0008-headless-checkout-workspace.md), [decision 0009](decisions/0009-lifecycle-replay-and-claim-fixes.md)). Hardening rounds and two Gemini reviews are merged ([decision 0010](decisions/0010-final-hardening-round.md), [decision 0011](decisions/0011-captured-void-and-failed-void-recheck.md)). [Decision 0012](decisions/0012-payment-form-and-requote.md) is merged at `d5b6aff` for ticketing's decision 0019: `Provider::payment_form` with mPAY24's tokenizer and `Checkout::payment_form`, and the `Requote` session event with `Checkout::requote`. All checks pass on rustc 1.100 (553 tests) and the tests pass on 1.99.1. No other branches or worktrees. The remote `origin` points at https://github.com/coderscantina/orderable-rust, nothing pushed yet, and every manifest carries `repository`.
+`main` is the branch of record, pushed to https://github.com/coderscantina/orderable-rust. Milestones 01 to 14 are complete and decisions 0001 to 0013 adopted. All six crates (`orderable`, `orderable-provider`, `orderable-stripe`, `orderable-paypal`, `orderable-mpay24`, `orderable-laravel`) are published on crates.io as 0.1.0 from `4658a02`, tagged `v0.1.0` ([milestone 14 evidence](evidence/m14-finish-and-release.md)). GitHub Actions runs the check set, MSRV 1.99 and the MySQL suite on MySQL 8.4 and MariaDB 11 on every push. No other branches or worktrees.
 
 Mike lets agents merge checked work into `main` without asking. Pushing, tagging and publishing still need his go.
 
@@ -22,11 +22,10 @@ None.
 
 ## Waiting on Mike
 
-- mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path.
-- Go for the crates.io publish and the `v0.1.0` tag, after ticketing's staging rehearsal (milestone 14 step 6). The push itself is pre-approved for milestone 14.
+- mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path of decision 0012.
 
 ## Next
 
-1. [Milestone 14](milestones/14-finish-and-release.md), ready to pick up with the next-milestone workflow: partial-capture fix (decision 0013), GitHub Actions CI, MySQL and MariaDB rerun, full checks, push `main` (pre-approved) and tell ticketing's thread, then the gated crates.io runbook.
-2. Run mPAY24 live once credentials arrive. Stripe and PayPal passed their full live runs on 2026-12-11. Blocks nothing.
-3. Follow-ups: `docs/development-workflow.md` still shows pre-workspace check commands and `src/` paths; PostgreSQL has no suite.
+1. Ticketing switches from its file:// pin to crates.io 0.1.0 (its thread was told). Fixes it finds become 0.1.1.
+2. Run mPAY24 live once credentials arrive.
+3. Follow-ups: `docs/development-workflow.md` still shows pre-workspace check commands and `src/` paths; PostgreSQL has no suite; the session proptest rarely reaches a cancellation after a partial capture that leaves money uncollected.

@@ -15,7 +15,6 @@ Read [docs/README.md](docs/README.md) and follow its reading order. The [technic
 - Every public item has a doc comment with a compiling example. Every new public item is a semver decision; write a decision record when a change adds public API, wire format or dependencies the contracts don't already describe.
 - Scope changes, new dependencies and crates.io publishes go to Mike. Routine choices inside the contracts are yours.
 - A subagent in its own worktree commits its checked task to its task branch. Everything else waits until Mike asks for a commit.
-- Milestone 14's push of `main` to `origin` is pre-approved once its steps 1 to 4 are green. Tags and crates.io publishes still need Mike's go.
 - Hand back with the [completion report](docs/development-workflow.md#completion-report).
 
 ## Checks
