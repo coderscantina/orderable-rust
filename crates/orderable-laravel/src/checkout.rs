@@ -77,6 +77,23 @@ pub(crate) fn refused(error: TransitionError) -> laravel::Error {
     laravel::Error::new(409, error)
 }
 
+/// Reports an error an operator must see. `laravel::report` skips every
+/// status below 500, so a refusal (`409`) or a missing row (`404`) that
+/// ends up here is reported as a `500` with the same message. A lost
+/// version check stays silent: the next pass or the provider's resend
+/// retries it.
+#[track_caller]
+pub(crate) fn report(error: laravel::Error) {
+    if error.downcast_ref::<CheckoutError>() == Some(&CheckoutError::VersionConflict) {
+        return;
+    }
+    if error.status().is_server_error() {
+        laravel::report(error);
+    } else {
+        laravel::report(laravel::Error::msg(format!("{error:#}")));
+    }
+}
+
 /// A provider that answered with an error, as a `502`.
 #[track_caller]
 pub(crate) fn provider_failed(error: ProviderError) -> laravel::Error {
@@ -326,7 +343,7 @@ impl Checkout {
             });
         }
         if let Err(error) = self.run_effects(session_id).await {
-            laravel::report(error);
+            report(error);
             self.dispatch(session_id).await;
         }
         let payment = self
@@ -925,7 +942,7 @@ impl Checkout {
             session_id: session_id.to_owned(),
         };
         if let Err(error) = job.dispatch().await {
-            laravel::report(error);
+            report(error);
         }
     }
 

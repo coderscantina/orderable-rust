@@ -170,8 +170,15 @@ Items 4 to 8 of [decision 0010](../decisions/0010-final-hardening-round.md).
 - A claimed void that fails (on the send or in reconciliation) first looks the payment up while the attempt still holds that claim. `Cancelled` evidence sends `VoidSucceeded` under the claim, `Paid` evidence `FoundCaptured` under a `Cancellation` or `Expiry` claim; both check reference, account and currency through `same_payment`, which the expiry path's capture check now shares. Anything else stays `ClaimedOperationFailed`, and a failed cancellation void is reported. The operation row keeps `Failed`. `resolve_operation` doesn't look up, since the operator already did.
 - Scenarios `a_cancellation_void_that_finds_a_capture_refunds_it` (void fails, the provider reports the payment captured: one compensation refund, the session `Cancelled` with one `UnwindProvisionalOrder` and one `ReleaseHolds`) and `an_old_authorization_the_provider_released_expires` (the expiry void fails on an authorization the provider reports cancelled: the session ends `Expired` and the second pass sends no second void).
 
+### Reports reach the reporters
+
+- `laravel::report` skips every status below 500, so the refusals this crate reported (a refused follow-up, refused webhook or return evidence, refused steps of the jobs) never reached a reporter. A crate `report` helper now reports a `4xx` as a `500` with the same message and keeps lost version checks silent, since a pass or resend retries them. Every report site uses it except the expiry job's `Expire` step, whose refusals are routine. The contract's new [reporting](../contracts/laravel.md#reporting) section lists which is which.
+- `customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence` now asserts the mismatch is reported once; it failed before the helper.
+
 ### Checks run
 
 rustc 1.100.0 (no 1.99 toolchain here for the MSRV), `CARGO_TARGET_DIR=$HOME/.cache/orderable-r2-target`, `TMPDIR=$HOME/.cache/orderable-r2-tmp`, workspace-wide: `cargo fmt --check`, both clippy runs with `-D warnings`, `cargo test` with no default and all features (505 passed; laravel: 6 unit, 22 SQLite, 21 MySQL ignored, 32 doc), `cargo doc` with `-D warnings`, and `cargo tree` listing only `orderable`: all pass.
+
+After item 6, the void lookup and the reporting fix, the same checks on rustc 1.100.0 with the default target dir: fmt, both clippy runs, `cargo test` with no default and all features (518 passed each; laravel: 26 SQLite, 25 MySQL ignored), `cargo doc` with `-D warnings`, and `cargo tree`: all pass.
 
 Not verified: the MySQL suite against 0.3's new `mysql_async` driver (no `DATABASE_URL` here; decision 0010 makes it a publish gate), PostgreSQL (no suite), and the new conflict scenario on MySQL, which has no way to drop a write silently.

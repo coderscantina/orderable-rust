@@ -922,6 +922,8 @@ pub async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_e
         .await
         .assert_redirect_to("/checkout/checkout-bad");
     assert_eq!(fake.confirms.load(Ordering::SeqCst), 0);
+    let reports = app.resolve::<Reports>().await;
+    assert_eq!(reports.mention("evidence does not match"), 1);
 
     // A fresh Pending redirect attempt that returns RequiresAction confirms on return.
     *fake.lookup_amount.lock().unwrap() = None;

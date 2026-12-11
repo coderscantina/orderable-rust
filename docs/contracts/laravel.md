@@ -276,6 +276,27 @@ Errors are reported per item and do not stop the job.
 
 A payment that arrives after its attempt was cancelled reaches the webhook, whose lookup finds `Paid` or `Authorized` on a `Cancelled` attempt and sends `VerifiedLatePayment`; the compensation refunds or voids it once.
 
+## Reporting
+
+`laravel::report` passes only `5xx` errors to the app's reporters. Background work and routes that answer a provider have no caller to return an error to, so whatever an operator must see goes through one crate helper that reports a `4xx` as a `500` with the same message.
+
+Reported:
+
+- provider errors from sends, lookups, webhook verification and confirms (`502`), and refusals the provider gave without acting (`InvalidRequest`, `Unauthorized`),
+- a session that refused an operation's follow-up, and an operation answered after it left `Sending`,
+- refused evidence from a webhook, the return route or the reconcile refresh (`EvidenceMismatch`, say),
+- `Unknown` operations only `resolve_operation` can settle, every pass,
+- a failed cancellation void, which keeps the session paying with its holds,
+- a lookup that reports a capture or cancellation of another payment,
+- failures of the outbox runner, the reconcile and expiry steps, and job dispatch.
+
+Silent:
+
+- refusals `Checkout` returns to the app's own call (`409`, `404`, `422`): the app decides,
+- `VersionConflict` after three tries in a job or route: the next pass or the provider's resend retries it, and a webhook answers `503`,
+- `Expire` refused by a session still paying in the expiry job's last step: the steps that own that session report what needs attention, and the job only touches it,
+- `InvalidWebhook` (answered `400`) and webhooks for payments no attempt knows (answered `200`).
+
 ## `Checkout`
 
 All methods return `laravel::Result`. Transition refusals are `409` errors wrapping `TransitionError`, an unknown session is a `404` wrapping `CheckoutError::SessionNotFound`.

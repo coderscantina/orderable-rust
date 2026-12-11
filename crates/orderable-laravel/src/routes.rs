@@ -8,7 +8,7 @@ use orderable::lifecycle::TransitionError;
 use orderable_provider::{ProviderError, Webhook};
 
 use crate::Checkout;
-use crate::checkout::{CheckoutError, encode, provider_failed};
+use crate::checkout::{CheckoutError, encode, provider_failed, report};
 
 /// Return route requests each client address may make a minute. Every one
 /// looks a payment up with its provider, so the limit keeps anyone who knows
@@ -75,7 +75,7 @@ pub async fn webhook(
         Ok(None) => return Ok(ok()),
         Err(ProviderError::InvalidWebhook) => return Ok("Invalid webhook".with_status(400)),
         Err(error) => {
-            laravel::report(provider_failed(error));
+            report(provider_failed(error));
             return Ok(retry_later());
         }
     };
@@ -85,7 +85,7 @@ pub async fn webhook(
     {
         Ok(()) => Ok(ok()),
         Err(error) if error.downcast_ref::<ProviderError>().is_some() => {
-            laravel::report(error);
+            report(error);
             Ok(retry_later())
         }
         Err(error)
@@ -94,7 +94,7 @@ pub async fn webhook(
             Ok(retry_later())
         }
         Err(error) if error.downcast_ref::<TransitionError>().is_some() => {
-            laravel::report(error);
+            report(error);
             Ok(ok())
         }
         Err(error) => Err(error),
@@ -130,7 +130,7 @@ pub async fn customer_return(
         if error.downcast_ref::<CheckoutError>() == Some(&CheckoutError::SessionNotFound) {
             return Err(error);
         }
-        laravel::report(error);
+        report(error);
     }
     let target = checkout
         .config

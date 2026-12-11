@@ -17,7 +17,7 @@ use orderable_provider::{
 
 use crate::checkout::{
     Checkout, CheckoutError, attempt, attempt_number, confirming, evidence_event, provider_failed,
-    refused, resolve_operations,
+    refused, report, resolve_operations,
 };
 use crate::hooks::AppEffect;
 use crate::store::{self, NewOperation, OperationRequest, OperationRow};
@@ -253,7 +253,7 @@ impl Checkout {
                 if let Some(effect_id) = effect_id {
                     db::transaction(async |tx| store::claim_effect(tx, effect_id).await).await?;
                 }
-                laravel::report(provider_failed(error));
+                report(provider_failed(error));
                 return Ok(0);
             }
         };
@@ -265,7 +265,7 @@ impl Checkout {
                 store::claim_effect(tx, effect_id).await?;
             }
             if current.state()? != from {
-                laravel::report(laravel::Error::msg(format!(
+                report(laravel::Error::msg(format!(
                     "operation {} answered after it left {}",
                     row.id,
                     store::state_name(from)
@@ -315,7 +315,7 @@ impl Checkout {
             }
             Err(error) if error.downcast_ref::<TransitionError>().is_some() => {
                 savepoint.rollback().await?;
-                laravel::report(error.context(format!(
+                report(error.context(format!(
                     "operation {} settled, but its session refused the follow-up",
                     row.id
                 )));
@@ -434,10 +434,10 @@ impl Checkout {
         .await?;
         for session_id in paying {
             if let Err(error) = self.refresh_last(&session_id, false).await {
-                laravel::report(error);
+                report(error);
             }
             if let Err(error) = store::touch_session(&session_id).await {
-                laravel::report(error);
+                report(error);
             }
         }
 
@@ -450,7 +450,7 @@ impl Checkout {
         .select_as::<OperationRow>()
         .await?;
         for row in unsettled {
-            laravel::report(unresolved(&row, "no lookup has settled it"));
+            report(unresolved(&row, "no lookup has settled it"));
         }
 
         let quiet = laravel::now().checked_sub(1.minute())?;
@@ -463,7 +463,7 @@ impl Checkout {
         .await?;
         for session_id in waiting {
             if let Err(error) = self.run_effects(&session_id).await {
-                laravel::report(error);
+                report(error);
             }
         }
         Ok(())
@@ -536,7 +536,7 @@ impl Checkout {
             if state != OperationState::Unknown {
                 store::touch_operation(&row.id).await?;
             } else if store::unchanged_since(&row.id, cutoff).await? {
-                laravel::report(unresolved(row, "the provider has no record of it"));
+                report(unresolved(row, "the provider has no record of it"));
             }
             return Ok(0);
         };
@@ -582,7 +582,7 @@ impl Checkout {
                     Ok(Some(found)) => found,
                     Ok(None) => AttemptEvent::ClaimedOperationFailed { operation_id },
                     Err(error) => {
-                        laravel::report(error.context(format!(
+                        report(error.context(format!(
                             "void {} failed and the payment lookup after it too",
                             row.id
                         )));
@@ -644,7 +644,7 @@ impl Checkout {
             _ => None,
         };
         if event.is_none() && claim.kind == ClaimKind::Cancellation {
-            laravel::report(laravel::Error::msg(format!(
+            report(laravel::Error::msg(format!(
                 "the void of cancelled checkout session {session_id} failed; \
                  it stays paying with its holds until Checkout::retry_cancel voids it"
             )));
@@ -656,7 +656,7 @@ impl Checkout {
         match recorded {
             Ok(0) => {}
             Ok(_) => self.dispatch(session_id).await,
-            Err(error) => laravel::report(error),
+            Err(error) => report(error),
         }
     }
 
@@ -675,7 +675,7 @@ impl Checkout {
         .await?;
         for session_id in authorized {
             if let Err(error) = self.expire_authorization(&session_id).await {
-                laravel::report(error.context(format!(
+                report(error.context(format!(
                     "checkout session {session_id} could not expire its authorization"
                 )));
             }
@@ -695,7 +695,7 @@ impl Checkout {
                 Ok(true) => {}
                 Ok(false) => still_paying.push(session_id),
                 Err(error) => {
-                    laravel::report(error.context(format!(
+                    report(error.context(format!(
                         "checkout session {session_id} could not end its abandoned attempt"
                     )));
                     still_paying.push(session_id);
@@ -712,11 +712,15 @@ impl Checkout {
         .await?;
         for session_id in quoted.into_iter().chain(still_paying) {
             if let Err(error) = self.apply(&session_id, SessionEvent::Expire).await {
+                // Routine: a session still paying refuses `Expire`, and the
+                // steps that own it (reconciliation, the authorization
+                // expiry) report what needs attention. `laravel::report`
+                // drops the `409` and keeps database failures.
                 laravel::report(
                     error.context(format!("checkout session {session_id} did not expire")),
                 );
                 if let Err(touch) = store::touch_session(&session_id).await {
-                    laravel::report(touch);
+                    report(touch);
                 }
             }
         }
@@ -1055,7 +1059,7 @@ fn refusal(row: &OperationRow, error: &ProviderError, event: OperationEvent) -> 
     match error {
         ProviderError::Declined { .. } => {}
         ProviderError::InvalidRequest | ProviderError::Unauthorized => {
-            laravel::report(provider_failed(error.clone()));
+            report(provider_failed(error.clone()));
         }
         _ => return None,
     }
