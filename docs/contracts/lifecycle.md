@@ -24,7 +24,7 @@ Capture routing: a capture confirmation goes through the capture `Operation` and
 
 ## Idempotency keys
 
-`RecordSettlement`, `RecordRefund`, `ObligationSucceeded` and `CancelInvoice` carry an id: `RecordSettlement.reference`, `RecordRefund.operation_id`, `ObligationSucceeded.operation_id` and `CancelInvoice.refund_id`. The state keeps every counted id with its amount in a `BTreeMap<String, Money>` (`Pending.settlements`, `Paid.refunds`, `Applied.settled_obligations`), and the totals are derived by summing that map (`AttemptState::settled()`, `AttemptState::refunded()`, `CancellationState::obligations_settled()`), so there is one source of truth.
+`RecordSettlement`, `RecordRefund`, `ObligationSucceeded` and `CancelInvoice` carry an id: `RecordSettlement.reference`, `RecordRefund.operation_id`, `ObligationSucceeded.operation_id` and `CancelInvoice.refund_id`. The state keeps every counted id with its amount in a `BTreeMap<String, Money>` (`settlements` on `Pending` and `Paid`, `Paid.refunds`, `settled_obligations` on `Applied` and `Settled`), and the totals are derived by summing that map (`AttemptState::settled()`, `AttemptState::refunded()`, `CancellationState::obligations_settled()`), so there is one source of truth.
 
 - An empty id returns `InvalidTransition`.
 - An id already in the map with the same amount (minor units and currency) is a replay: the state is returned unchanged with no effects.
@@ -33,7 +33,7 @@ Capture routing: a capture confirmation goes through the capture `Operation` and
 
 Sums run in `i128`. Every stored entry must be positive and in the state's currency, otherwise the transition returns `InvalidTransition` (a sum that does not fit `i64` returns `OverSettlement`), so a corrupt stored map fails its next transition instead of producing a wrong one. The accessors return `None` for such a map.
 
-A replay only dies in the state that recorded it. The settlement that pays an invoice in full and the obligation that settles a cancellation leave states without the map, so their replays return `InvalidTransition`. Nothing is counted twice either way; the consumer treats that error on a known id as already applied.
+The terminal states keep their maps, so the final replay is a no-op too: `Paid` keeps the invoice `settlements` it was paid with, and `Settled` keeps `settled_obligations`. On those states a known id with the same amount returns the state unchanged with no effects; another amount, an unknown id or an empty id returns `InvalidTransition`. `Cancelled` keeps no map, so a settlement replayed after `CancelInvoice` cancelled the invoice in full returns `InvalidTransition`.
 
 ## Errors
 
@@ -68,7 +68,7 @@ Models one payment attempt for an order or checkout.
 - `RequiresAction { mode, expected }`
 - `Unknown { mode, expected }`
 - `Authorized { expected, provider_tx_id: String, claim: Option<AttemptClaim> }` (`AttemptClaim` holds `{ operation_id, kind: ClaimKind }` where `ClaimKind` is `Capture | Void | Cancellation | Expiry`)
-- `Paid { mode, expected, captured: Money, refunds: BTreeMap<String, Money>, provider_tx_id: Option<String> }` (`refunds` maps each `RecordRefund.operation_id` or `CancelInvoice.refund_id` to its amount, `refunded()` is their sum; `provider_tx_id` is `None` for `Free` and `Invoice`, otherwise the transaction that paid or was captured)
+- `Paid { mode, expected, captured: Money, settlements: BTreeMap<String, Money>, refunds: BTreeMap<String, Money>, provider_tx_id: Option<String> }` (`settlements` carries the invoice settlements over from `Pending`, empty for other modes, `settled()` is their sum; `refunds` maps each `RecordRefund.operation_id` or `CancelInvoice.refund_id` to its amount, `refunded()` is their sum; `provider_tx_id` is `None` for `Free` and `Invoice`, otherwise the transaction that paid or was captured)
 - `Failed { mode, expected }`
 - `Cancelled { mode, expected }`
 
@@ -83,12 +83,13 @@ Models one payment attempt for an order or checkout.
 | --- | --- | --- | --- | --- |
 | `Pending(Invoice)` | `RecordSettlement { amount, reference }` | `reference` already in `settlements` with the same amount | unchanged (replay) | `[]` |
 | `Pending(Invoice)` | `RecordSettlement { amount, reference }` | new `reference`, `amount > 0`, same currency, `settled() + amount < expected.amount` | `Pending(Invoice)` with `settlements[reference] = amount` | `[]` |
-| `Pending(Invoice)` | `RecordSettlement { amount, reference }` | new `reference`, `amount > 0`, same currency, `settled() + amount == expected.amount` | `Paid { captured: expected.amount, refunds: {}, provider_tx_id: None }` | `[MarkOrderPaid]` |
+| `Pending(Invoice)` | `RecordSettlement { amount, reference }` | new `reference`, `amount > 0`, same currency, `settled() + amount == expected.amount` | `Paid { captured: expected.amount, settlements, refunds: {}, provider_tx_id: None }` (`settlements` including this one) | `[MarkOrderPaid]` |
 | `Pending(Invoice)` | `RecordSettlement { amount, reference }` | new `reference`, `settled() + amount > expected.amount` | error `OverSettlement` | none |
 | `Pending(Invoice)` | `CancelInvoice { new_amount_due, refund_id }` | `new_amount_due == 0` | `Cancelled` | if `settled() > 0`: `[RecordManualRefund { amount: settled(), refund_id }]` else `[]` |
-| `Pending(Invoice)` | `CancelInvoice { new_amount_due, refund_id }` | `0 < new_amount_due < expected.amount`, `settled() >= new_amount_due` | `Paid { expected.amount: new_amount_due, captured: settled(), refunds: {refund_id: settled() - new_amount_due} (empty when equal), provider_tx_id: None }` | `[MarkOrderPaid]`, plus `[RecordManualRefund { amount: settled() - new_amount_due, refund_id }]` when `settled() > new_amount_due` |
+| `Pending(Invoice)` | `CancelInvoice { new_amount_due, refund_id }` | `0 < new_amount_due < expected.amount`, `settled() >= new_amount_due` | `Paid { expected.amount: new_amount_due, captured: settled(), settlements, refunds: {refund_id: settled() - new_amount_due} (empty when equal), provider_tx_id: None }` | `[MarkOrderPaid]`, plus `[RecordManualRefund { amount: settled() - new_amount_due, refund_id }]` when `settled() > new_amount_due` |
 | `Pending(Invoice)` | `CancelInvoice { new_amount_due, refund_id }` | `0 < new_amount_due < expected.amount`, `settled() < new_amount_due` | `Pending(Invoice)` with `expected.amount = new_amount_due`, `settlements` unchanged | `[]` |
-| `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedOutcome(evidence)` | evidence matches `expected`; `Authorized` only allowed for `Authorize` mode | maps `evidence.outcome` to `Pending`, `RequiresAction`, `Authorized { provider_tx_id, claim: None }`, `Paid { captured: expected.amount, refunds: {}, provider_tx_id: Some(..) }`, `Failed`, `Cancelled` | on `Paid`: `[FinalizeOrder]`; on `Authorized`: `[CreateProvisionalOrder]`; on `Failed`/`Cancelled`: `[ReleaseAttempt]` |
+| `Paid(Invoice)` | `RecordSettlement { amount, reference }` | `reference` already in `settlements` with the same amount | unchanged (replay) | `[]` |
+| `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedOutcome(evidence)` | evidence matches `expected`; `Authorized` only allowed for `Authorize` mode | maps `evidence.outcome` to `Pending`, `RequiresAction`, `Authorized { provider_tx_id, claim: None }`, `Paid { captured: expected.amount, settlements: {}, refunds: {}, provider_tx_id: Some(..) }`, `Failed`, `Cancelled` | on `Paid`: `[FinalizeOrder]`; on `Authorized`: `[CreateProvisionalOrder]`; on `Failed`/`Cancelled`: `[ReleaseAttempt]` |
 | `Pending`, `RequiresAction`, `Unknown` (provider modes) | `VerifiedOutcomeWithoutResources(evidence)` | evidence matches `expected`, outcome is `Paid` or `Authorized` (holds expired and could not be reacquired) | `Cancelled` | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
 | `RequiresAction` | `ConfirmApproval { reference }` | `reference == expected.reference` | `Pending { settlements: {} }` | `[StartConfirmOperation]` |
 | `Pending`, `RequiresAction` (provider modes) | `SendAmbiguous` | none | `Unknown` | `[ScheduleReconciliation]` |
@@ -97,9 +98,9 @@ Models one payment attempt for an order or checkout.
 | `Authorized`, `Paid` | `VerifiedOutcome(evidence)` | evidence matches `expected`, outcome `Paid` or `Authorized`, `evidence.provider_tx_id` differs from the state's `provider_tx_id` | unchanged (second charge) | on `Paid`: `[StartCompensationRefund { amount, provider_tx_id }]`; on `Authorized`: `[StartCompensationVoid { provider_tx_id }]` |
 | `Paid` | `VerifiedOutcome(evidence)` | evidence matches `expected`, outcome `Paid` or `Authorized`, `Some(evidence.provider_tx_id) == provider_tx_id` | unchanged (duplicate or out-of-order delivery) | `[]` |
 | `Authorized { claim: None }` | `AcquireClaim { operation_id, kind }` | none | `Authorized { claim: Some(...) }` | `[]` |
-| `Authorized { claim: Some(c) }` | `CaptureSucceeded { operation_id, captured }` | `c.operation_id == operation_id`, `c.kind == Capture`, `0 < captured <= expected.amount` | `Paid { captured, refunds: {}, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
+| `Authorized { claim: Some(c) }` | `CaptureSucceeded { operation_id, captured }` | `c.operation_id == operation_id`, `c.kind == Capture`, `0 < captured <= expected.amount` | `Paid { captured, settlements: {}, refunds: {}, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
 | `Authorized { claim: Some(c) }` | `VoidSucceeded { operation_id }` | `c.operation_id == operation_id`, `c.kind` in `{Void, Cancellation, Expiry}` | `Cancelled` | `[UnwindProvisionalOrder]`, or `[]` when `c.kind == Cancellation` (the cancellation already applied the order change) |
-| `Authorized { claim: Some(c) }` | `FoundCaptured { captured }` | `c.kind == Expiry`, `0 < captured <= expected.amount` | `Paid { captured, refunds: {}, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
+| `Authorized { claim: Some(c) }` | `FoundCaptured { captured }` | `c.kind == Expiry`, `0 < captured <= expected.amount` | `Paid { captured, settlements: {}, refunds: {}, provider_tx_id: Some(provider_tx_id) }` | `[FinalizeOrder]` |
 | `Authorized { claim: Some(c) }` | `FoundCaptured { captured }` | `c.kind == Cancellation`, `0 < captured <= expected.amount` | `Cancelled { mode: Authorize }` | `[StartCompensationRefund { amount: captured, provider_tx_id }]` |
 | `Authorized { claim: Some(c) }` | `ClaimedOperationFailed { operation_id }` | `c.operation_id == operation_id` | `Authorized { claim: None }` if `c.kind != Cancellation`, else keep claim (cancellation claim is never released, retry void under same claim) | `[]` |
 | `Paid` | `RecordRefund { amount, operation_id }` | `operation_id` already in `refunds` with the same amount | unchanged (replay) | `[]` |
@@ -158,15 +159,16 @@ Models the financial side of a full or partial order cancellation. The consumer 
 
 - `Recorded { obligations_total: Money }` (plan recorded, not yet applied)
 - `Applied { obligations_total: Money, settled_obligations: BTreeMap<String, Money> }` (business cancellation applied; each succeeded void or refund keyed by its `operation_id`, `obligations_settled()` is their sum)
-- `Settled { obligations_total: Money }` (terminal; every financial obligation succeeded)
+- `Settled { obligations_total: Money, settled_obligations: BTreeMap<String, Money> }` (terminal; every financial obligation succeeded; `settled_obligations` carried over from `Applied`, empty when the total was zero)
 
 ### Transition table
 
 | From | Event | Guard | To | Effects |
 | --- | --- | --- | --- | --- |
-| `Recorded` | `Apply` | `obligations_total >= 0` | `Settled` if `obligations_total == 0`, else `Applied { settled_obligations: {} }` | `[ApplyOrderCancellation]`, plus `[QueueObligationOperations]` when `obligations_total > 0` |
+| `Recorded` | `Apply` | `obligations_total >= 0` | `Settled { settled_obligations: {} }` if `obligations_total == 0`, else `Applied { settled_obligations: {} }` | `[ApplyOrderCancellation]`, plus `[QueueObligationOperations]` when `obligations_total > 0` |
 | `Applied` | `ObligationSucceeded { amount, operation_id }` | `operation_id` already in `settled_obligations` with the same amount | unchanged (replay) | `[]` |
-| `Applied` | `ObligationSucceeded { amount, operation_id }` | new `operation_id`, `amount > 0`, same currency, `obligations_settled() + amount <= obligations_total` | `Settled` if `obligations_settled() + amount == obligations_total`, else `Applied` with `settled_obligations[operation_id] = amount` | if `Settled`: `[MarkCancellationSettled]` else `[]` |
+| `Applied` | `ObligationSucceeded { amount, operation_id }` | new `operation_id`, `amount > 0`, same currency, `obligations_settled() + amount <= obligations_total` | `Settled` with `settled_obligations[operation_id] = amount` if `obligations_settled() + amount == obligations_total`, else `Applied` with `settled_obligations[operation_id] = amount` | if `Settled`: `[MarkCancellationSettled]` else `[]` |
+| `Settled` | `ObligationSucceeded { amount, operation_id }` | `operation_id` already in `settled_obligations` with the same amount | unchanged (replay) | `[]` |
 
 Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
 
@@ -193,5 +195,5 @@ Tag shape:
 - `AttemptState`, `AttemptEvent`, `AttemptEffect`, `OperationEvent`, `CancellationState` and `CancellationEvent` are internally tagged by a snake_case `"type"` key, including their unit variants: `{"type":"dispatch"}`, `{"type":"finalize_order"}`, `{"type":"paid","mode":"immediate",...}`. Events that wrap `VerifiedEvidence` put its fields next to the tag: `{"type":"verified_outcome","amount":{...},"account":"...","reference":"...","provider_tx_id":"...","outcome":"paid"}`.
 - `ExpectedPayment`, `VerifiedEvidence` and `AttemptClaim` are plain structs with their field names. `Money` keeps the pricing shape `{"minor":10000,"currency":{"code":"EUR","exponent":2}}`.
 - `Option` fields on states (`Authorized.claim`, `Paid.provider_tx_id`) serialize as `null` when empty, and their keys are required on deserialize, so a row that lost the key fails to load instead of reading as `None`.
-- Id maps (`settlements`, `refunds`, `settled_obligations`) serialize as JSON objects from id to `Money`, sorted by id, and their keys are required too: `{"type":"applied","obligations_total":{"minor":10000,"currency":{"code":"EUR","exponent":2}},"settled_obligations":{"op_1":{"minor":2000,"currency":{"code":"EUR","exponent":2}}}}`.
+- Id maps (`settlements`, `refunds`, `settled_obligations`) serialize as JSON objects from id to `Money`, sorted by id, and their keys are required too, also on `Paid` and `Settled`: `{"type":"settled","obligations_total":{"minor":2000,"currency":{"code":"EUR","exponent":2}},"settled_obligations":{"op_1":{"minor":2000,"currency":{"code":"EUR","exponent":2}}}}`.
 - Unlike the quote types, lifecycle types do not reject unknown fields. Deserialization does no cross-field validation: lifecycle states are plain enums, and every transition checks the guards it relies on, so a stored state that breaks an invariant fails its next transition instead of producing a wrong one. No floats appear anywhere in serialized output.

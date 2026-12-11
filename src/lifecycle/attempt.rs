@@ -19,7 +19,7 @@
 
 use super::{
     ExpectedPayment, Keyed, ProviderOutcome, TransitionError, VerifiedEvidence, add_within, record,
-    sum,
+    replayed, sum,
 };
 use crate::Money;
 
@@ -167,6 +167,9 @@ pub enum AttemptState {
         expected: ExpectedPayment,
         /// Amount collected.
         captured: Money,
+        /// Invoice settlements by reference, carried over from `Pending` so a
+        /// replayed settlement stays a no-op. Empty for other modes.
+        settlements: Keyed,
         /// Refunds by operation or refund id. Their sum,
         /// [`AttemptState::refunded`], never exceeds `captured`.
         refunds: Keyed,
@@ -367,6 +370,7 @@ impl AttemptState {
                 Self::Paid {
                     mode,
                     captured: expected.amount,
+                    settlements: Keyed::new(),
                     refunds: Keyed::new(),
                     provider_tx_id: None,
                     expected,
@@ -393,8 +397,8 @@ impl AttemptState {
         }
     }
 
-    /// Invoice settlements so far, the sum of `Pending.settlements`. `None`
-    /// outside `Pending` or when a stored entry is not positive, is in
+    /// Invoice settlements so far, the sum of `settlements` on `Pending` or
+    /// `Paid`. `None` in other states or when a stored entry is not positive, is in
     /// another currency, or the sum does not fit `i64`.
     ///
     /// ```
@@ -424,6 +428,11 @@ impl AttemptState {
                 expected,
                 settlements,
                 ..
+            }
+            | Self::Paid {
+                expected,
+                settlements,
+                ..
             } => sum(settlements, expected.amount.currency()).ok(),
             _ => None,
         }
@@ -446,6 +455,7 @@ impl AttemptState {
     ///         reference: "order-17".into(),
     ///     },
     ///     captured: Money::new(4_900, eur),
+    ///     settlements: Default::default(),
     ///     refunds: Default::default(),
     ///     provider_tx_id: Some("tx_1".into()),
     /// };
@@ -490,8 +500,8 @@ impl AttemptState {
 ///
 /// Settlements, refunds and the manual refund of `CancelInvoice` are keyed by
 /// id. Replaying an id with the same amount returns the state unchanged with
-/// no effects; with another amount it returns
-/// [`TransitionError::InvalidTransition`].
+/// no effects, also after the settlement that paid the invoice in full; with
+/// another amount it returns [`TransitionError::InvalidTransition`].
 ///
 /// ```
 /// use orderable::lifecycle::{
@@ -559,6 +569,7 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
                         mode: *mode,
                         expected: expected.clone(),
                         captured: expected.amount,
+                        settlements,
                         refunds: Keyed::new(),
                         provider_tx_id: None,
                     },
@@ -654,6 +665,18 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
             } else {
                 Err(InvalidTransition)
             }
+        }
+        (
+            S::Paid {
+                mode: AttemptMode::Invoice,
+                expected,
+                settlements,
+                ..
+            },
+            E::RecordSettlement { amount, reference },
+        ) => {
+            replayed(settlements, &reference, amount, expected.amount.currency())?;
+            Ok((state.clone(), vec![]))
         }
         (S::Paid { provider_tx_id, .. }, E::VerifiedOutcome(evidence)) => {
             let duplicate = provider_tx_id.as_deref() == Some(evidence.provider_tx_id.as_str())
@@ -782,6 +805,7 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
                 mode,
                 expected,
                 captured,
+                settlements,
                 refunds,
                 provider_tx_id,
             },
@@ -795,6 +819,7 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
                     mode: *mode,
                     expected: expected.clone(),
                     captured: *captured,
+                    settlements: settlements.clone(),
                     refunds,
                     provider_tx_id: provider_tx_id.clone(),
                 },
@@ -848,6 +873,7 @@ fn provider_outcome(
             AttemptState::Paid {
                 mode,
                 captured: expected.amount,
+                settlements: Keyed::new(),
                 refunds: Keyed::new(),
                 provider_tx_id: Some(evidence.provider_tx_id),
                 expected,
@@ -920,6 +946,7 @@ fn cancel_invoice(
             mode,
             expected,
             captured: settled,
+            settlements: settlements.clone(),
             refunds,
             provider_tx_id: None,
         },
@@ -952,6 +979,7 @@ fn captured_paid(expected: &ExpectedPayment, provider_tx_id: &str, captured: Mon
             mode: AttemptMode::Authorize,
             expected: expected.clone(),
             captured,
+            settlements: Keyed::new(),
             refunds: Keyed::new(),
             provider_tx_id: Some(provider_tx_id.to_owned()),
         },

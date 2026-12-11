@@ -95,8 +95,21 @@ fn paid(mode: AttemptMode, captured: i64, refunds: &[(&str, i64)], tx: Option<&s
         mode,
         expected: expected(10_000),
         captured: m(captured),
+        settlements: keyed(&[]),
         refunds: keyed(refunds),
         provider_tx_id: tx.map(Into::into),
+    }
+}
+
+/// An invoice paid in full by two settlements.
+fn paid_invoice() -> S {
+    S::Paid {
+        mode: AttemptMode::Invoice,
+        expected: expected(10_000),
+        captured: m(10_000),
+        settlements: keyed(&[("bank-0", 6_000), ("bank-1", 4_000)]),
+        refunds: keyed(&[]),
+        provider_tx_id: None,
     }
 }
 
@@ -128,6 +141,7 @@ fn start_free_is_paid_and_finalizes() {
             mode: AttemptMode::Free,
             expected: expected(0),
             captured: m(0),
+            settlements: keyed(&[]),
             refunds: keyed(&[]),
             provider_tx_id: None,
         }
@@ -181,11 +195,28 @@ fn partial_invoice_settlement_stays_pending() {
 fn full_invoice_settlement_marks_paid() {
     assert_eq!(
         step(&invoice(&[("bank-0", 6_000)]), settle(4_000, "bank-1")),
-        (
-            paid(AttemptMode::Invoice, 10_000, &[], None),
-            vec![Fx::MarkOrderPaid]
-        )
+        (paid_invoice(), vec![Fx::MarkOrderPaid])
     );
+}
+
+#[test]
+fn settlement_replayed_after_full_payment_is_a_no_op() {
+    let state = paid_invoice();
+    assert_eq!(
+        step(&state, settle(4_000, "bank-1")),
+        (state.clone(), vec![])
+    );
+    for event in [
+        settle(3_000, "bank-1"),
+        settle(4_000, "bank-2"),
+        settle(4_000, ""),
+    ] {
+        assert_eq!(
+            transition_attempt(&state, event),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+    assert_eq!(state.settled(), Some(m(10_000)));
 }
 
 #[test]
@@ -276,6 +307,7 @@ fn partial_invoice_cancel_covered_by_settlements_marks_paid() {
         mode: AttemptMode::Invoice,
         expected: expected(6_000),
         captured: m(settled),
+        settlements: keyed(&[("bank-0", settled)]),
         refunds: keyed(refunds),
         provider_tx_id: None,
     };
@@ -949,6 +981,7 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
                 "reference": "order-17",
             },
             "captured": {"minor": 10_000, "currency": {"code": "EUR", "exponent": 2}},
+            "settlements": {},
             "refunds": {
                 "refund-1": {"minor": 2_500, "currency": {"code": "EUR", "exponent": 2}},
             },
@@ -984,7 +1017,7 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
 fn serde_requires_optional_state_keys() {
     let paid =
         serde_json::to_value(paid(AttemptMode::Immediate, 10_000, &[], Some("tx_1"))).unwrap();
-    for key in ["provider_tx_id", "refunds"] {
+    for key in ["provider_tx_id", "settlements", "refunds"] {
         let mut lost = paid.clone();
         lost.as_object_mut().unwrap().remove(key);
         assert!(serde_json::from_value::<S>(lost).is_err(), "{key}");

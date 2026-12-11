@@ -10,13 +10,24 @@ fn m(minor: i64) -> Money {
     Money::new(minor, Currency::new("EUR", 2).unwrap())
 }
 
+fn keyed(entries: &[(&str, i64)]) -> BTreeMap<String, Money> {
+    entries
+        .iter()
+        .map(|&(id, minor)| (id.to_owned(), m(minor)))
+        .collect()
+}
+
 fn applied(settled: &[(&str, i64)]) -> S {
     S::Applied {
         obligations_total: m(10_000),
-        settled_obligations: settled
-            .iter()
-            .map(|&(id, minor)| (id.to_owned(), m(minor)))
-            .collect::<BTreeMap<_, _>>(),
+        settled_obligations: keyed(settled),
+    }
+}
+
+fn settled(entries: &[(&str, i64)]) -> S {
+    S::Settled {
+        obligations_total: m(10_000),
+        settled_obligations: keyed(entries),
     }
 }
 
@@ -50,7 +61,8 @@ fn apply_without_obligations_settles_immediately() {
         transition_cancellation(&recorded, E::Apply),
         Ok((
             S::Settled {
-                obligations_total: m(0)
+                obligations_total: m(0),
+                settled_obligations: keyed(&[]),
             },
             vec![Fx::ApplyOrderCancellation]
         ))
@@ -81,12 +93,30 @@ fn last_obligation_settles_the_cancellation() {
     assert_eq!(
         transition_cancellation(&applied(&[("op_1", 6_000)]), succeeded(4_000, "op_2")),
         Ok((
-            S::Settled {
-                obligations_total: m(10_000)
-            },
+            settled(&[("op_1", 6_000), ("op_2", 4_000)]),
             vec![Fx::MarkCancellationSettled]
         ))
     );
+}
+
+#[test]
+fn obligation_replayed_after_settling_is_a_no_op() {
+    let state = settled(&[("op_1", 6_000), ("op_2", 4_000)]);
+    assert_eq!(
+        transition_cancellation(&state, succeeded(4_000, "op_2")),
+        Ok((state.clone(), vec![]))
+    );
+    for event in [
+        succeeded(3_000, "op_2"),
+        succeeded(4_000, "op_3"),
+        succeeded(4_000, ""),
+    ] {
+        assert_eq!(
+            transition_cancellation(&state, event),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+    assert_eq!(state.obligations_settled(), Some(m(10_000)));
 }
 
 #[test]
@@ -130,9 +160,7 @@ fn corrupt_stored_obligations_are_refused() {
 
 #[test]
 fn representative_illegal_transitions_are_refused() {
-    let settled = S::Settled {
-        obligations_total: m(10_000),
-    };
+    let settled = settled(&[]);
     let recorded = S::Recorded {
         obligations_total: m(10_000),
     };
@@ -157,6 +185,13 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
     assert_eq!(
         json,
         r#"{"type":"applied","obligations_total":{"minor":10000,"currency":{"code":"EUR","exponent":2}},"settled_obligations":{"op_1":{"minor":2000,"currency":{"code":"EUR","exponent":2}}}}"#
+    );
+    assert_eq!(serde_json::from_str::<S>(&json).unwrap(), state);
+    let state = settled(&[("op_1", 10_000)]);
+    let json = serde_json::to_string(&state).unwrap();
+    assert_eq!(
+        json,
+        r#"{"type":"settled","obligations_total":{"minor":10000,"currency":{"code":"EUR","exponent":2}},"settled_obligations":{"op_1":{"minor":10000,"currency":{"code":"EUR","exponent":2}}}}"#
     );
     assert_eq!(serde_json::from_str::<S>(&json).unwrap(), state);
     assert_eq!(

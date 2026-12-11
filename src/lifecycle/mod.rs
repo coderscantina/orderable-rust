@@ -245,6 +245,22 @@ pub(crate) fn record(
     }
 }
 
+/// Accepts an exact replay of a counted id on a state that no longer counts
+/// new ones, such as the settlement that paid an invoice in full. Anything
+/// else, including a corrupt stored map, is refused.
+pub(crate) fn replayed(
+    entries: &Keyed,
+    id: &str,
+    amount: Money,
+    currency: Currency,
+) -> Result<(), TransitionError> {
+    sum(entries, currency)?;
+    match entries.get(id) {
+        Some(counted) if !id.is_empty() && *counted == amount => Ok(()),
+        _ => Err(TransitionError::InvalidTransition),
+    }
+}
+
 /// Adds a positive `amount` to a non-negative `current` as long as all three
 /// share a currency and the sum stays within `limit`.
 ///

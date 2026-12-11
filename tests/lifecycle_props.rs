@@ -119,7 +119,7 @@ fn keyed<'a>(
 ) -> Option<(&'a str, Option<&'a Money>)> {
     match (state, event) {
         (
-            AttemptState::Pending { settlements, .. },
+            AttemptState::Pending { settlements, .. } | AttemptState::Paid { settlements, .. },
             AttemptEvent::RecordSettlement { reference, .. },
         ) => Some((reference, settlements.get(reference))),
         (AttemptState::Paid { refunds, .. }, AttemptEvent::RecordRefund { operation_id, .. }) => {
@@ -160,16 +160,6 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
     let mut amount = Money::new(minor, eur());
     let reference = key_id("bank", s.key);
     let refund_id = key_id("refund", s.key);
-    let counted = match state {
-        AttemptState::Pending { settlements, .. } => settlements.get(&reference),
-        AttemptState::Paid { refunds, .. } => refunds.get(&refund_id),
-        _ => None,
-    };
-    if s.replay
-        && let Some(counted) = counted
-    {
-        amount = *counted;
-    }
     let operation_id = format!("op_{}", s.op);
     let kind = if s.kind < 14 {
         s.kind
@@ -177,6 +167,18 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
         let accepted = accepted_kinds(state);
         accepted[usize::from(s.kind - 14) % accepted.len()]
     };
+    let counted = match (state, kind) {
+        (AttemptState::Pending { settlements, .. } | AttemptState::Paid { settlements, .. }, 0) => {
+            settlements.get(&reference)
+        }
+        (AttemptState::Paid { refunds, .. }, 12) => refunds.get(&refund_id),
+        _ => None,
+    };
+    if s.replay
+        && let Some(counted) = counted
+    {
+        amount = *counted;
+    }
     match kind {
         0 => AttemptEvent::RecordSettlement { amount, reference },
         1 => AttemptEvent::CancelInvoice {
@@ -220,7 +222,7 @@ fn accepted_kinds(state: &AttemptState) -> &'static [u8] {
         | AttemptState::RequiresAction { .. }
         | AttemptState::Unknown { .. } => &[2, 3, 4, 5, 6],
         AttemptState::Authorized { .. } => &[2, 7, 8, 9, 10, 11],
-        AttemptState::Paid { .. } => &[2, 12],
+        AttemptState::Paid { .. } => &[0, 2, 12],
         AttemptState::Failed { .. } | AttemptState::Cancelled { .. } => &[2, 13],
     }
 }
@@ -446,7 +448,8 @@ proptest! {
         for (apply, amount_from, raw, key) in events {
             let operation_id = key_id("op", key);
             let counted = match &state {
-                CancellationState::Applied { settled_obligations, .. } => {
+                CancellationState::Applied { settled_obligations, .. }
+                | CancellationState::Settled { settled_obligations, .. } => {
                     settled_obligations.get(&operation_id).copied()
                 }
                 _ => None,
