@@ -24,7 +24,6 @@ Three reviewers covered Stripe and PayPal, mPAY24 and the HTTP seam, and the Lar
 
 ## Open before publish
 
-- Live sandbox runs for Stripe, PayPal and mPAY24 (fixtures are written from documented shapes, not recorded traffic). They settle: PayPal's capture and authorize responses carrying `payee.merchant_id` and `custom_id`, which transaction mPAY24 returns when several share a Tid, mPAY24's callback IP ranges and Basic auth user format.
+- Live sandbox runs. Stripe and PayPal passed on 2026-12-11: Stripe starts an authorize PaymentIntent, looks it up as pending and voids it; PayPal creates an order and looks it up as waiting for the payer. Still open: a PayPal run through buyer approval, which settles whether the capture and authorize responses carry `payee.merchant_id` and `custom_id`; a Stripe run through capture and refund; and mPAY24 (no credentials yet), which settles which transaction it returns when several share a Tid, its callback IP ranges and Basic auth user format.
 - The scheduled jobs in a real worker. (The MySQL suite passed on MariaDB 11 and MySQL 8.4 on 2026-12-11.)
 - MSRV 1.99 (no 1.99 toolchain installed).
-- `repository` in every manifest once the git remote exists.
