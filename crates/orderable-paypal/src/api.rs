@@ -1,6 +1,7 @@
 //! PayPal REST shapes the adapter reads and writes, and how they map to
 //! `orderable` evidence and operation outcomes.
 
+use orderable::Currency;
 use orderable::lifecycle::{ExpectedPayment, ProviderOutcome, VerifiedEvidence};
 use orderable_provider::{OperationOutcome, OperationResult, ProviderError};
 use serde::{Deserialize, Serialize};
@@ -258,15 +259,23 @@ fn authorization_outcome(status: &str) -> Result<ProviderOutcome, ProviderError>
     }
 }
 
-/// The result of a capture or refund, from the capture or refund object.
-pub(crate) fn operation_result(payment: &Payment) -> Result<OperationResult, ProviderError> {
+/// The result of a capture or refund, from the capture or refund object. An
+/// amount in a currency other than `currency` is [`ProviderError::Mismatch`].
+pub(crate) fn operation_result(
+    payment: &Payment,
+    currency: Currency,
+) -> Result<OperationResult, ProviderError> {
     let outcome = match payment.status.as_str() {
         "COMPLETED" | "PARTIALLY_REFUNDED" | "REFUNDED" => OperationOutcome::Succeeded,
         "PENDING" => OperationOutcome::Pending,
         "DECLINED" | "FAILED" | "CANCELLED" => OperationOutcome::Failed,
         _ => return Err(ProviderError::Ambiguous),
     };
-    let amount = payment.amount.as_ref().map(amount::parse).transpose()?;
+    let amount = payment
+        .amount
+        .as_ref()
+        .map(|amount| amount::parse_in(amount, currency))
+        .transpose()?;
     Ok(OperationResult {
         outcome,
         provider_op_ref: Some(payment.id.clone()),

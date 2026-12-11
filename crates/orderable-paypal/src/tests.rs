@@ -856,6 +856,7 @@ async fn operation_lookups_read_payments_and_authorizations() {
         provider_tx_id: "0AW2184448108334S".into(),
         idempotency_key: "op-1".into(),
         provider_op_ref: provider_op_ref.map(Into::into),
+        currency: Currency::new("EUR", 2).unwrap(),
     };
     let outcome = |result: Result<Option<OperationResult>, ProviderError>| {
         result
@@ -866,6 +867,7 @@ async fn operation_lookups_read_payments_and_authorizations() {
     let refund = paypal
         .lookup_operation(&lookup(OperationKind::Refund, Some("1JU08902781691411")))
         .await;
+    let refund_amount = refund.as_ref().unwrap().as_ref().unwrap().amount;
     let unknown_refund = paypal
         .lookup_operation(&lookup(OperationKind::Refund, None))
         .await;
@@ -891,6 +893,7 @@ async fn operation_lookups_read_payments_and_authorizations() {
         Some((Succeeded, "1JU08902781691411".into()))
     );
     assert_eq!(outcome(unknown_refund), None);
+    assert_eq!(refund_amount, Some(eur(2_550)));
     assert_eq!(
         outcome(capture),
         Some((Succeeded, "2GG279541U471931P".into()))
@@ -931,6 +934,8 @@ fn webhook(body: Vec<u8>) -> Webhook {
             .map(|(name, value)| ((*name).into(), (*value).into()))
             .collect(),
         body,
+        query: String::new(),
+        remote_addr: None,
     }
 }
 
@@ -949,9 +954,9 @@ async fn a_verified_webhook_names_the_order_to_look_up() {
         .await;
 
     let order = || {
-        Ok(WebhookRef {
+        Ok(Some(WebhookRef {
             provider_ref: "5O190127TN364715T".into(),
-        })
+        }))
     };
     assert_eq!(from_capture, order());
     assert_eq!(from_order, order());
@@ -986,9 +991,6 @@ async fn unverified_or_malformed_webhooks_are_rejected() {
     unsigned
         .headers
         .retain(|(name, _)| name != "paypal-transmission-sig");
-    let mut not_about_an_order: Value = serde_json::from_slice(&event).unwrap();
-    not_about_an_order["event_type"] = json!("CUSTOMER.DISPUTE.CREATED");
-    not_about_an_order["resource"]["supplementary_data"] = Value::Null;
     let paypal = paypal(vec![
         token(),
         ok("verify_failure.json"),
@@ -1000,7 +1002,6 @@ async fn unverified_or_malformed_webhooks_are_rejected() {
         webhook(event.clone()),
         unsigned,
         webhook(b"{\"event_type\": \"PAYMENT.CAPTURE.COMPLETED\"".to_vec()),
-        webhook(not_about_an_order.to_string().into_bytes()),
     ] {
         assert_eq!(
             paypal.verify_webhook(&webhook).await,
@@ -1008,6 +1009,22 @@ async fn unverified_or_malformed_webhooks_are_rejected() {
         );
     }
     assert_eq!(paypal.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn a_verified_event_without_an_order_is_ignorable() {
+    let mut dispute: Value =
+        serde_json::from_slice(&fixture("webhook_capture_completed.json")).unwrap();
+    dispute["event_type"] = json!("CUSTOMER.DISPUTE.CREATED");
+    dispute["resource"]["supplementary_data"] = Value::Null;
+    let paypal = paypal(vec![token(), ok("verify_success.json")]);
+
+    assert_eq!(
+        paypal
+            .verify_webhook(&webhook(dispute.to_string().into_bytes()))
+            .await,
+        Ok(None)
+    );
 }
 
 #[tokio::test]

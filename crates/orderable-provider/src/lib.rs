@@ -96,11 +96,13 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>>;
 
     /// Authenticates a webhook where the provider signs them and returns
-    /// the payment to look up. Never returns evidence.
+    /// the payment to look up. Never returns evidence. `Ok(None)` means the
+    /// webhook is authentic but not about a payment or payment operation
+    /// (a customer or dispute event, say); answer 2xx and ignore it.
     fn verify_webhook<'a>(
         &'a self,
         webhook: &'a Webhook,
-    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>>;
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>>;
 }
 
 /// Starts a provider payment for an attempt in `Immediate` or `Authorize`
@@ -248,7 +250,8 @@ pub struct VoidRequest {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundRequest {
-    /// The paying or captured transaction.
+    /// The paying or captured transaction. For `Authorize` payments it may
+    /// be the authorization id; the adapter resolves the capture.
     pub provider_tx_id: String,
     /// Amount to refund.
     pub amount: Money,
@@ -339,10 +342,17 @@ pub struct LookupRequest {
 /// Looks up a capture, void or refund.
 ///
 /// ```
-/// use orderable_provider::{OperationKind, OperationLookup};
+/// use orderable_provider::{Currency, OperationKind, OperationLookup};
 ///
-/// let lookup = OperationLookup { kind: OperationKind::Refund, provider_tx_id: "tx_1".into(), idempotency_key: "op_4".into(), provider_op_ref: None };
+/// let lookup = OperationLookup {
+///     kind: OperationKind::Refund,
+///     provider_tx_id: "tx_1".into(),
+///     idempotency_key: "op_4".into(),
+///     provider_op_ref: None,
+///     currency: Currency::new("EUR", 2)?,
+/// };
 /// assert_eq!(lookup.kind, OperationKind::Refund);
+/// # Ok::<(), orderable::Error>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationLookup {
@@ -354,6 +364,9 @@ pub struct OperationLookup {
     pub idempotency_key: String,
     /// The provider's id for the operation, if the send returned one.
     pub provider_op_ref: Option<String>,
+    /// The operation's currency, which the adapter uses to read the
+    /// provider's amount.
+    pub currency: Currency,
 }
 
 /// An incoming webhook, as raw as the HTTP layer can give it.
@@ -361,7 +374,12 @@ pub struct OperationLookup {
 /// ```
 /// use orderable_provider::Webhook;
 ///
-/// let webhook = Webhook { headers: vec![("stripe-signature".into(), "t=1,v1=ab".into())], body: b"{}".to_vec() };
+/// let webhook = Webhook {
+///     headers: vec![("stripe-signature".into(), "t=1,v1=ab".into())],
+///     body: b"{}".to_vec(),
+///     query: String::new(),
+///     remote_addr: None,
+/// };
 /// assert_eq!(webhook.header("Stripe-Signature"), Some("t=1,v1=ab"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +388,11 @@ pub struct Webhook {
     pub headers: Vec<(String, String)>,
     /// The exact body bytes, which signatures cover.
     pub body: Vec<u8>,
+    /// The raw query string without the leading `?`, empty when there is
+    /// none. Some providers (mPAY24) deliver their data there.
+    pub query: String,
+    /// The peer address of the request, when the HTTP layer knows it.
+    pub remote_addr: Option<std::net::IpAddr>,
 }
 
 impl Webhook {

@@ -69,6 +69,7 @@ fn adapter(fake: &Fake) -> Mpay24<Fake> {
         soap_password: "s3cret".into(),
         environment: Environment::Test,
         confirmation_url: Some("https://shop.test/mpay24/confirm?a=1&b=2".into()),
+        check_source_ip: false,
     };
     Mpay24::new(config, fake.clone()).unwrap()
 }
@@ -513,6 +514,7 @@ async fn lookup_operation_reads_the_status_against_the_kind() {
             provider_tx_id: "1234567".into(),
             idempotency_key: "op-1".into(),
             provider_op_ref: None,
+            currency: Currency::new("EUR", 2).unwrap(),
         };
         let result = adapter(&fake).lookup_operation(&lookup).await.unwrap();
         assert_eq!(
@@ -534,6 +536,8 @@ async fn webhook_yields_only_the_reference() {
     let webhook = |body: &str| Webhook {
         headers: vec![],
         body: body.as_bytes().to_vec(),
+        query: String::new(),
+        remote_addr: None,
     };
 
     let valid = [
@@ -544,9 +548,9 @@ async fn webhook_yields_only_the_reference() {
     for body in valid {
         assert_eq!(
             mpay24.verify_webhook(&webhook(body)).await,
-            Ok(WebhookRef {
+            Ok(Some(WebhookRef {
                 provider_ref: "order-17".into()
-            })
+            }))
         );
     }
 
@@ -571,6 +575,75 @@ async fn webhook_yields_only_the_reference() {
     assert!(fake.requests().is_empty());
 }
 
+#[tokio::test]
+async fn webhook_reads_the_tid_from_the_query_before_the_body() {
+    let fake = Fake::default();
+    let mpay24 = adapter(&fake);
+    let webhook = |query: &str, body: &str| Webhook {
+        headers: vec![],
+        body: body.as_bytes().to_vec(),
+        query: query.into(),
+        remote_addr: None,
+    };
+    let reference = |tid: &str| {
+        Ok(Some(WebhookRef {
+            provider_ref: tid.into(),
+        }))
+    };
+
+    assert_eq!(
+        mpay24
+            .verify_webhook(&webhook("TID=from-query&STATUS=BILLED", "TID=from-body"))
+            .await,
+        reference("from-query")
+    );
+    assert_eq!(
+        mpay24.verify_webhook(&webhook("", "TID=from-body")).await,
+        reference("from-body")
+    );
+    assert_eq!(
+        mpay24.verify_webhook(&webhook("STATUS=BILLED", "")).await,
+        Err(ProviderError::InvalidWebhook)
+    );
+}
+
+#[tokio::test]
+async fn webhook_source_ip_is_checked_only_when_configured() {
+    let config = |check_source_ip| Mpay24Config {
+        merchant_id: "91234".into(),
+        soap_password: "s3cret".into(),
+        environment: Environment::Test,
+        confirmation_url: None,
+        check_source_ip,
+    };
+    let from = |remote_addr: Option<&str>| Webhook {
+        headers: vec![],
+        body: vec![],
+        query: "TID=order-17".into(),
+        remote_addr: remote_addr.map(|addr| addr.parse().unwrap()),
+    };
+    let mpay24 = Mpay24::new(config(true), Fake::default()).unwrap();
+    let ok = Ok(Some(WebhookRef {
+        provider_ref: "order-17".into(),
+    }));
+
+    assert_eq!(
+        mpay24.verify_webhook(&from(Some("18.192.138.119"))).await,
+        ok
+    );
+    for remote_addr in [Some("203.0.113.9"), None] {
+        assert_eq!(
+            mpay24.verify_webhook(&from(remote_addr)).await,
+            Err(ProviderError::InvalidWebhook),
+            "{remote_addr:?}"
+        );
+    }
+
+    let mpay24 = Mpay24::new(config(false), Fake::default()).unwrap();
+    assert_eq!(mpay24.verify_webhook(&from(Some("203.0.113.9"))).await, ok);
+    assert_eq!(mpay24.verify_webhook(&from(None)).await, ok);
+}
+
 #[test]
 fn config_is_validated_and_redacted() {
     let config = Mpay24Config {
@@ -578,6 +651,7 @@ fn config_is_validated_and_redacted() {
         soap_password: "s3cret".into(),
         environment: Environment::Live,
         confirmation_url: Some("ftp://shop.test/x".into()),
+        check_source_ip: false,
     };
     assert!(!format!("{config:?}").contains("s3cret"));
     assert!(Mpay24::new(config, Fake::default()).is_err());

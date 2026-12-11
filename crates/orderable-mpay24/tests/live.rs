@@ -16,6 +16,7 @@ async fn opens_a_test_payment_page_and_finds_no_payment_yet() {
         soap_password: std::env::var("MPAY24_SOAP_PASSWORD").expect("MPAY24_SOAP_PASSWORD"),
         environment: Environment::Test,
         confirmation_url: None,
+        check_source_ip: false,
     };
     let mpay24 = Mpay24::new(config, ReqwestClient::new(Duration::from_secs(30)).unwrap()).unwrap();
     let nanos = std::time::SystemTime::now()

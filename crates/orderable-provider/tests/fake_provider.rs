@@ -109,7 +109,7 @@ impl Provider for Fake {
     fn verify_webhook<'a>(
         &'a self,
         _: &'a Webhook,
-    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>> {
         Box::pin(async move { Err(ProviderError::InvalidWebhook) })
     }
 }

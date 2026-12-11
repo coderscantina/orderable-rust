@@ -13,6 +13,7 @@ let mpay24 = Mpay24::new(
         soap_password: "loaded from your secret store".into(),
         environment: Environment::Test,
         confirmation_url: Some("https://shop.example/mpay24/confirm".into()),
+        check_source_ip: false,
     },
     ReqwestClient::new(Duration::from_secs(30))?,
 )?;
@@ -86,7 +87,7 @@ mPAY24 takes no idempotency keys, so the adapter can't pass the operation id alo
 
 - The `Operation` machine never dispatches an operation twice. One in `Sending` or `Unknown` is reconciled with `lookup_operation`, never resent.
 - After `Ambiguous`, look up before queuing a new operation. A capture is done once `STATUS` is `BILLED`, a void once it is `REVERSED`, a refund once it is `CREDITED`.
-- mPAY24 allows in general one credit per transaction. A second partial refund can't be told apart from the first by `TransactionStatus`, so treat refunds as one per payment.
+- mPAY24 allows one credit per transaction. A second partial refund can't be told apart from the first by `TransactionStatus`, so treat refunds as one per payment.
 - `SelectPayment` only opens a payment page and moves no money, so a repeated start is harmless.
 
 ## Errors
@@ -111,15 +112,16 @@ mPAY24 publishes no list of `returnCode` values. `ACCESS_DENIED`, `NOT_FOUND` an
 
 mPAY24 calls the confirmation URL with `GET` and query parameters such as `TID`, `MPAYTID`, `STATUS`, `PRICE` and `CURRENCY`, unsigned. It may call more than once for the same transaction.
 
-- Pass the raw query string (or the full request URL) as `Webhook::body`. Headers are ignored.
-- `verify_webhook` returns `WebhookRef { provider_ref: TID }` and nothing else. Every other field is ignored, so a forged callback can at most trigger a lookup.
+- `verify_webhook` reads `TID` from `Webhook::query` (the raw query string, without `?`). Only a callback with an empty `query`, such as a `POST`, is read from `Webhook::body`. Headers are ignored.
+- `verify_webhook` returns `Some(WebhookRef { provider_ref: TID })` and nothing else, never `None`. Every other field is ignored, so a forged callback can at most trigger a lookup.
 - `InvalidWebhook` when `TID` is missing, repeated, empty, longer than 32 characters or holds control characters, when `MPAYTID` is present but not a number, or when the query is not valid percent-encoded UTF-8.
 - Always follow with `lookup`.
 - `Environment::is_confirmation_source` checks the TCP peer against the addresses mPAY24 publishes (`37.221.72.0/24` live, `18.192.138.119` test). It is defense in depth only.
+- `Mpay24Config::check_source_ip` (off by default) runs that check inside `verify_webhook`: with it on, a missing `Webhook::remote_addr` or an address outside the list is `InvalidWebhook`. Set `remote_addr` to the TCP peer, not a forwarded header.
 
 ## Order references
 
-`Tid` is the order reference, at most 32 characters. Several mPAY24 transactions can share one `Tid` (for example a declined card and a retry on the same payment page), and `TransactionStatus` by `tid` returns one of them. Use a reference that is unique per attempt when a session can start more than one mPAY24 attempt.
+`Tid` is the order reference, at most 32 characters. Several mPAY24 transactions can share one `Tid` (for example a declined card and a retry on the same payment page), and `TransactionStatus` by `tid` returns one of them. `ExpectedPayment.reference` must be unique per attempt: the session gives `{session_id}-{n}`, which the adapter uses as `Tid`.
 
 ## Tests
 

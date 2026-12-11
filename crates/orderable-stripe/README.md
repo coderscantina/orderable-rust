@@ -18,7 +18,7 @@ The default `reqwest` feature turns on `orderable_provider::http::ReqwestClient`
 ## Flow
 
 1. `start` creates a PaymentIntent with `automatic_payment_methods[enabled]=true` and the order reference in `metadata[orderable_reference]`. `Immediate` sends `capture_method=automatic`, `Authorize` sends `capture_method=manual`. The request's idempotency key goes out as `Idempotency-Key`. `Started.provider_ref` is the PaymentIntent id.
-2. The payment page calls `Stripe::client_secret(provider_ref)` and hands the secret to Stripe.js (Payment Element, `stripe.confirmPayment`). Call it again whenever the page reloads; nothing else stores the secret. Your `return_url` goes into `stripe.confirmPayment` in the browser, because Stripe only accepts it on a confirming request. `StartRequest.return_url` and `cancel_url` are not sent.
+2. The payment page calls `Stripe::client_secret(provider_ref)` and hands the secret to Stripe.js (Payment Element, `stripe.confirmPayment`). Call it again whenever the page reloads; nothing else stores the secret. Your `return_url` goes into `stripe.confirmPayment` in the browser, because Stripe only accepts it on a confirming request. `StartRequest.return_url` and `cancel_url` are not sent. `ExpectedPayment.reference` should be unique per attempt (the session gives `{session_id}-{n}`).
 3. After the customer returns, or when a webhook names the PaymentIntent, call `lookup`. Evidence comes only from that GET.
 4. `confirm` fetches the PaymentIntent and only posts `/confirm` when it is in `requires_confirmation`, which happens when your integration confirms server side. Otherwise it returns the fetched evidence.
 5. `capture` posts `/capture` with `amount_to_capture`, `void` posts `/cancel`, `refund` posts `/v1/refunds` with `metadata[orderable_operation]` set to the operation id. All three send the operation id as `Idempotency-Key`.
@@ -41,7 +41,7 @@ A status this table doesn't know fails to parse and returns `Ambiguous`.
 
 `Failed` after a declined card leaves the PaymentIntent open, and Stripe.js still lets the customer retry with the same client secret. If your page keeps the old secret around, a later success on that PaymentIntent arrives as a late payment. Void it with `void` when you start a new attempt, or stop showing the old payment form.
 
-Operation lookups read the PaymentIntent for captures and voids (`requires_capture` means nothing happened yet, so `Ok(None)`), and the refund by id or by `metadata[orderable_operation]` for refunds. The list lookup reads the first 100 refunds of the PaymentIntent; past that it returns `Ambiguous` rather than claim the refund doesn't exist.
+`OperationLookup.currency` is the currency the adapter reads Stripe's amounts in: a succeeded capture reports `amount_received` and a found refund its `amount`, and a different currency from Stripe is `Mismatch`. Operation lookups read the PaymentIntent for captures and voids (`requires_capture` means nothing happened yet, so `Ok(None)`), and the refund by id or by `metadata[orderable_operation]` for refunds. The list lookup reads the first 100 refunds of the PaymentIntent; past that it returns `Ambiguous` rather than claim the refund doesn't exist.
 
 ## Evidence checks
 
@@ -59,7 +59,7 @@ Stripe amounts are integers in Stripe's decimals for the currency: zero for BIF,
 
 `verify_webhook` checks `Stripe-Signature`: HMAC-SHA256 with the endpoint secret over `"{t}.{body}"`, compared in constant time, any of several `v1` signatures accepted, `t` within 300 seconds of now in either direction. `Stripe::verify_webhook_at` takes the clock as Unix seconds for tests.
 
-It returns the PaymentIntent id: the object id for `payment_intent` events, `payment_intent` for `charge` and `refund` events. Any other object, or a charge without a PaymentIntent, is `InvalidWebhook`, so subscribe the endpoint to `payment_intent.*`, `charge.*` and `refund.*` events only. Look the PaymentIntent up to get evidence; the event body is never evidence.
+It returns the PaymentIntent id: the object id for `payment_intent` events, `payment_intent` for `charge` and `refund` events. A signed event about any other object (a customer, say), or a charge without a PaymentIntent, is `Ok(None)`: answer 2xx and ignore it. A bad signature or unreadable body is `InvalidWebhook`. Look the PaymentIntent up to get evidence; the event body is never evidence.
 
 ## Errors
 
@@ -69,8 +69,8 @@ It returns the PaymentIntent id: the object id for `payment_intent` events, `pay
 | 2xx with a body the adapter can't read | `Ambiguous` |
 | 402, or 400 with `type: card_error` | `Declined { code }` (`decline_code`, else `code`) |
 | 401, 403 | `Unauthorized` |
-| 409 (idempotency key in use) and other 4xx | `InvalidRequest` |
-| 429, 5xx | `Ambiguous` |
+| 409 (a concurrent request holds the idempotency key), 429, 5xx | `Ambiguous` |
+| other 4xx | `InvalidRequest` |
 
 Transport errors pass through from the `HttpClient`: `NotSent` when the request never left, `Ambiguous` otherwise. Retrying an ambiguous send with the same idempotency key is safe on Stripe's side for 24 hours, but the adapter still reports `Ambiguous` and leaves the retry to the consumer.
 

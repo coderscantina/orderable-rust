@@ -455,12 +455,14 @@ fn lookup_operation_finds_a_refund_by_its_operation_id() {
         provider_tx_id: "pi_3QabcEUR".into(),
         idempotency_key: "op-refund-1".into(),
         provider_op_ref: None,
+        currency: eur(),
     };
     let result = ready(stripe(&fake).lookup_operation(&lookup))
         .unwrap()
         .unwrap();
     assert_eq!(result.outcome, OperationOutcome::Pending);
     assert_eq!(result.provider_op_ref.as_deref(), Some("re_3QabcRef"));
+    assert_eq!(result.amount, Some(Money::new(2_500, eur())));
     assert_request(
         &fake.sent()[0],
         Method::Get,
@@ -525,6 +527,7 @@ fn lookup_operation_reads_capture_and_void_from_the_intent() {
             provider_tx_id: "pi_3QabcEUR".into(),
             idempotency_key: "op-1".into(),
             provider_op_ref: None,
+            currency: eur(),
         };
         let result = ready(stripe(&fake).lookup_operation(&lookup)).unwrap();
         assert_eq!(
@@ -533,6 +536,33 @@ fn lookup_operation_reads_capture_and_void_from_the_intent() {
             "{kind:?} {status}"
         );
     }
+}
+
+#[test]
+fn lookup_operation_reads_the_capture_amount_in_the_operation_currency() {
+    let body = intent("succeeded").replace("\"amount_received\": 0", "\"amount_received\": 6000");
+    let lookup = OperationLookup {
+        kind: OperationKind::Capture,
+        provider_tx_id: "pi_3QabcEUR".into(),
+        idempotency_key: "op-capture-1".into(),
+        provider_op_ref: None,
+        currency: eur(),
+    };
+    let fake = Fake::default().answer(200, body.clone());
+    let result = ready(stripe(&fake).lookup_operation(&lookup))
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.amount, Some(Money::new(6_000, eur())));
+
+    let usd = OperationLookup {
+        currency: Currency::new("USD", 2).unwrap(),
+        ..lookup
+    };
+    let fake = Fake::default().answer(200, body);
+    assert_eq!(
+        ready(stripe(&fake).lookup_operation(&usd)),
+        Err(ProviderError::Mismatch)
+    );
 }
 
 #[test]
@@ -560,11 +590,7 @@ fn http_statuses_map_to_provider_errors() {
         (401, "{}".into(), ProviderError::Unauthorized),
         (403, "{}".into(), ProviderError::Unauthorized),
         (404, "{}".into(), ProviderError::InvalidRequest),
-        (
-            409,
-            fixture("error_idempotency"),
-            ProviderError::InvalidRequest,
-        ),
+        (409, fixture("error_idempotency"), ProviderError::Ambiguous),
         (429, "{}".into(), ProviderError::Ambiguous),
         (500, "{}".into(), ProviderError::Ambiguous),
         (503, "".into(), ProviderError::Ambiguous),
@@ -639,6 +665,8 @@ fn webhook(body: &str, signature: Option<String>) -> Webhook {
             .map(|value| vec![("stripe-signature".into(), value)])
             .unwrap_or_default(),
         body: body.as_bytes().to_vec(),
+        query: String::new(),
+        remote_addr: None,
     }
 }
 
@@ -651,9 +679,9 @@ fn signed_webhooks_name_the_intent_to_look_up() {
     let header = format!("t={NOW},v1={}", sign(&body, NOW, WEBHOOK_SECRET));
     assert_eq!(
         stripe.verify_webhook_at(&webhook(&body, Some(header)), NOW + 299),
-        Ok(WebhookRef {
+        Ok(Some(WebhookRef {
             provider_ref: "pi_3QabcEUR".into()
-        })
+        }))
     );
 
     // Any one of several v1 signatures may match, for example during a
@@ -666,9 +694,9 @@ fn signed_webhooks_name_the_intent_to_look_up() {
     );
     assert_eq!(
         stripe.verify_webhook_at(&webhook(&body, Some(header)), NOW),
-        Ok(WebhookRef {
+        Ok(Some(WebhookRef {
             provider_ref: "pi_3QabcEUR".into()
-        })
+        }))
     );
     assert!(fake.sent().is_empty());
 }
@@ -736,12 +764,15 @@ fn bad_webhooks_are_rejected() {
             "{name}"
         );
     }
+}
 
-    // Authentic, but not about a payment.
+#[test]
+fn signed_events_about_other_objects_are_ignorable() {
+    let fake = Fake::default();
     let body = fixture("event_customer_created");
     let header = format!("t={NOW},v1={}", sign(&body, NOW, WEBHOOK_SECRET));
     assert_eq!(
-        stripe.verify_webhook_at(&webhook(&body, Some(header)), NOW),
-        Err(ProviderError::InvalidWebhook)
+        stripe(&fake).verify_webhook_at(&webhook(&body, Some(header)), NOW),
+        Ok(None)
     );
 }

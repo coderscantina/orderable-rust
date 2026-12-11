@@ -65,6 +65,17 @@ pub(crate) fn format(money: Money) -> Result<Amount, ProviderError> {
     })
 }
 
+/// Parses a PayPal amount that must be in `currency`; another currency is
+/// [`ProviderError::Mismatch`].
+pub(crate) fn parse_in(amount: &Amount, currency: Currency) -> Result<Money, ProviderError> {
+    let money = parse(amount)?;
+    if money.currency() == currency {
+        Ok(money)
+    } else {
+        Err(ProviderError::Mismatch)
+    }
+}
+
 /// Parses a PayPal amount exactly. An unknown currency, a malformed value or
 /// more decimals than the currency allows is [`ProviderError::Mismatch`].
 pub(crate) fn parse(amount: &Amount) -> Result<Money, ProviderError> {

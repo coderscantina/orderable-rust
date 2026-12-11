@@ -189,20 +189,21 @@ impl<C: HttpClient> Stripe<C> {
     ///
     /// let config = StripeConfig { secret_key: "sk_test_1".into(), webhook_secret: "whsec_1".into(), account: "acct_1".into() };
     /// let stripe = Stripe::new(config, Offline);
-    /// let unsigned = Webhook { headers: vec![], body: b"{}".to_vec() };
+    /// let unsigned = Webhook { headers: vec![], body: b"{}".to_vec(), query: String::new(), remote_addr: None };
     /// assert_eq!(stripe.verify_webhook_at(&unsigned, 1_700_000_000), Err(ProviderError::InvalidWebhook));
     /// ```
     ///
     /// # Errors
     ///
     /// [`ProviderError::InvalidWebhook`] when the signature is missing, wrong
-    /// or stale, or the event is not about a PaymentIntent, charge or refund
-    /// with a PaymentIntent.
+    /// or stale, or the body does not parse. A signed event whose object is
+    /// not a PaymentIntent, or a charge or refund with a PaymentIntent, gives
+    /// `Ok(None)`.
     pub fn verify_webhook_at(
         &self,
         webhook: &Webhook,
         now_unix_secs: u64,
-    ) -> Result<WebhookRef, ProviderError> {
+    ) -> Result<Option<WebhookRef>, ProviderError> {
         webhook::verify(webhook, &self.config.webhook_secret, now_unix_secs)
     }
 
@@ -469,22 +470,33 @@ impl<C: HttpClient> Stripe<C> {
                     // Still authorized (or never was): no capture or void happened yet.
                     _ => return Ok(None),
                 };
+                let amount = match outcome {
+                    OperationOutcome::Succeeded if request.kind == OperationKind::Capture => Some(
+                        from_stripe(intent.amount_received, &intent.currency, request.currency)?,
+                    ),
+                    _ => None,
+                };
                 Ok(Some(OperationResult {
                     outcome,
                     provider_op_ref: Some(intent.id),
-                    amount: None,
+                    amount,
                 }))
             }
-            OperationKind::Refund => {
-                Ok(self
-                    .find_refund(request)
-                    .await?
-                    .map(|refund| OperationResult {
+            OperationKind::Refund => Ok(self
+                .find_refund(request)
+                .await?
+                .map(|refund| {
+                    Ok(OperationResult {
                         outcome: refund_outcome(refund.status),
                         provider_op_ref: Some(refund.id),
-                        amount: None,
-                    }))
-            }
+                        amount: Some(from_stripe(
+                            refund.amount,
+                            &refund.currency,
+                            request.currency,
+                        )?),
+                    })
+                })
+                .transpose()?),
             _ => Err(ProviderError::InvalidRequest),
         }
     }
@@ -599,7 +611,7 @@ impl<C: HttpClient> Provider for Stripe<C> {
     fn verify_webhook<'a>(
         &'a self,
         webhook: &'a Webhook,
-    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());

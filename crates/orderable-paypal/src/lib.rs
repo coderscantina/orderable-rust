@@ -11,7 +11,8 @@
 //!   captures or authorizes it and builds evidence from PayPal's answer.
 //! - `capture`, `void` and `refund` act on authorizations and captures.
 //! - `verify_webhook` asks PayPal to verify the signature and returns the
-//!   order to look up. Evidence never comes from a webhook body.
+//!   order to look up, or `None` for a verified event without an order id
+//!   (a dispute, say). Evidence never comes from a webhook body.
 //!
 //! `provider_tx_id` in evidence is the capture id for `Immediate` payments
 //! and the authorization id for `Authorize` payments, so `capture`, `void`
@@ -413,7 +414,7 @@ impl<C: HttpClient> PayPal<C> {
             // Maybe this capture, maybe another: `lookup_operation` reads the authorization.
             return Err(ProviderError::Ambiguous);
         }
-        api::operation_result(&read(&response)?)
+        api::operation_result(&read(&response)?, request.amount.currency())
     }
 
     async fn void_authorization(
@@ -475,7 +476,7 @@ impl<C: HttpClient> PayPal<C> {
                 .ok_or(ProviderError::InvalidRequest)?;
             response = send_refund(capture.id).await?;
         }
-        api::operation_result(&read(&response)?)
+        api::operation_result(&read(&response)?, request.amount.currency())
     }
 
     async fn find_operation(
@@ -493,14 +494,20 @@ impl<C: HttpClient> PayPal<C> {
             (OperationKind::Refund, Some(id)) => {
                 let path = format!("/v2/payments/refunds/{}", path_id(id)?);
                 let refund = self.get::<Payment>(&path).await?;
-                refund.as_ref().map(api::operation_result).transpose()
+                refund
+                    .as_ref()
+                    .map(|refund| api::operation_result(refund, request.currency))
+                    .transpose()
             }
             // A refund is only found through the id its send returned.
             (OperationKind::Refund, None) => Ok(None),
             (OperationKind::Capture, Some(id)) => {
                 let path = format!("/v2/payments/captures/{}", path_id(id)?);
                 let capture = self.get::<Payment>(&path).await?;
-                capture.as_ref().map(api::operation_result).transpose()
+                capture
+                    .as_ref()
+                    .map(|capture| api::operation_result(capture, request.currency))
+                    .transpose()
             }
             (OperationKind::Capture, None) => {
                 let Some(authorization) = self.authorization(&request.provider_tx_id).await? else {
@@ -512,7 +519,7 @@ impl<C: HttpClient> PayPal<C> {
                             .capture_of(&authorization)
                             .await?
                             .ok_or(ProviderError::Ambiguous)?;
-                        api::operation_result(&capture).map(Some)
+                        api::operation_result(&capture, request.currency).map(Some)
                     }
                     "VOIDED" | "EXPIRED" | "DENIED" => {
                         Ok(finished(OperationOutcome::Failed, &authorization.id))
@@ -539,14 +546,17 @@ impl<C: HttpClient> PayPal<C> {
         }
     }
 
-    async fn verify(&self, webhook: &Webhook) -> Result<WebhookRef, ProviderError> {
+    async fn verify(&self, webhook: &Webhook) -> Result<Option<WebhookRef>, ProviderError> {
         let event: Event =
             serde_json::from_slice(&webhook.body).map_err(|_| ProviderError::InvalidWebhook)?;
-        let order_id = event
-            .order_id()
-            .and_then(|id| path_id(id).ok())
-            .ok_or(ProviderError::InvalidWebhook)?
-            .to_owned();
+        let order_id = match event.order_id() {
+            Some(id) => Some(
+                path_id(id)
+                    .map_err(|_| ProviderError::InvalidWebhook)?
+                    .to_owned(),
+            ),
+            None => None,
+        };
         let header = |name| webhook.header(name).ok_or(ProviderError::InvalidWebhook);
         let fields = json!({
             "auth_algo": header("PAYPAL-AUTH-ALGO")?,
@@ -578,9 +588,9 @@ impl<C: HttpClient> PayPal<C> {
         if verification.verification_status != "SUCCESS" {
             return Err(ProviderError::InvalidWebhook);
         }
-        Ok(WebhookRef {
-            provider_ref: order_id,
-        })
+        // Authentic, but about nothing the adapter can look up (a dispute,
+        // say).
+        Ok(order_id.map(|provider_ref| WebhookRef { provider_ref }))
     }
 }
 
@@ -646,7 +656,7 @@ impl<C: HttpClient> Provider for PayPal<C> {
     fn verify_webhook<'a>(
         &'a self,
         webhook: &'a Webhook,
-    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>> {
         Box::pin(self.verify(webhook))
     }
 }

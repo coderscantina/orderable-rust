@@ -16,7 +16,7 @@ pub trait Provider: Send + Sync {
     fn refund<'a>(&'a self, request: &'a RefundRequest) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
     fn lookup<'a>(&'a self, request: &'a LookupRequest) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>>;
     fn lookup_operation<'a>(&'a self, request: &'a OperationLookup) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>>;
-    fn verify_webhook<'a>(&'a self, webhook: &'a Webhook) -> BoxFuture<'a, Result<WebhookRef, ProviderError>>;
+    fn verify_webhook<'a>(&'a self, webhook: &'a Webhook) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>>;
 }
 ```
 
@@ -24,15 +24,16 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 
 ## Types
 
-- `StartRequest { mode: AttemptMode, expected: ExpectedPayment, idempotency_key: String, return_url: String, cancel_url: String, description: Option<String> }`. `mode` is `Immediate` or `Authorize`; other modes return `ProviderError::InvalidRequest`.
+- `StartRequest { mode: AttemptMode, expected: ExpectedPayment, idempotency_key: String, return_url: String, cancel_url: String, description: Option<String> }`. `mode` is `Immediate` or `Authorize`; other modes return `ProviderError::InvalidRequest`. `return_url` and `cancel_url` are used per provider: PayPal and mPAY24 send them, Stripe does not (the page passes `return_url` to Stripe.js when it confirms).
 - `Started { provider_ref: String, next: NextAction, evidence: Option<VerifiedEvidence> }`. `provider_ref` is the provider's payment object (PaymentIntent, Order, Mpay24 transaction). `evidence` is set only when the provider's API response already settles the outcome.
 - `NextAction`: `None` or `Redirect { url: String }`.
 - `ConfirmRequest { expected: ExpectedPayment, provider_ref: String, idempotency_key: String }`: run after the customer approved (the session's `StartConfirmOperation`).
-- `CaptureRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`, `VoidRequest { provider_tx_id: String, idempotency_key: String }`, `RefundRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`. The idempotency key is the consumer's operation id.
+- `CaptureRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`, `VoidRequest { provider_tx_id: String, idempotency_key: String }`, `RefundRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`. The idempotency key is the consumer's operation id. `RefundRequest.provider_tx_id` may be an authorization id for `Authorize` payments; the adapter resolves the capture (PayPal does).
 - `OperationResult { outcome: OperationOutcome, provider_op_ref: Option<String>, amount: Option<Money> }`, with `OperationOutcome` `Succeeded`, `Pending` or `Failed`. Maps to `ProviderSucceeded`, `ProviderAccepted`, `ProviderFailed` on the `Operation` machine, or `ReconcileSucceeded`/`ReconcileFailed` after a lookup.
 - `LookupRequest { expected: ExpectedPayment, provider_ref: String }`. `Ok(None)` means the provider has no record yet, which is never failure evidence.
-- `OperationLookup { kind: OperationKind, provider_tx_id: String, idempotency_key: String, provider_op_ref: Option<String> }`.
-- `Webhook { headers: Vec<(String, String)>, body: Vec<u8> }` and `WebhookRef { provider_ref: String }`.
+- `OperationLookup { kind: OperationKind, provider_tx_id: String, idempotency_key: String, provider_op_ref: Option<String>, currency: Currency }`. `currency` is the operation's currency. Stripe and PayPal read `OperationResult.amount` from the provider's answer in it, and a different currency from the provider is `Mismatch`. A PayPal refund lookup without `provider_op_ref` may return `Ok(None)`.
+- `Webhook { headers: Vec<(String, String)>, body: Vec<u8>, query: String, remote_addr: Option<IpAddr> }` and `WebhookRef { provider_ref: String }`. `query` is the raw query string without the leading `?`, empty when none. `remote_addr` is the TCP peer, when known.
+- `verify_webhook` returns `Ok(None)` for an authentic webhook that is not about a payment or payment operation (a Stripe customer event, a PayPal dispute event). The consumer answers 2xx and ignores it. mPAY24 never returns `None`.
 
 ## Errors
 
@@ -41,7 +42,7 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 | Variant | Meaning | Consumer action |
 | --- | --- | --- |
 | `NotSent` | The request never left (connect failure, DNS, local validation). | Safe to retry with the same key. |
-| `Ambiguous` | Sent, outcome unknown (timeout, connection reset, 5xx after send). | `SendAmbiguous` / `TimeoutOrAmbiguous`, then reconcile with a lookup. Never treat as failure. |
+| `Ambiguous` | Sent, outcome unknown (timeout, connection reset, 5xx after send, Stripe 409 because a concurrent request holds the idempotency key). | `SendAmbiguous` / `TimeoutOrAmbiguous`, then reconcile with a lookup. Never treat as failure. |
 | `Declined { code: String }` | The provider definitely refused. | `ProviderFailed`, or a `Failed` outcome. |
 | `InvalidRequest` | The request breaks the adapter's or provider's rules. | Bug; do not retry unchanged. |
 | `Unauthorized` | Credentials rejected. | Configuration problem. |
@@ -51,7 +52,7 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 ## Evidence rules
 
 1. `VerifiedEvidence` is built only from a provider API response the adapter fetched itself over TLS with its own credentials, never from webhook or return-URL fields.
-2. `verify_webhook` checks the signature where the provider offers one (Stripe HMAC-SHA256 with a timestamp tolerance, PayPal's verify endpoint) and returns only the `provider_ref` to fetch. Mpay24 callbacks carry no signature, so its adapter only parses the reference and the consumer must look it up.
+2. `verify_webhook` checks the signature where the provider offers one (Stripe HMAC-SHA256 with a timestamp tolerance, PayPal's verify endpoint) and returns only the `provider_ref` to fetch. Mpay24 callbacks carry no signature, so its adapter only parses the `TID` (from `query` first, since the callback is a `GET`, else from the body) and the consumer must look it up. `Mpay24Config.check_source_ip` (off by default, defense in depth) rejects a callback whose `remote_addr` is missing or not an mPAY24 confirmation source with `InvalidWebhook`.
 3. `account` in evidence is the merchant account the adapter is configured for, as the provider reports it. `reference` is the order reference the adapter sent as provider metadata, read back from the provider.
 4. Amounts convert between provider units and `Money` exactly; a provider amount with more precision than the currency exponent is `Mismatch`.
 5. Capture confirmations never become attempt evidence; they arrive as an `OperationResult` for the capture operation ([decision 0009](../decisions/0009-lifecycle-replay-and-claim-fixes.md)).
@@ -60,5 +61,6 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 
 - Configuration structs take secrets as values the caller loads; adapters read no environment variables outside `#[ignore]` sandbox tests.
 - Every network call has a timeout. A timeout after the request was written is `Ambiguous`.
-- Idempotency keys go to the provider wherever it supports them (Stripe `Idempotency-Key`, PayPal `PayPal-Request-Id`).
+- Idempotency keys go to the provider wherever it supports them (Stripe `Idempotency-Key`, PayPal `PayPal-Request-Id`). Providers without them (mPAY24) rely on the `Operation` machine never resending an operation in `Sending` or `Unknown`, and on a lookup before any retry. mPAY24 allows one credit per transaction.
+- `ExpectedPayment.reference` must be unique per attempt. The session gives `{session_id}-{n}`; mPAY24 uses it as `Tid` and PayPal as `custom_id`.
 - Unit tests run against recorded fixtures through a fake HTTP transport. Live sandbox tests are `#[ignore]`.

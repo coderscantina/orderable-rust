@@ -10,7 +10,8 @@
 //! - `capture`, `void` and `refund` send `ManualClear`, `ManualReverse` and
 //!   `ManualCredit`. `lookup_operation` reads `TransactionStatus`.
 //! - `verify_webhook` only reads the `TID` from the unsigned confirmation
-//!   callback; the consumer must look it up.
+//!   callback (its query string, or the body of a `POST`); the consumer
+//!   must look it up.
 //!
 //! mPAY24 takes no idempotency keys. The consumer's `Operation` machine
 //! never resends an operation in `Sending` or `Unknown`; it reconciles with
@@ -27,6 +28,7 @@
 //!     soap_password: "secret".into(),
 //!     environment: Environment::Test,
 //!     confirmation_url: Some("https://shop.test/mpay24/confirm".into()),
+//!     check_source_ip: false,
 //! };
 //! let client = ReqwestClient::new(Duration::from_secs(30))?;
 //! let provider: Box<dyn Provider> = Box::new(Mpay24::new(config, client)?);
@@ -126,6 +128,7 @@ impl Environment {
 ///     soap_password: "secret".into(),
 ///     environment: Environment::Test,
 ///     confirmation_url: None,
+///     check_source_ip: false,
 /// };
 /// assert!(!format!("{config:?}").contains("secret"));
 /// ```
@@ -141,6 +144,12 @@ pub struct Mpay24Config {
     /// Where mPAY24 sends its confirmation callback (MDXI
     /// `URL/Confirmation`). `None` leaves it to the merchant profile.
     pub confirmation_url: Option<String>,
+    /// Defense in depth, off by default. When on, `verify_webhook` rejects a
+    /// callback with `InvalidWebhook` unless `Webhook::remote_addr` is set
+    /// and [`Environment::is_confirmation_source`] accepts it. Callbacks are
+    /// never evidence, so leaving it off is still safe. Only turn it on when
+    /// `remote_addr` is the TCP peer, not a forwarded header.
+    pub check_source_ip: bool,
 }
 
 impl fmt::Debug for Mpay24Config {
@@ -150,6 +159,7 @@ impl fmt::Debug for Mpay24Config {
             .field("soap_password", &"<redacted>")
             .field("environment", &self.environment)
             .field("confirmation_url", &self.confirmation_url)
+            .field("check_source_ip", &self.check_source_ip)
             .finish()
     }
 }
@@ -173,6 +183,7 @@ impl fmt::Debug for Mpay24Config {
 ///     soap_password: "secret".into(),
 ///     environment: Environment::Test,
 ///     confirmation_url: None,
+///     check_source_ip: false,
 /// };
 /// assert_eq!(Mpay24::new(config, Offline).err(), Some(ProviderError::InvalidRequest));
 /// ```
@@ -559,15 +570,29 @@ impl<C: HttpClient> Provider for Mpay24<C> {
     }
 
     /// Reads `TID` from the confirmation callback. mPAY24 sends it as a
-    /// `GET`, so pass the raw query string (or the full request URL) as
-    /// `body`. Callbacks carry no signature; look the reference up.
+    /// `GET`, so it comes from `query`; a callback without a query falls
+    /// back to the body, for a `POST`. Callbacks carry no signature; look
+    /// the reference up. Never returns `None`. With `check_source_ip`, the
+    /// peer address must be one mPAY24 publishes.
     fn verify_webhook<'a>(
         &'a self,
         webhook: &'a Webhook,
-    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>> {
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>> {
         Box::pin(async move {
-            callback::tid(&webhook.body)
-                .map(|provider_ref| WebhookRef { provider_ref })
+            if self.config.check_source_ip
+                && !webhook
+                    .remote_addr
+                    .is_some_and(|addr| self.config.environment.is_confirmation_source(addr))
+            {
+                return Err(ProviderError::InvalidWebhook);
+            }
+            let raw = if webhook.query.is_empty() {
+                webhook.body.as_slice()
+            } else {
+                webhook.query.as_bytes()
+            };
+            callback::tid(raw)
+                .map(|provider_ref| Some(WebhookRef { provider_ref }))
                 .ok_or(ProviderError::InvalidWebhook)
         })
     }

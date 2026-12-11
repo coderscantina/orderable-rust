@@ -9,12 +9,13 @@ use crate::wire::Event;
 /// How far a signature timestamp may be from now, either way.
 const TOLERANCE_SECS: u64 = 300;
 
-/// Checks the signature and returns the PaymentIntent the event is about.
+/// Checks the signature and returns the PaymentIntent the event is about, or
+/// `None` for a signed event about anything else.
 pub(crate) fn verify(
     webhook: &Webhook,
     secret: &str,
     now_unix_secs: u64,
-) -> Result<WebhookRef, ProviderError> {
+) -> Result<Option<WebhookRef>, ProviderError> {
     let header = webhook
         .header("Stripe-Signature")
         .ok_or(ProviderError::InvalidWebhook)?;
@@ -53,9 +54,7 @@ pub(crate) fn verify(
         "charge" | "refund" => object.payment_intent,
         _ => None,
     };
-    provider_ref
-        .map(|provider_ref| WebhookRef { provider_ref })
-        .ok_or(ProviderError::InvalidWebhook)
+    Ok(provider_ref.map(|provider_ref| WebhookRef { provider_ref }))
 }
 
 fn decode_hex(text: &str) -> Option<Vec<u8>> {

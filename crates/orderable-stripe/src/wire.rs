@@ -126,7 +126,8 @@ pub(crate) fn status_error(status: u16, body: &[u8]) -> ProviderError {
             declined(detail)
         }
         401 | 403 => ProviderError::Unauthorized,
-        429 | 500..=599 => ProviderError::Ambiguous,
+        // 409: a concurrent request holds the idempotency key.
+        409 | 429 | 500..=599 => ProviderError::Ambiguous,
         400..=499 => ProviderError::InvalidRequest,
         _ => ProviderError::Ambiguous,
     }
