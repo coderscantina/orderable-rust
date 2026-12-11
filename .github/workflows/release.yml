@@ -1,0 +1,60 @@
+name: Release
+
+# `orderable-laravel-v0.1.1` publishes that crate, `v0.2.0` publishes all six
+# at that version in dependency order. The `release` environment waits for
+# Mike's approval, and crates.io trusts only this file in that environment.
+on:
+  push:
+    tags: ['v[0-9]*', 'orderable*-v[0-9]*']
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The tag is on main and matches the manifests
+        id: tag
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+          tag="$GITHUB_REF_NAME"
+          case "$tag" in
+            v*) crate=""; version="${tag#v}" ;;
+            *) crate="${tag%-v*}"; version="${tag##*-v}" ;;
+          esac
+          versions=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | "\(.name) \(.version)"')
+          echo "$versions"
+          if [ -n "$crate" ]; then
+            grep -qx "$crate $version" <<<"$versions" \
+              || { echo "::error::$crate is not at $version"; exit 1; }
+          elif awk -v v="$version" '$2 != v' <<<"$versions" | grep .; then
+            echo "::error::a v tag releases every crate, all must be at $version"
+            exit 1
+          fi
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      # orderable-laravel builds only with a database driver, so its
+      # verification build turns one on.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATE: ${{ steps.tag.outputs.crate }}
+        run: |
+          case "$CRATE" in
+            "") cargo publish --workspace --features orderable-laravel/sqlite ;;
+            orderable-laravel) cargo publish -p orderable-laravel --features sqlite ;;
+            *) cargo publish -p "$CRATE" ;;
+          esac

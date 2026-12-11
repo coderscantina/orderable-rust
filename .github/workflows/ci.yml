@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,6 +32,17 @@ jobs:
           echo "$tree"
           test "$(echo "$tree" | wc -l)" -eq 1
           echo "$tree" | grep -q '^orderable v'
+
+  # Compares each crate's public API with its last crates.io release, so a
+  # breaking change can't ship under a patch or minor version.
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # orderable-laravel builds only with a database driver.
+          feature-group: all-features
 
   msrv:
     runs-on: ubuntu-latest
