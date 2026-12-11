@@ -131,7 +131,7 @@ Not verified: the MySQL suite (no server here), the job locks and timeouts in a 
 
 ## Final hardening round
 
-Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.md). Item 6 (`Checkout::cancel` through the session's one-step cancel) waits for the core change.
+Items 4 to 8 of [decision 0010](../decisions/0010-final-hardening-round.md).
 
 ### Laravel Rust 0.3 (item 8)
 
@@ -159,6 +159,12 @@ Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.m
 - `ExpireSessions` gets a first step: paying sessions with `authorized_at` older than the TTL, 100 a pass, oldest `updated_at` first, under the job's existing lock. For an `Authorized` last attempt without a claim it looks the payment up. A `Paid` answer whose reference, account and currency match takes an `Expiry` claim and sends `FoundCaptured` with the reported amount in one transaction, so the session is paid with `FinalizeOrder` and `ConvertHolds`; the claim's operation id names no row, since nothing is sent. Otherwise it reuses `Checkout::claim` with `ClaimKind::Expiry` and a claimed void, so the void runs through the outbox and its answer feeds `VoidSucceeded` or `ClaimedOperationFailed` like a staff void. A session whose attempt holds another claim is touched and waits. The step runs before the `Expire` step, which ends a voided session in the same pass when the queue runs the void inline, or the next pass otherwise.
 - A lookup that finds the payment `Paid` with another reference, account or currency is reported (as a 500, so it reaches the reporters) and nothing changes.
 - Scenarios `an_old_authorization_is_voided` (no void at two hours, one void past three days, the session ends `Expired` with one `UnwindProvisionalOrder` and one `ReleaseHolds`) and `an_old_authorization_already_captured_is_paid` (the provider reports a capture: no void, the attempt is `Paid` for the full amount, one `FinalizeOrder`, one `ConvertHolds`).
+
+### One-step cancel (item 6)
+
+- `record_effects` routes `StartCancellationVoid { number, operation_id, provider_tx_id }` to a `void` operation on the attempt's provider instead of the hooks. `Checkout::cancel` on an authorized session now ends it `Cancelled` once the void answers; its docs and `Checkout::void`'s no longer describe void-then-cancel.
+- The row id is a ULID, not the claim's `{id}-{n}-cancel`. The id columns are `string(26)` and the id is the provider idempotency key, while the claim id grows with the app's session id; and a retried void needs a fresh key anyway, since a provider replays a failed answer for a reused one. So the `void` request's `claimed: bool` became `claim: Option<String>`, the claim's operation id, and the follow-up names it. Staff and expiry voids store their own row id there. The JSON shape changes, which is free before 0.1.0.
+- Scenario `an_authorized_session_is_cancelled_in_one_step`: one void, the session and attempt `Cancelled`, one `UnwindProvisionalOrder`, one `ReleaseHolds`.
 
 ### Checks run
 

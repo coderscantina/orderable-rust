@@ -1096,3 +1096,36 @@ pub async fn an_old_authorization_already_captured_is_paid(app: Application) {
         1
     );
 }
+
+fn unwound(effect: &SessionEffect) -> bool {
+    matches!(
+        effect,
+        SessionEffect::Attempt {
+            effect: AttemptEffect::UnwindProvisionalOrder,
+            ..
+        }
+    )
+}
+
+fn released(effect: &SessionEffect) -> bool {
+    matches!(effect, SessionEffect::ReleaseHolds { .. })
+}
+
+pub async fn an_authorized_session_is_cancelled_in_one_step(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let hooks = app.resolve::<Recorder>().await;
+
+    checkout.cancel("checkout-17").await.unwrap();
+
+    let cancelled = session(&checkout, "checkout-17").await;
+    assert_eq!(cancelled.stage, SessionStage::Cancelled);
+    assert!(matches!(
+        cancelled.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    let fake = app.resolve::<FakeState>().await;
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.count(unwound), 1);
+    assert_eq!(hooks.count(released), 1);
+}

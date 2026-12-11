@@ -652,13 +652,15 @@ impl Checkout {
             .map(|(evidence, _)| evidence)
             .filter(|evidence| evidence.outcome == ProviderOutcome::Paid);
         let Some(evidence) = captured else {
-            self.claim(session_id, ClaimKind::Expiry, |provider_tx_id, currency| {
-                OperationRequest::Void {
+            self.claim(
+                session_id,
+                ClaimKind::Expiry,
+                |provider_tx_id, currency, claim| OperationRequest::Void {
                     provider_tx_id,
                     currency,
-                    claimed: true,
-                }
-            })
+                    claim: Some(claim),
+                },
+            )
             .await?;
             return Ok(());
         };
@@ -988,9 +990,10 @@ fn attempt_event(row: &OperationRow, event: AttemptEvent) -> Option<SessionEvent
 }
 
 /// What a final capture, refund or void answer means for the session: a
-/// claimed capture or void settles or releases its claim, a cancellation
-/// refund that succeeded settles its obligation, with the provider's amount
-/// when it reports one. Compensations change nothing.
+/// capture settles or releases its claim under its own id, a claimed void
+/// under the claim it stores, a cancellation refund that succeeded settles
+/// its obligation, with the provider's amount when it reports one.
+/// Compensations change nothing.
 fn operation_follow_up(
     row: &OperationRow,
     outcome: OperationOutcome,
@@ -1014,13 +1017,31 @@ fn operation_follow_up(
                 },
             )
         }
-        (OperationRequest::Void { claimed: true, .. }, OperationOutcome::Succeeded) => {
-            attempt_event(row, AttemptEvent::VoidSucceeded { operation_id })
+        (
+            OperationRequest::Void {
+                claim: Some(claim), ..
+            },
+            OperationOutcome::Succeeded,
+        ) => attempt_event(
+            row,
+            AttemptEvent::VoidSucceeded {
+                operation_id: claim.clone(),
+            },
+        ),
+        (OperationRequest::Capture { .. }, OperationOutcome::Failed) => {
+            attempt_event(row, AttemptEvent::ClaimedOperationFailed { operation_id })
         }
         (
-            OperationRequest::Capture { .. } | OperationRequest::Void { claimed: true, .. },
+            OperationRequest::Void {
+                claim: Some(claim), ..
+            },
             OperationOutcome::Failed,
-        ) => attempt_event(row, AttemptEvent::ClaimedOperationFailed { operation_id }),
+        ) => attempt_event(
+            row,
+            AttemptEvent::ClaimedOperationFailed {
+                operation_id: claim.clone(),
+            },
+        ),
         _ => None,
     }
 }

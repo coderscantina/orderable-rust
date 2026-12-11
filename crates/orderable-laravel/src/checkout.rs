@@ -354,6 +354,15 @@ impl Checkout {
 
     /// Cancels the checkout before payment and releases its holds.
     ///
+    /// A session whose last attempt is `Authorized` cancels in one step: the
+    /// session takes a `Cancellation` claim and this queues the void. The
+    /// returned state is still `Paying`; once the provider confirms the void,
+    /// the session ends `Cancelled` with the provisional order unwound and the
+    /// holds released. When the provider captured after all, the capture is
+    /// refunded and the session ends `Cancelled` too. A void that fails keeps
+    /// the claim; [`retry_cancel`](Self::retry_cancel) sends it again. A
+    /// held claim refuses with `ClaimConflict`.
+    ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
     /// checkout.cancel("checkout-17").await?;
@@ -430,7 +439,7 @@ impl Checkout {
     /// # Ok(()) }
     /// ```
     pub async fn capture(&self, session_id: &str, amount: Money) -> laravel::Result<SessionState> {
-        self.claim(session_id, ClaimKind::Capture, |provider_tx_id, _| {
+        self.claim(session_id, ClaimKind::Capture, |provider_tx_id, _, _| {
             OperationRequest::Capture {
                 provider_tx_id,
                 amount,
@@ -439,10 +448,10 @@ impl Checkout {
         .await
     }
 
-    /// Voids an authorized payment. Takes a `Void` claim and queues the void
-    /// in one transaction. Once the provider confirms, the attempt is
-    /// cancelled and the session is quoted again; [`cancel`](Self::cancel)
-    /// then ends it.
+    /// Voids an authorized payment and keeps the session open. Takes a
+    /// `Void` claim and queues the void in one transaction. Once the provider
+    /// confirms, the attempt is cancelled and the session is quoted again for
+    /// another attempt. To end the session, use [`cancel`](Self::cancel).
     ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
@@ -450,13 +459,15 @@ impl Checkout {
     /// # Ok(()) }
     /// ```
     pub async fn void(&self, session_id: &str) -> laravel::Result<SessionState> {
-        self.claim(session_id, ClaimKind::Void, |provider_tx_id, currency| {
-            OperationRequest::Void {
+        self.claim(
+            session_id,
+            ClaimKind::Void,
+            |provider_tx_id, currency, claim| OperationRequest::Void {
                 provider_tx_id,
                 currency,
-                claimed: true,
-            }
-        })
+                claim: Some(claim),
+            },
+        )
         .await
     }
 
@@ -516,12 +527,13 @@ impl Checkout {
     }
 
     /// Takes a claim of `kind` on the authorized last attempt and queues the
-    /// operation `request` builds from its transaction and currency.
+    /// operation `request` builds from its transaction, currency and the
+    /// claim's operation id, which is the new row's id.
     pub(crate) async fn claim(
         &self,
         session_id: &str,
         kind: ClaimKind,
-        request: impl Fn(String, Currency) -> OperationRequest + Clone,
+        request: impl Fn(String, Currency, String) -> OperationRequest + Clone,
     ) -> laravel::Result<SessionState> {
         let state = self
             .transact(async |tx| {
@@ -555,7 +567,7 @@ impl Checkout {
                     OperationKind::Void
                 };
                 let currency = expected.amount.currency();
-                let op_request = request(provider_tx_id.clone(), currency);
+                let op_request = request(provider_tx_id.clone(), currency, id.clone());
                 if let OperationRequest::Capture { amount, .. } = op_request {
                     if amount.currency() != currency || amount.minor() <= 0 {
                         return Err(refused(TransitionError::InvalidTransition));
@@ -712,6 +724,16 @@ impl Checkout {
                     cancellation_id,
                     effect: CancellationEffect::QueueObligationOperations,
                 } => obligation_route(tx, state, cancellation_id).await?,
+                SessionEffect::StartCancellationVoid {
+                    number,
+                    operation_id,
+                    provider_tx_id,
+                } => {
+                    let id =
+                        insert_cancellation_void(tx, state, *number, operation_id, provider_tx_id)
+                            .await?;
+                    Route::Operation(id)
+                }
                 _ => Route::Hook,
             };
             let operation_id = match route {
@@ -793,7 +815,7 @@ impl Checkout {
                 let request = OperationRequest::Void {
                     provider_tx_id: provider_tx_id.clone(),
                     currency: state.quote.total().currency(),
-                    claimed: false,
+                    claim: None,
                 };
                 return compensate(
                     tx,
@@ -1133,6 +1155,46 @@ async fn compensate(
     )
     .await?;
     Ok(Route::Operation(id))
+}
+
+/// A `void` of attempt `number`'s authorization under the session's
+/// `Cancellation` claim `claim`, on the attempt's provider. The row gets a
+/// fresh id, which is also the provider idempotency key, so a retry after a
+/// failed void is a new request; the follow-up names `claim`.
+async fn insert_cancellation_void(
+    tx: &mut Transaction<'_>,
+    state: &SessionState,
+    number: u32,
+    claim: &str,
+    provider_tx_id: &str,
+) -> laravel::Result<String> {
+    let payment = store::payment_operation(tx, &state.id, number)
+        .await?
+        .ok_or_else(|| laravel::Error::msg("the attempt has no provider payment"))?;
+    let currency = mode_and_expected(attempt(state, number)?)
+        .1
+        .amount
+        .currency();
+    let id = store::new_operation_id();
+    store::insert_operation(
+        tx,
+        &id,
+        NewOperation {
+            session_id: &state.id,
+            attempt: Some(number),
+            cancellation_id: None,
+            kind: OperationKind::Void,
+            provider: &payment.provider,
+            provider_tx_id: Some(provider_tx_id),
+            request: OperationRequest::Void {
+                provider_tx_id: provider_tx_id.to_owned(),
+                currency,
+                claim: Some(claim.to_owned()),
+            },
+        },
+    )
+    .await?;
+    Ok(id)
 }
 
 /// A cancellation's refund against the paid attempt's provider, or the

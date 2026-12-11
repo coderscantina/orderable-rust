@@ -126,6 +126,7 @@ Every `Checkout` call runs one database transaction:
 | `Attempt { n, StartConfirmOperation }` | operation `confirm` on attempt `n`'s provider and payment; refused with `InvalidTransition`, rolling the transition back, while attempt `n` has a `confirm` in `queued`, `sending`, `pending` or `unknown` |
 | `Attempt { n, StartCompensationRefund { amount, provider_tx_id } }` | insert into `orderable_compensations` in a savepoint; a unique violation means the compensation exists and nothing more is recorded; otherwise operation `refund` plus outbox row |
 | `Attempt { n, StartCompensationVoid { provider_tx_id } }` | the same, as operation `void` |
+| `StartCancellationVoid { number, operation_id, provider_tx_id }` | operation `void` on attempt `number`'s provider with `claim: operation_id`, plus an outbox row pointing at it. The row gets a fresh ULID like every operation, see [cancellation voids](#cancellation-voids) |
 | `Attempt { n, ScheduleReconciliation }` | nothing: the reconciliation job finds the `Unknown` attempt and operation |
 | `Cancellation { id, QueueObligationOperations }` | operation `refund` of the cancellation's `obligations_total` against the paid attempt's `provider_tx_id`, when the paid attempt has a provider; otherwise (invoice, free) an outbox row for the hooks, which refund by hand and send `RefundSucceeded` through `apply` |
 | everything else | an outbox row for the hooks |
@@ -140,7 +141,7 @@ Attempt `n`'s provider is the provider of its `payment` or `authorization` opera
 - `confirm`: `expected`, `provider_ref`.
 - `capture`: `provider_tx_id`, `amount`.
 - `refund`: `provider_tx_id`, `amount`.
-- `void`: `provider_tx_id`, `currency` (for `OperationLookup.currency`), `claimed` (true under the attempt's `Void` claim, false for a compensation).
+- `void`: `provider_tx_id`, `currency` (for `OperationLookup.currency`), `claim`: the operation id of the attempt claim the void runs under, which its follow-up names, or `null` for a compensation. A staff or expiry void's claim is its own row id; a cancellation void's is the session's `{id}-{n}-cancel`.
 - `cancel_start`: `provider_ref`, the attempt's provider payment.
 
 ## Effect runner
@@ -188,9 +189,13 @@ Follow-ups of a final capture, refund or void answer:
 | Operation | `Succeeded` | `Failed` |
 | --- | --- | --- |
 | `capture` (always claimed) | `CaptureSucceeded { operation_id, captured }`, with the provider's amount when it reports one | `ClaimedOperationFailed { operation_id }` |
-| `void` with `claimed` | `VoidSucceeded { operation_id }` | `ClaimedOperationFailed { operation_id }` |
+| `void` with a `claim` | `VoidSucceeded { operation_id: claim }` | `ClaimedOperationFailed { operation_id: claim }` |
 | cancellation `refund` | `RefundSucceeded { cancellation_id, operation_id, amount }`, with the provider's amount when it reports one | none; `retry_refund` queues a new one |
 | compensation `refund` or `void` | none | none |
+
+### Cancellation voids
+
+`Cancel` on a session whose last attempt `n` is `Authorized` takes a `Cancellation` claim with the operation id `{id}-{n}-cancel` and emits `StartCancellationVoid` ([session contract](session.md#cancelling-an-authorization)). The adapter doesn't use that id as the row id: `orderable_operations.id` is 26 characters and the provider idempotency key, and an app's session id makes `{id}-{n}-cancel` arbitrarily long. The void row gets a ULID and stores the claim's id in `request.claim`, and its follow-up names the claim. `VoidSucceeded` ends the session `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds`.
 
 ## Routes
 
@@ -268,7 +273,7 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `open(id, quote)` | `SessionState::open`; an existing id is `InvalidTransition` |
 | `start_payment(id, PaymentRequest { mode, provider, account, quote, description })` | `StartPayment`; returns `PaymentStart::QuoteChanged { revision }` or `PaymentStart::Started(Box<Payment>)` |
 | `accept_quote(id, revision)` | `AcceptQuote` |
-| `cancel(id)` | `Cancel` |
+| `cancel(id)` | `Cancel`. On an `Authorized` last attempt the session takes the `Cancellation` claim and stays `Paying` until the [cancellation void](#cancellation-voids) settles, then ends `Cancelled` |
 | `cancel_lines(id, cancellation_id, lines)` | `CancelLines` |
 | `capture(id, amount)` | `AcquireClaim { kind: Capture }` on the authorized last attempt plus a `capture` operation, in one transaction; the provider's answer sends `CaptureSucceeded` or `ClaimedOperationFailed` |
 | `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again |
@@ -286,5 +291,5 @@ Integration tests run on in-memory SQLite through `#[laravel::test]` and `refres
 
 ## Out of scope
 
-- Cancelling an authorized session in one step. The session refuses a `Cancellation` claim through `Attempt` and refuses `Cancel` while paying, so a full cancellation is `void`, then `cancel` once the session is quoted again. Partial cancellation of an authorized attempt (a smaller capture) is `capture` with the kept amount.
+- Partial cancellation of an authorized attempt. Capture the kept amount with `capture` instead.
 - Resending an `Unknown` capture, refund, void, confirm or cancel_attempt. Only starts are sent again, since starting never moves money; the others end through a lookup or `resolve_operation`.

@@ -73,12 +73,14 @@ pub(crate) enum OperationRequest {
         provider_tx_id: String,
         amount: Money,
     },
-    /// `claimed` is true for a void under the attempt's claim, false for a
-    /// compensation.
+    /// `claim` is the operation id of the attempt claim the void runs under,
+    /// which its follow-up names; `None` for a compensation. A capture,
+    /// staff or expiry void's claim is its own row id; a cancellation void's
+    /// is the session's `{id}-{n}-cancel`, shared by every retry.
     Void {
         provider_tx_id: String,
         currency: Currency,
-        claimed: bool,
+        claim: Option<String>,
     },
     /// Ends an abandoned attempt's provider payment.
     CancelStart { provider_ref: String },
