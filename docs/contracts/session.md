@@ -25,7 +25,7 @@ A plain struct, so the fields every stage shares are written once:
 - `requotes: BTreeMap<String, RequoteRecord>`: every applied requote by requote id.
 - `stage: SessionStage`.
 
-`RequoteRecord { revision: u32, total: Money }` is one applied requote: the session revision of the quote it put in force and that quote's total.
+`RequoteRecord { revision: u32, total: Money, refund_by_hand: bool }` is one applied requote: the session revision of the quote it put in force, that quote's total, and whether its refund goes out by hand.
 
 `SessionState::open(id, quote) -> Result<(SessionState, Vec<SessionEffect>), TransitionError>` opens a session on the quote the customer accepted: `Quoted { offered: None }`, revision 1, no attempts, no requotes, effects `[AcquireHolds { session_id }]`. An empty `id` returns `InvalidTransition`.
 
@@ -53,7 +53,7 @@ The attempt's `ExpectedPayment.amount` is the accepted quote's `total()` when th
 - `Expire`: the consumer's expiry job decided the session timed out. The session reads no clock.
 - `Cancel`: the customer cancelled the checkout before paying. On an `Authorized` attempt it starts the void, see [cancelling an authorization](#cancelling-an-authorization).
 - `CancelLines { cancellation_id: String, lines: BTreeMap<String, u32> }`: cancel line quantities of a paid order, by line key.
-- `Requote { requote_id: String, quote: Quote }`: replace the quote in force with `quote`, the price of the whole order as it stands now, see [requotes](#requotes). `requote_id` is the consumer's idempotency key.
+- `Requote { requote_id: String, quote: Quote, refund_by_hand: bool }`: replace the quote in force with `quote`, the price of the whole order as it stands now, see [requotes](#requotes). `requote_id` is the consumer's idempotency key. `refund_by_hand` asks the consumer to refund a lower total by hand instead of through the payment's provider; the session owes the refund the same way either way and only records the choice. See [decision 0012](../decisions/0012-payment-form-and-requote.md).
 - `RefundSucceeded { cancellation_id: String, operation_id: String, amount: Money }`: a refund operation for a cancellation succeeded. A requote's refund settles the same way, with the requote id as `cancellation_id`.
 
 ### `SessionEffect`
@@ -111,7 +111,7 @@ A failed or cancelled attempt keeps the holds, so the customer can retry without
 | `Paid` | `Requote { requote_id, quote }` | as above with `change < 0`, `refund = -change - min(due, -change)`, every `obligations_total` plus `refund` is at most the paid attempt's `captured` | as above with `due - min(due, -change)` and, when `refund > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }`, `state` from `Recorded { obligations_total: refund }` + `Apply` | `[ApplyRequote { requote_id }]`, then `Cancellation { requote_id, QueueObligationOperations }` when `refund > 0` |
 | `Paying` | `Requote { requote_id, quote }` | the last attempt `n` is `Pending(Invoice)`, non-empty `requote_id` new to `requotes`, `quote` in the session's currency, `RepriceInvoice { amount: quote.total() }` accepts, the attempt stays `Pending` | `Paying` with `quote`, `revision + 1`, `requotes[requote_id]`, attempt `n` expecting `quote.total()` | `[AcquireHolds, ApplyRequote { requote_id }]` |
 | `Paying` | `Requote { requote_id, quote }` | as above, the settlements already cover `quote.total()` and the attempt ends `Paid` | `Paid { due: 0 }` with `quote`, `revision + 1`, `requotes[requote_id]` and, when `excess = settled() - quote.total() > 0`, `cancellations[requote_id] = { lines: {}, revision + 1, state }` owing `excess` | `[AcquireHolds, ApplyRequote { requote_id }, Attempt { n, MarkOrderPaid }, ConvertHolds]`, then `Cancellation { requote_id, QueueObligationOperations }` when `excess > 0` |
-| `Paying`, `Paid` | `Requote { requote_id, quote }` | `requote_id` known to `requotes` with the same quote | unchanged (replay) | `[]` |
+| `Paying`, `Paid` | `Requote { requote_id, quote, refund_by_hand }` | `requote_id` known to `requotes` with the same quote and `refund_by_hand` | unchanged (replay) | `[]` |
 
 Any other `(stage, event)` pair returns `InvalidTransition`. Errors from the composed machines pass through unchanged, for example `EvidenceMismatch` from an attempt or `OverSettlement` from a refund.
 
@@ -160,7 +160,7 @@ On a pending invoice the new total is what the invoice is due for. The session s
 Replays and ids:
 
 - `requote_id` is non-empty and shares one namespace with cancellation ids. A requote under an id a cancellation has, or a `CancelLines` under an id a requote has, returns `InvalidTransition`.
-- A known `requote_id` with the same quote changes nothing and emits nothing. With another quote it returns `InvalidTransition`. The newest requote is compared with the whole quote. An earlier one is compared by its recorded total only, since the session keeps one quote.
+- A known `requote_id` with the same quote and `refund_by_hand` changes nothing and emits nothing. With another quote or route it returns `InvalidTransition`. The newest requote is compared with the whole quote. An earlier one is compared by its recorded total only, since the session keeps one quote.
 - A replay is answered before the event's other guards, in `Paying` and `Paid`.
 
 Every other stage returns `InvalidTransition`:
@@ -226,9 +226,9 @@ Guard order: stored state, then stage, then the event's own guards, then the com
 With `feature = "serde"`, every session type derives `Serialize` and `Deserialize` without floats.
 
 - `SessionState`, `RequoteRecord` and `OrderCancellation` are plain structs with their field names: `{"id":"checkout-17","quote":{"schema_version":1,...},"revision":1,"attempts":[...],"requotes":{},"stage":{"type":"quoted","offered":null}}`. Every key is required, including `requotes` and `OrderCancellation.revision`.
-- `requotes` is a JSON object from requote id to record, sorted by id: `{"change-1":{"revision":2,"total":{"minor":10500,"currency":{"code":"EUR","exponent":2}}}}`.
+- `requotes` is a JSON object from requote id to record, sorted by id: `{"change-1":{"revision":2,"total":{"minor":10500,"currency":{"code":"EUR","exponent":2}},"refund_by_hand":false}}`.
 - `Paid` carries `due` as `Money`, required: `{"type":"paid","cancellations":{"change-1":{"lines":{},"revision":2,"state":{"type":"applied",...}}},"due":{"minor":0,"currency":{"code":"EUR","exponent":2}}}`.
 - `SessionStage`, `SessionEvent` and `SessionEffect` are internally tagged by a snake_case `"type"` key, including unit variants: `{"type":"paying"}`, `{"type":"expire"}`.
-- Wrapped lifecycle values keep their own shapes under a named key: `{"type":"attempt","number":1,"event":{"type":"send_ambiguous"}}`, `{"type":"attempt","number":1,"effect":{"type":"start_provider_operation"}}`, `{"type":"cancellation","cancellation_id":"c1","effect":"apply_order_cancellation"}`. `StartCancellationVoid` is flat: `{"type":"start_cancellation_void","number":1,"operation_id":"checkout-17-1-cancel","provider_tx_id":"tx_1"}`. So are the requote event and effect: `{"type":"requote","requote_id":"change-1","quote":{"schema_version":1,...}}` and `{"type":"apply_requote","requote_id":"change-1"}`.
+- Wrapped lifecycle values keep their own shapes under a named key: `{"type":"attempt","number":1,"event":{"type":"send_ambiguous"}}`, `{"type":"attempt","number":1,"effect":{"type":"start_provider_operation"}}`, `{"type":"cancellation","cancellation_id":"c1","effect":"apply_order_cancellation"}`. `StartCancellationVoid` is flat: `{"type":"start_cancellation_void","number":1,"operation_id":"checkout-17-1-cancel","provider_tx_id":"tx_1"}`. So are the requote event and effect: `{"type":"requote","requote_id":"change-1","quote":{"schema_version":1,...},"refund_by_hand":false}` and `{"type":"apply_requote","requote_id":"change-1"}`.
 - `Quoted.offered` serializes as `null` when empty and its key is required on deserialize. Line maps (`CancelLines.lines`, `OrderCancellation.lines`) are JSON objects from line key to quantity, sorted by key.
 - Quotes load through `Quote`'s own deserializer, which re-checks every invariant and rejects unknown fields. The session types themselves, like the lifecycle types, do not reject unknown fields and do no cross-field validation on load; the stored state checks above run on the next transition.

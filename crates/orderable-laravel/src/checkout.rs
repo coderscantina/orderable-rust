@@ -481,14 +481,17 @@ impl Checkout {
     /// On a paid session a lower total refunds the difference under
     /// `requote_id`, against the paid attempt's provider or through the
     /// hooks like a cancellation's refund, and
-    /// [`retry_refund`](Self::retry_refund) retries it. A higher total is
+    /// [`retry_refund`](Self::retry_refund) retries it. With
+    /// `refund_by_hand` the refund always goes to the hooks as
+    /// `QueueObligationOperations`, `retry_refund` refuses it, and the app
+    /// reports it with `RefundSucceeded` once office refunded. A higher total is
     /// recorded as due (`SessionStage::Paid.due`) and collected by hand. On
     /// a pending invoice the new total is what the invoice is due for. A
     /// replay with the same id and quote changes nothing.
     ///
     /// ```no_run
     /// # async fn example(checkout: &orderable_laravel::Checkout, repriced: orderable::Quote) -> laravel::Result<()> {
-    /// checkout.requote("checkout-17", "change-1", repriced).await?;
+    /// checkout.requote("checkout-17", "change-1", repriced, false).await?;
     /// # Ok(()) }
     /// ```
     pub async fn requote(
@@ -496,10 +499,12 @@ impl Checkout {
         session_id: &str,
         requote_id: &str,
         quote: Quote,
+        refund_by_hand: bool,
     ) -> laravel::Result<SessionState> {
         let event = SessionEvent::Requote {
             requote_id: requote_id.to_owned(),
             quote,
+            refund_by_hand,
         };
         self.apply(session_id, event).await
     }
@@ -1431,13 +1436,20 @@ async fn queue_refund(
 
 /// A refund operation of `amount` for a cancellation, against the paid
 /// attempt's provider transaction. `None` when the session was paid without
-/// a provider.
+/// a provider or the requote asked for a refund by hand.
 async fn insert_refund(
     tx: &mut Transaction<'_>,
     state: &SessionState,
     cancellation_id: &str,
     amount: Money,
 ) -> laravel::Result<Option<String>> {
+    if state
+        .requotes
+        .get(cancellation_id)
+        .is_some_and(|requote| requote.refund_by_hand)
+    {
+        return Ok(None);
+    }
     let number = attempt_number(state.attempts.len())?;
     let Some(AttemptState::Paid {
         provider_tx_id: Some(provider_tx_id),

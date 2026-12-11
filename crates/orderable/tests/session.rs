@@ -134,6 +134,7 @@ fn requote(id: &str, quote: Quote) -> SessionEvent {
     SessionEvent::Requote {
         requote_id: id.into(),
         quote,
+        refund_by_hand: false,
     }
 }
 
@@ -821,7 +822,8 @@ fn a_lower_requote_refunds_the_difference_under_its_id() {
         state.requotes["q1"],
         RequoteRecord {
             revision: 2,
-            total: money(10_500)
+            total: money(10_500),
+            refund_by_hand: false,
         }
     );
     let SessionStage::Paid { cancellations, due } = &state.stage else {
@@ -936,6 +938,13 @@ fn a_replayed_requote_changes_nothing() {
         requote("q1", priced(4_000)),
         TransitionError::InvalidTransition,
     );
+    // The refund route is part of the requote.
+    let by_hand = SessionEvent::Requote {
+        requote_id: "q1".into(),
+        quote: priced(4_500),
+        refund_by_hand: true,
+    };
+    refused(&first, by_hand, TransitionError::InvalidTransition);
 
     // A superseded requote is still a replay, known by its total.
     let (second, _) = step(&first, requote("q2", priced(5_000)));
@@ -1279,7 +1288,7 @@ mod serde {
         assert_eq!(json["revision"], 2);
         assert_eq!(
             json["requotes"],
-            json!({"q1": {"revision": 2, "total": serde_json::to_value(money(12_500)).unwrap()}})
+            json!({"q1": {"revision": 2, "total": serde_json::to_value(money(12_500)).unwrap(), "refund_by_hand": false}})
         );
         assert_eq!(
             json["stage"]["due"],

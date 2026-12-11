@@ -213,6 +213,7 @@ fn event(state: &SessionState, seed: &Seed) -> SessionEvent {
         35..=40 => SessionEvent::Requote {
             requote_id: id(if seed.perturb { "c" } else { "q" }),
             quote: requotes()[usize::from(seed.pick) % requotes().len()].clone(),
+            refund_by_hand: seed.number % 2 == 1,
         },
         7..=10 => {
             // Mostly a cancellation or requote the session knows, so their

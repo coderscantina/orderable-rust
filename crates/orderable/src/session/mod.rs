@@ -96,14 +96,14 @@ pub struct SessionState {
     pub stage: SessionStage,
 }
 
-/// One applied requote: the revision it put in force and that quote's
-/// total.
+/// One applied requote: the revision it put in force, that quote's total,
+/// and whether its refund goes out by hand.
 ///
 /// ```
 /// use orderable::session::RequoteRecord;
 /// use orderable::{Currency, Money};
 ///
-/// let record = RequoteRecord { revision: 2, total: Money::new(9_000, Currency::new("EUR", 2)?) };
+/// let record = RequoteRecord { revision: 2, total: Money::new(9_000, Currency::new("EUR", 2)?), refund_by_hand: false };
 /// assert_eq!(record.revision, 2);
 /// # Ok::<(), orderable::Error>(())
 /// ```
@@ -114,6 +114,9 @@ pub struct RequoteRecord {
     pub revision: u32,
     /// Total of that quote.
     pub total: Money,
+    /// The requote's refund, if any, goes out by hand instead of through
+    /// the payment's provider.
+    pub refund_by_hand: bool,
 }
 
 /// Where a checkout session stands.
@@ -273,7 +276,7 @@ pub enum SessionEvent {
     /// # let (paid, _) = transition_session(&session, SessionEvent::Attempt { number: 1, event: AttemptEvent::VerifiedOutcome(evidence) })?;
     ///
     /// // Office moved the paid order to a cheaper date: 90.00 instead of 100.00.
-    /// let requote = SessionEvent::Requote { requote_id: "change-1".into(), quote: price(4_500)? };
+    /// let requote = SessionEvent::Requote { requote_id: "change-1".into(), quote: price(4_500)?, refund_by_hand: false };
     /// let (session, effects) = transition_session(&paid, requote)?;
     /// assert_eq!(session.quote.total(), Money::new(9_000, eur));
     /// assert_eq!(
@@ -294,6 +297,11 @@ pub enum SessionEvent {
         requote_id: String,
         /// The new price of the whole order.
         quote: Quote,
+        /// Refund a lower total by hand instead of through the payment's
+        /// provider. The session owes the refund either way; the consumer
+        /// picks the route and reports it with
+        /// [`SessionEvent::RefundSucceeded`].
+        refund_by_hand: bool,
     },
     /// A refund operation for a cancellation or a requote succeeded.
     RefundSucceeded {
@@ -510,10 +518,29 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
         (S::Quoted { .. }, E::Expire) => end(state, S::Expired),
         (S::Quoted { .. }, E::Cancel) => end(state, S::Cancelled),
         (S::Paying, E::Cancel) => cancel_authorized(state),
-        (S::Paying, E::Requote { requote_id, quote }) => requote_invoice(state, requote_id, quote),
-        (S::Paid { cancellations, due }, E::Requote { requote_id, quote }) => {
-            requote_paid(state, cancellations, *due, requote_id, quote)
-        }
+        (
+            S::Paying,
+            E::Requote {
+                requote_id,
+                quote,
+                refund_by_hand,
+            },
+        ) => requote_invoice(state, requote_id, quote, refund_by_hand),
+        (
+            S::Paid { cancellations, due },
+            E::Requote {
+                requote_id,
+                quote,
+                refund_by_hand,
+            },
+        ) => requote_paid(
+            state,
+            cancellations,
+            *due,
+            requote_id,
+            quote,
+            refund_by_hand,
+        ),
         (
             S::Paid { cancellations, due },
             E::CancelLines {
@@ -958,6 +985,7 @@ fn requote_revision(
     state: &SessionState,
     requote_id: &str,
     quote: &Quote,
+    refund_by_hand: bool,
 ) -> Result<Option<u32>, TransitionError> {
     if requote_id.is_empty() || quote.total().currency() != state.quote.total().currency() {
         return Err(TransitionError::InvalidTransition);
@@ -969,11 +997,12 @@ fn requote_revision(
             .map(Some)
             .ok_or(TransitionError::InvalidTransition);
     };
-    let replay = if record.revision == state.revision {
+    let same_quote = if record.revision == state.revision {
         *quote == state.quote
     } else {
         quote.total() == record.total
     };
+    let replay = same_quote && record.refund_by_hand == refund_by_hand;
     if replay {
         Ok(None)
     } else {
@@ -982,12 +1011,19 @@ fn requote_revision(
 }
 
 /// The session with `quote` in force as requote `requote_id`.
-fn requoted(state: &SessionState, requote_id: String, quote: Quote, revision: u32) -> SessionState {
+fn requoted(
+    state: &SessionState,
+    requote_id: String,
+    quote: Quote,
+    revision: u32,
+    refund_by_hand: bool,
+) -> SessionState {
     let mut next = state.clone();
     next.requotes.insert(
         requote_id,
         RequoteRecord {
             revision,
+            refund_by_hand,
             total: quote.total(),
         },
     );
@@ -1039,8 +1075,9 @@ fn requote_paid(
     due: Money,
     requote_id: String,
     quote: Quote,
+    refund_by_hand: bool,
 ) -> Transition {
-    let Some(revision) = requote_revision(state, &requote_id, &quote)? else {
+    let Some(revision) = requote_revision(state, &requote_id, &quote, refund_by_hand)? else {
         return Ok((state.clone(), vec![]));
     };
     if cancellations.contains_key(&requote_id) {
@@ -1088,7 +1125,7 @@ fn requote_paid(
         revision,
         refund,
     )?;
-    let mut next = requoted(state, requote_id, quote, revision);
+    let mut next = requoted(state, requote_id, quote, revision, refund_by_hand);
     next.stage = SessionStage::Paid { cancellations, due };
     Ok((next, effects))
 }
@@ -1096,12 +1133,17 @@ fn requote_paid(
 /// `Requote` on a paying session: only a pending invoice takes it. The new
 /// total is what the invoice is due for, and an invoice already settled up
 /// to it is paid, with the money settled beyond it owed back.
-fn requote_invoice(state: &SessionState, requote_id: String, quote: Quote) -> Transition {
+fn requote_invoice(
+    state: &SessionState,
+    requote_id: String,
+    quote: Quote,
+    refund_by_hand: bool,
+) -> Transition {
     let (Some(last), Ok(number)) = (state.attempts.last(), u32::try_from(state.attempts.len()))
     else {
         return Err(TransitionError::InvalidTransition);
     };
-    let Some(revision) = requote_revision(state, &requote_id, &quote)? else {
+    let Some(revision) = requote_revision(state, &requote_id, &quote, refund_by_hand)? else {
         return Ok((state.clone(), vec![]));
     };
     let total = quote.total();
@@ -1144,7 +1186,7 @@ fn requote_invoice(state: &SessionState, requote_id: String, quote: Quote) -> Tr
             due: Money::new(0, total.currency()),
         };
     }
-    let mut next = requoted(state, requote_id, quote, revision);
+    let mut next = requoted(state, requote_id, quote, revision, refund_by_hand);
     next.stage = stage;
     if let Some(last) = next.attempts.last_mut() {
         *last = attempt;

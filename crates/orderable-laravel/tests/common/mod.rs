@@ -10,10 +10,10 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use orderable::lifecycle::{
-    AttemptEffect, AttemptMode, AttemptState, CancellationState, OperationKind, ProviderOutcome,
-    VerifiedEvidence,
+    AttemptEffect, AttemptMode, AttemptState, CancellationEffect, CancellationState, OperationKind,
+    ProviderOutcome, VerifiedEvidence,
 };
-use orderable::session::{SessionEffect, SessionStage, SessionState};
+use orderable::session::{SessionEffect, SessionEvent, SessionStage, SessionState};
 use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
 use orderable_laravel::{
     AppEffect, Checkout, CheckoutHooks, ExpireSessions, OrderableServiceProvider, Payment,
@@ -731,7 +731,7 @@ pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Appli
         .unwrap()
         .push_back(Ok(OperationOutcome::Failed));
     checkout
-        .requote("checkout-17", "change-1", priced_at(4_500))
+        .requote("checkout-17", "change-1", priced_at(4_500), false)
         .await
         .unwrap();
     app.assert_database_has(
@@ -745,7 +745,7 @@ pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Appli
         .unwrap();
     // A replay changes nothing.
     checkout
-        .requote("checkout-17", "change-1", priced_at(4_500))
+        .requote("checkout-17", "change-1", priced_at(4_500), false)
         .await
         .unwrap();
 
@@ -765,7 +765,7 @@ pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Appli
     // Now it costs 125.00, 20.00 more than the quote in force: due by
     // hand, nothing goes to the provider.
     let state = checkout
-        .requote("checkout-17", "change-2", priced_at(5_500))
+        .requote("checkout-17", "change-2", priced_at(5_500), false)
         .await
         .unwrap();
     assert!(matches!(
@@ -774,6 +774,44 @@ pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Appli
     ));
     assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
     assert_eq!(hooks.count(applied), 2);
+
+    // Office lowers it to 95.00 and refunds by hand: 20.00 of the 30.00
+    // decrease was still due, the other 10.00 goes to the hooks.
+    let by_hand = |effect: &SessionEffect| {
+        matches!(
+            effect,
+            SessionEffect::Cancellation { cancellation_id, effect: CancellationEffect::QueueObligationOperations }
+                if cancellation_id == "change-3"
+        )
+    };
+    checkout
+        .requote("checkout-17", "change-3", priced_at(4_000), true)
+        .await
+        .unwrap();
+    assert_eq!(hooks.count(by_hand), 1);
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+    let retried = checkout.retry_refund("checkout-17", "change-3").await;
+    assert_eq!(retried.expect_err("refunded by hand").status(), 409);
+    let refund = Money::new(1_000, state.quote.total().currency());
+    let state = checkout
+        .apply(
+            "checkout-17",
+            SessionEvent::RefundSucceeded {
+                cancellation_id: "change-3".into(),
+                operation_id: "office-refund-1".into(),
+                amount: refund,
+            },
+        )
+        .await
+        .unwrap();
+    let SessionStage::Paid { cancellations, due } = state.stage else {
+        panic!("the session stays paid");
+    };
+    assert!(due.is_zero());
+    assert!(matches!(
+        cancellations["change-3"].state,
+        CancellationState::Settled { .. }
+    ));
 }
 
 /// The id of the only operation of `kind`.
