@@ -133,15 +133,6 @@ pub enum DiscountTarget {
     Lines(Vec<String>),
 }
 
-impl DiscountTarget {
-    fn includes(&self, key: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Lines(keys) => keys.iter().any(|k| k == key),
-        }
-    }
-}
-
 /// Prices `lines` in `currency`, applies `discounts` in order and returns a
 /// validated [`Quote`].
 ///
@@ -180,13 +171,10 @@ pub fn quote(
     lines: &[Line],
     discounts: &[Discount],
 ) -> Result<Quote, Error> {
-    validate_lines(currency, lines)?;
-    validate_discounts(currency, lines, discounts)?;
+    let line_keys = validate_lines(currency, lines)?;
+    validate_discounts(currency, &line_keys, discounts)?;
 
-    let mut states = lines
-        .iter()
-        .map(LineState::new)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut states: Vec<LineState> = lines.iter().map(LineState::new).collect();
     for discount in discounts {
         apply_discount(currency, rounding, discount, lines, &mut states)?;
     }
@@ -217,7 +205,8 @@ pub(crate) fn non_negative(amount: Money, currency: Currency) -> Result<i64, Err
     Ok(minor)
 }
 
-fn validate_lines(currency: Currency, lines: &[Line]) -> Result<(), Error> {
+/// Checks every line in order and returns the set of line keys.
+fn validate_lines(currency: Currency, lines: &[Line]) -> Result<BTreeSet<&str>, Error> {
     let mut keys = BTreeSet::new();
     for line in lines {
         if line.key.is_empty() {
@@ -229,18 +218,21 @@ fn validate_lines(currency: Currency, lines: &[Line]) -> Result<(), Error> {
         if line.quantity == 0 {
             return Err(Error::InvalidQuantity);
         }
-        non_negative(line.unit_gross, currency)?;
+        let unit_gross = non_negative(line.unit_gross, currency)?;
+        unit_gross
+            .checked_mul(i64::from(line.quantity))
+            .ok_or(Error::Overflow)?;
         if let Some(cap) = line.discount_base_cap {
             non_negative(cap, currency)?;
         }
-        line.tax.validate(currency)?;
+        line.tax.validate(currency, unit_gross)?;
     }
-    Ok(())
+    Ok(keys)
 }
 
 fn validate_discounts(
     currency: Currency,
-    lines: &[Line],
+    line_keys: &BTreeSet<&str>,
     discounts: &[Discount],
 ) -> Result<(), Error> {
     let mut keys = BTreeSet::new();
@@ -265,7 +257,7 @@ fn validate_discounts(
         if let DiscountTarget::Lines(targets) = &discount.target
             && !targets
                 .iter()
-                .all(|target| lines.iter().any(|line| &line.key == target))
+                .all(|target| line_keys.contains(target.as_str()))
         {
             return Err(Error::InvalidDiscount);
         }
@@ -281,18 +273,19 @@ struct LineState {
 }
 
 impl LineState {
-    fn new(line: &Line) -> Result<Self, Error> {
+    fn new(line: &Line) -> Self {
         let quantity = i64::from(line.quantity);
         let unit_gross = line.unit_gross.minor();
         let unit_cap = line
             .discount_base_cap
             .map_or(unit_gross, |cap| cap.minor().min(unit_gross));
-        Ok(Self {
-            remaining_gross: unit_gross.checked_mul(quantity).ok_or(Error::Overflow)?,
-            // unit_cap <= unit_gross, so this fits whenever the line gross does.
+        Self {
+            // validate_lines checked that the line gross fits, and
+            // unit_cap <= unit_gross.
+            remaining_gross: unit_gross * quantity,
             remaining_cap: unit_cap * quantity,
             discounts: Vec::new(),
-        })
+        }
     }
 
     fn eligible(&self) -> i64 {
@@ -307,10 +300,16 @@ fn apply_discount(
     lines: &[Line],
     states: &mut [LineState],
 ) -> Result<(), Error> {
+    let targets: Option<BTreeSet<&str>> = match &discount.target {
+        DiscountTarget::All => None,
+        DiscountTarget::Lines(keys) => Some(keys.iter().map(String::as_str).collect()),
+    };
     let selected: Vec<usize> = (0..lines.len())
         .filter(|&i| {
             states[i].eligible() > 0
-                && discount.target.includes(&lines[i].key)
+                && targets
+                    .as_ref()
+                    .is_none_or(|targets| targets.contains(lines[i].key.as_str()))
                 && (discount.stacks || states[i].discounts.is_empty())
         })
         .collect();
@@ -513,6 +512,32 @@ mod tests {
             price(&[line("a", 1, 1), line("a", 1, 1)], &[]),
             Err(Error::DuplicateLineKey)
         );
+    }
+
+    #[test]
+    fn reports_line_errors_before_discount_errors() {
+        let bad_discount = discount("", DiscountKind::Fixed(Money::new(1, eur())));
+        let zero_split = Line {
+            tax: TaxPolicy::SplitBases {
+                untaxed: Money::new(0, eur()),
+                portions: vec![],
+            },
+            ..line("a", 1, 100)
+        };
+        let cases = [
+            (line("a", 2, i64::MAX / 2 + 1), Error::Overflow),
+            (zero_split, Error::InvalidTaxPolicy),
+        ];
+        for (bad, error) in cases {
+            assert_eq!(
+                price(
+                    std::slice::from_ref(&bad),
+                    std::slice::from_ref(&bad_discount)
+                ),
+                Err(error),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

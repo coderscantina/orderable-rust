@@ -196,8 +196,8 @@ pub enum ProviderOutcome {
     Cancelled,
 }
 
-/// Adds a positive `amount` to `current` as long as all three share a
-/// currency and the sum stays within `limit`.
+/// Adds a positive `amount` to a non-negative `current` as long as all three
+/// share a currency and the sum stays within `limit`.
 ///
 /// Sums run in `i128`, so a corrupt stored total cannot overflow.
 pub(crate) fn add_within(
@@ -206,7 +206,11 @@ pub(crate) fn add_within(
     limit: Money,
 ) -> Result<Money, TransitionError> {
     let currency = limit.currency();
-    if amount.currency() != currency || current.currency() != currency || amount.minor() <= 0 {
+    if amount.currency() != currency
+        || current.currency() != currency
+        || amount.minor() <= 0
+        || current.is_negative()
+    {
         return Err(TransitionError::InvalidTransition);
     }
     let sum = i128::from(current.minor()) + i128::from(amount.minor());

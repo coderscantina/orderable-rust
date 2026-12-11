@@ -194,9 +194,9 @@ impl TaxPolicy {
         }
     }
 
-    /// Checks the policy rules and that every amount is non-negative and in
-    /// `currency`.
-    pub(crate) fn validate(&self, currency: Currency) -> Result<(), Error> {
+    /// Checks the policy rules, that every amount is non-negative and in
+    /// `currency`, and that a positive `unit_gross` has a base to split into.
+    pub(crate) fn validate(&self, currency: Currency, unit_gross: i64) -> Result<(), Error> {
         match self {
             Self::Inclusive(rule) => validate_rules(slice::from_ref(rule)),
             Self::OriginalBase(rules) | Self::OrderedRemaining(rules) => {
@@ -217,6 +217,12 @@ impl TaxPolicy {
                         return Err(Error::InvalidTaxPolicy);
                     }
                     validate_rules(slice::from_ref(&portion.rule))?;
+                }
+                if unit_gross > 0
+                    && untaxed.minor() == 0
+                    && portions.iter().all(|portion| portion.share.minor() == 0)
+                {
+                    return Err(Error::InvalidTaxPolicy);
                 }
                 Ok(())
             }
@@ -243,9 +249,6 @@ impl TaxPolicy {
                     .collect();
                 if untaxed.minor() > 0 {
                     weights.push((UNTAXED, untaxed.minor()));
-                }
-                if gross > 0 && weights.iter().all(|(_, weight)| *weight == 0) {
-                    return Err(Error::InvalidTaxPolicy);
                 }
                 let shares = allocate(gross, &weights)?;
                 let rules = portions

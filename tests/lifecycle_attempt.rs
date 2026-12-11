@@ -191,6 +191,26 @@ fn invoice_settlement_needs_a_positive_amount_in_the_same_currency() {
 }
 
 #[test]
+fn negative_stored_running_totals_are_refused() {
+    let settle = E::RecordSettlement {
+        amount: m(1_000),
+        reference: "bank-1".into(),
+    };
+    assert_eq!(
+        transition_attempt(&invoice(-500), settle),
+        Err(TransitionError::InvalidTransition)
+    );
+    let refund = E::RecordRefund { amount: m(1_000) };
+    assert_eq!(
+        transition_attempt(
+            &paid(AttemptMode::Immediate, 10_000, -1_000, Some("tx_1")),
+            refund
+        ),
+        Err(TransitionError::InvalidTransition)
+    );
+}
+
+#[test]
 fn full_invoice_cancel_refunds_what_was_settled() {
     let event = E::CancelInvoice {
         new_amount_due: m(0),
@@ -820,4 +840,22 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
     let json = serde_json::to_value(&claimed).unwrap();
     assert_eq!(json["claim"]["kind"], "cancellation");
     assert_eq!(serde_json::from_value::<S>(json).unwrap(), claimed);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_requires_optional_state_keys() {
+    let mut paid =
+        serde_json::to_value(paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1"))).unwrap();
+    paid.as_object_mut().unwrap().remove("provider_tx_id");
+    assert!(serde_json::from_value::<S>(paid).is_err());
+
+    let mut claimed = serde_json::to_value(authorized(None)).unwrap();
+    assert_eq!(claimed["claim"], serde_json::Value::Null);
+    assert_eq!(
+        serde_json::from_value::<S>(claimed.clone()).unwrap(),
+        authorized(None)
+    );
+    claimed.as_object_mut().unwrap().remove("claim");
+    assert!(serde_json::from_value::<S>(claimed).is_err());
 }

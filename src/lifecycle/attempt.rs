@@ -149,7 +149,9 @@ pub enum AttemptState {
         expected: ExpectedPayment,
         /// The authorizing provider transaction.
         provider_tx_id: String,
-        /// The operation allowed to capture or void, if any.
+        /// The operation allowed to capture or void, if any. The key is
+        /// required when deserializing, `null` when there is no claim.
+        #[cfg_attr(feature = "serde", serde(deserialize_with = "Option::deserialize"))]
         claim: Option<AttemptClaim>,
     },
     /// Money is collected. Terminal apart from refunds.
@@ -163,7 +165,8 @@ pub enum AttemptState {
         /// Amount refunded so far, never above `captured`.
         refunded: Money,
         /// Paying or captured provider transaction, `None` for free and
-        /// invoice attempts.
+        /// invoice attempts. The key is required when deserializing.
+        #[cfg_attr(feature = "serde", serde(deserialize_with = "Option::deserialize"))]
         provider_tx_id: Option<String>,
     },
     /// The attempt failed. Terminal.

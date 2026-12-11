@@ -10,7 +10,7 @@ Mike lets agents merge checked work into `main` without asking. Pushing, tagging
 
 ## Uncommitted work
 
-None.
+Review fixes from 2026-12-11 on `main`, all checks green, waiting for Mike's go to commit: line errors (gross overflow, all-zero `SplitBases`) now report before discount errors, discount target lookups use key sets instead of nested scans, `add_within` refuses a negative stored running total, and `Authorized.claim` / `Paid.provider_tx_id` keys are required on deserialize.
 
 ## Reference material
 
@@ -21,6 +21,8 @@ Lives outside the repo in `~/Development/references/orderable-rust/` (manifest, 
 None.
 
 ## Waiting on Mike
+
+- Four lifecycle contract hazards from the 2026-12-11 review need a decision (replayed `ConfirmApproval`, separate capture transaction ids, captured auth stuck under a `Cancellation` claim, no idempotency on `RecordRefund` / `ObligationSucceeded`).
 
 - A git remote, so `repository` can go into `Cargo.toml`.
 - Approval to tag `v0.1.0` and run `cargo publish`. Recommendation: publish once the remote exists; every gate check passes except MSRV 1.99, which can't run without a 1.99 toolchain.
