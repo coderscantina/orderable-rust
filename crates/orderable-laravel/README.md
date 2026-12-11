@@ -29,7 +29,7 @@ Enable your database driver on your app's own `laravel-rust` dependency (`databa
 `OrderableServiceProvider` registers:
 
 - the config section `OrderableConfig`: `ORDERABLE_RETURN_REDIRECT` (required, `{session}` becomes the session id), `ORDERABLE_SESSION_TTL` (minutes, default 60), `ORDERABLE_SENDING_TIMEOUT` (minutes, default 10) and `ORDERABLE_AUTH_TTL` (minutes, default 4320, three days);
-- four migrations: `orderable_sessions`, `orderable_operations`, `orderable_compensations` and `orderable_effects`;
+- five migrations: `orderable_sessions`, `orderable_operations`, `orderable_compensations`, `orderable_effects` and `orderable_payment_forms`;
 - the routes, outside the `web` and `api` groups;
 - the `Checkout` singleton;
 - the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` voids authorizations nobody captured within `ORDERABLE_AUTH_TTL` (or marks them paid when the provider reports a capture) and cancels attempts the customer abandoned with their provider before it expires the session.
@@ -65,6 +65,8 @@ match checkout.start_payment("checkout-17", request).await? {
 }
 # Ok(()) }
 ```
+
+For a provider with an embedded card form (mPAY24), call `payment_form(id, provider, language)` before `start_payment` and show the returned URL in an iframe. The form's token stays on the server and `start_payment` on that provider pays with it.
 
 The other methods are `accept_quote`, `cancel`, `cancel_lines`, `capture` and `void` (for `Authorize` payments), `retry_refund` (after a cancellation refund failed), `resolve_operation` (an operator settles a provider call the provider has no record of), `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
 

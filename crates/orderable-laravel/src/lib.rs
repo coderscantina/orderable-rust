@@ -2,7 +2,7 @@
 //! their effects through an outbox and receives provider webhooks.
 //!
 //! The pure core decides every transition. This crate keeps the state in
-//! four tables, wraps each transition in one database transaction with a row
+//! five tables, wraps each transition in one database transaction with a row
 //! lock and a version check, and runs the resulting provider operations so
 //! that a crash never sends one twice. Your application registers its
 //! payment providers and a [`CheckoutHooks`] implementation for the effects

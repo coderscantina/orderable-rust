@@ -44,6 +44,7 @@ async fn sandbox_order_waits_for_the_payer() {
             return_url: "https://example.com/return".into(),
             cancel_url: "https://example.com/cancel".into(),
             description: Some("orderable sandbox test".into()),
+            payment_token: None,
         })
         .await
         .unwrap();

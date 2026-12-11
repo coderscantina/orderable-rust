@@ -1,4 +1,4 @@
-//! Rows and SQL for the four `orderable_*` tables.
+//! Rows and SQL for the five `orderable_*` tables.
 
 use std::fmt;
 
@@ -60,6 +60,10 @@ pub(crate) enum OperationRequest {
         return_url: String,
         cancel_url: String,
         description: Option<String>,
+        /// The token of the payment form taken for this attempt. Absent in
+        /// rows written before payment forms existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payment_token: Option<String>,
     },
     Confirm {
         expected: ExpectedPayment,
@@ -548,6 +552,67 @@ pub(crate) async fn insert_compensation(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Stores the payment form token for attempt `number`, replacing the
+/// session's earlier form. Call it with the session locked.
+pub(crate) async fn put_payment_form(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    number: u32,
+    provider: &str,
+    token: &str,
+) -> laravel::Result<()> {
+    let attempt = i64::from(number);
+    let now = laravel::now();
+    db::query!(
+        tx,
+        "DELETE FROM orderable_payment_forms WHERE session_id = {session_id}"
+    )
+    .delete()
+    .await?;
+    db::query!(
+        tx,
+        "INSERT INTO orderable_payment_forms (session_id, attempt, provider, token, created_at)
+         VALUES ({session_id}, {attempt}, {provider}, {token}, {now})"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+/// A stored payment form token.
+#[derive(db::FromRow)]
+struct PaymentFormRow {
+    attempt: i64,
+    provider: String,
+    token: String,
+}
+
+/// Removes the session's payment form and returns its token when it was
+/// made for attempt `number` on `provider`. Call it with the session locked.
+pub(crate) async fn take_payment_form(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    number: u32,
+    provider: &str,
+) -> laravel::Result<Option<String>> {
+    let form = db::query!(
+        tx,
+        "SELECT attempt, provider, token FROM orderable_payment_forms WHERE session_id = {session_id}"
+    )
+    .select_one_as::<PaymentFormRow>()
+    .await?;
+    let Some(form) = form else {
+        return Ok(None);
+    };
+    db::query!(
+        tx,
+        "DELETE FROM orderable_payment_forms WHERE session_id = {session_id}"
+    )
+    .delete()
+    .await?;
+    Ok((form.attempt == i64::from(number) && form.provider == provider).then_some(form.token))
 }
 
 /// Inserts a pending outbox row. Operations that no session effect started

@@ -149,6 +149,7 @@ fn start_request(mode: AttemptMode, amount: Money) -> StartRequest {
         return_url: "https://shop.test/return".into(),
         cancel_url: "https://shop.test/cancel".into(),
         description: Some("Tour tickets".into()),
+        payment_token: None,
     }
 }
 

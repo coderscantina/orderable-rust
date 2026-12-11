@@ -31,6 +31,8 @@ let mpay24 = Mpay24::new(
 
 | Trait method | mPAY24 call | Notes |
 | --- | --- | --- |
+| `payment_form` | `CreatePaymentToken` | `pType` `CC`, `language` upper case when given. Returns the tokenizer `location` as `url` and the `token`. See [card form](#card-form). |
+| `start` with `payment_token` | `TransactionStatus` by `tid`, then `AcceptPayment` | `tid` = order reference, `pType` `TOKEN`, `payment` of type `PaymentTOKEN` with `amount` in cents, `currency`, `manualClearing` and the `token`, `successURL` and `errorURL` = `return_url`, `confirmationURL` = config. `REDIRECT` is the 3-D Secure step: `NextAction::Redirect` to `location`. `OK` is decided, and the evidence comes from a `TransactionStatus` by `tid`. `provider_ref` = `Tid`. `description` and `cancel_url` are not sent. |
 | `start` | `SelectPayment` | MDXI `Order`: `Tid` = order reference, `PaymentTypes Enable="true"` with `Payment Type="CC"` (every card brand the merchant contract enables), `ShoppingCart/Description` from `description` (control characters become spaces, cut to 255 characters), `ManualClearing`, `Price` as an exact two-decimal string from `Money`, `Currency`, `URL/Success` and `URL/Error` = `return_url`, `URL/Confirmation` = config, `URL/Cancel` = `cancel_url`. Returns `provider_ref` = `Tid` and `NextAction::Redirect` to the returned `location`. |
 | `lookup` | `TransactionStatus` by `tid` | Evidence from the returned parameters only. |
 | `confirm` | `TransactionStatus` by `tid` | mPAY24 never asks for a separate confirm, so this is a lookup. No transaction yet is `InvalidRequest`. |
@@ -41,13 +43,41 @@ let mpay24 = Mpay24::new(
 | `lookup_operation` | `TransactionStatus` by `mpayTID` | See the operation table below. |
 | `verify_webhook` | none | Reads `TID` from the callback query. |
 
+### Card form
+
+The checkout page embeds mPAY24's tokenizer instead of redirecting to the payment page:
+
+1. `payment_form` sends `CreatePaymentToken` and answers the tokenizer URL and a token. The page shows the URL in an iframe; the token stays on the server (`orderable-laravel` stores it for the session's next attempt). A token lives for an hour and pays once, so every new attempt needs a new form.
+2. `start` with that `payment_token` first looks the `Tid` up. A `Tid` mPAY24 already knows is never paid again: the answer is that payment's evidence, with `NextAction::None`. Otherwise it sends `AcceptPayment`. `REDIRECT` sends the customer to 3-D Secure, which returns to `return_url`; the return route and the confirmation callback look the payment up as usual. `OK` is decided and its evidence comes from `TransactionStatus`, never from the `AcceptPayment` answer. `ERROR` is `Declined { code: returnCode }`, which includes a token mPAY24 no longer takes (expired or used).
+3. Without a `payment_token`, `start` opens the payment page with `SelectPayment` as before.
+
+The iframe talks to the page with `message` events. Check that `event.origin` is the mPAY24 host (`https://test.mpay24.com` or `https://www.mpay24.com`) and parse `event.data`, a JSON string:
+
+- `brandChange` with the card brand, while the customer types the card number,
+- `valid` with `response`, which carries the `brand`, the masked card number as `identifier` and the `expiry`. Enable the pay button only while `valid` is `true`.
+
+The exact value formats come from mPAY24 and are not checked by this crate.
+
+```js
+window.addEventListener('message', ({ origin, data }) => {
+  if (!/^https:\/\/(test|www)\.mpay24\.com$/.test(origin)) return
+  const { brandChange, valid, response } = JSON.parse(data)
+  if (brandChange !== undefined) showBrand(brandChange)
+  if (valid && response) enablePayButton(response.brand, response.identifier, response.expiry)
+})
+```
+
+These messages only drive the page. The page never sends card data or the token to the server; it calls the app's own pay endpoint, which starts the payment.
+
 ### Abandoned payments
 
 `cancel_start` sends nothing, because mPAY24 has no call that closes a payment page. A customer who still pays after the attempt ended is a late payment, which the consumer compensates through `VerifiedLatePayment`.
 
 ### Clearing modes
 
-`Authorize` sends `<ManualClearing>true</ManualClearing>` (MDXI v3 schema), so the card is only reserved and needs `capture` or `void`. `Immediate` sends `false`, so mPAY24 clears at once. Both are explicit, so the merchant's default in the mPAY24 Preferences page doesn't decide. Authorizations usually expire after about 14 days, and mPAY24 sends no warning.
+`Authorize` sends `<ManualClearing>true</ManualClearing>` (MDXI v3 schema), or `<manualClearing>true</manualClearing>` in the `AcceptPayment` payment, so the card is only reserved and needs `capture` or `void`. `Immediate` sends `false`, so mPAY24 clears at once. Both are explicit, so the merchant's default in the mPAY24 Preferences page doesn't decide. Authorizations usually expire after about 14 days, and mPAY24 sends no warning.
+
+A `RESERVED` payment is cleared only by `capture` (`ManualClear`), which the consumer runs as a capture operation, so it is billed and refunds credit it. `lookup` and `confirm` never clear: they are reads, can't tell an `Authorize` reservation from any other, and a clear outside an `Operation` would move money nothing tracks or reconciles. An `Immediate` payment never stays `RESERVED`, since it asks mPAY24 to clear at once.
 
 ### Payment evidence
 
@@ -102,6 +132,7 @@ mPAY24 takes no idempotency keys, so the adapter can't pass the operation id alo
 - After `Ambiguous`, look up before queuing a new operation. A capture is done once `STATUS` is `BILLED`, a void once it is `REVERSED`, a refund once it is `CREDITED`.
 - mPAY24 allows one credit per transaction, so treat refunds as one per payment. See [one credit per payment](#one-credit-per-payment).
 - `SelectPayment` only opens a payment page and moves no money, and `provider_ref` is the `Tid`, the attempt reference itself. A repeated start is harmless and names the same payment, so the consumer resends an ambiguous start.
+- `AcceptPayment` charges the card, so a token start looks the `Tid` up first and never pays a `Tid` mPAY24 already knows. A resent ambiguous token start therefore answers with the first payment's evidence. An ambiguous status answer is `NotSent`, since the payment never left. A first `AcceptPayment` whose answer was lost after a 3-D Secure redirect leaves the attempt `Pending` without the redirect; it ends through session expiry like an abandoned payment page.
 
 ## Errors
 
@@ -115,9 +146,9 @@ mPAY24 takes no idempotency keys, so the adapter can't pass the operation id alo
 | Other HTTP 4xx | `InvalidRequest` |
 | 2xx with malformed XML, no `<Operation>Response`, an unknown `status` or no `returnCode` | `Ambiguous` |
 | `status` `ERROR`, `returnCode` `ACCESS_DENIED` | `Unauthorized` |
-| `status` `ERROR` on `SelectPayment` or a manual call | `Declined { code: returnCode }` |
+| `status` `ERROR` on `SelectPayment`, `CreatePaymentToken`, `AcceptPayment` or a manual call | `Declined { code: returnCode }` |
 | `status` `ERROR` on `TransactionStatus`, other than not found | `Ambiguous` |
-| Request values mPAY24 can't take (reference over 32 characters or with control characters, non-`http(s)` URL, amount out of range, non-numeric `mpayTID`) | `InvalidRequest`, nothing sent |
+| Request values mPAY24 can't take (reference over 32 characters or with control characters, non-`http(s)` URL, amount out of range, non-numeric `mpayTID`, a form `language` that isn't two letters) | `InvalidRequest`, nothing sent |
 
 mPAY24 publishes no list of `returnCode` values. `ACCESS_DENIED`, `NOT_FOUND` and `NOTFOUND` are taken from the SDK and the `TStatus` enum of the WSDL; every other code passes through as `Declined { code }`.
 
@@ -138,7 +169,7 @@ mPAY24 calls the confirmation URL with `GET` and query parameters such as `TID`,
 
 ## Tests
 
-`tests/adapter.rs` runs against SOAP fixtures in `tests/fixtures` through a fake `HttpClient` that records every request. The fixtures follow the WSDL types and the SDK's recorded responses; none come from a live account. `tests/live.rs` is `#[ignore]` and talks to the test system:
+`tests/adapter.rs` runs against SOAP fixtures in `tests/fixtures` through a fake `HttpClient` that records every request. The fixtures follow the WSDL types and the SDK's recorded responses; none come from a live account. `tests/live.rs` is `#[ignore]`, talks to the test system, opens a payment page and creates a tokenizer:
 
 ```bash
 MPAY24_MERCHANT_ID=9xxxx MPAY24_SOAP_PASSWORD=... cargo test -p orderable-mpay24 --test live -- --ignored

@@ -3,8 +3,11 @@
 //! [`Mpay24`] implements [`orderable_provider::Provider`] on top of any
 //! [`HttpClient`]:
 //!
-//! - `start` opens the mPAY24 payment page (`SelectPayment`) restricted to
-//!   credit cards and redirects the customer there.
+//! - `payment_form` creates the embedded card form (`CreatePaymentToken`).
+//!   `start` with its token pays through `AcceptPayment` and redirects only
+//!   for 3-D Secure. Without a token, `start` opens the mPAY24 payment page
+//!   (`SelectPayment`) restricted to credit cards and redirects the customer
+//!   there.
 //! - `lookup` and `confirm` build [`VerifiedEvidence`] only from a
 //!   `TransactionStatus` answer, never from callback fields.
 //! - `capture`, `void` and `refund` send `ManualClear`, `ManualReverse` and
@@ -19,7 +22,9 @@
 //! never resends an operation in `Sending` or `Unknown`; it reconciles with
 //! `lookup_operation` instead. `start` is the exception: `SelectPayment`
 //! moves no money and `provider_ref` is the `Tid` itself, so an ambiguous
-//! start is sent again. See the crate README for the full mapping.
+//! start is sent again. A token start looks the `Tid` up before
+//! `AcceptPayment` and never pays a `Tid` mPAY24 already knows. See the
+//! crate README for the full mapping.
 //!
 //! ```
 //! use std::time::Duration;
@@ -55,8 +60,9 @@ use orderable_provider::http::{HttpClient, HttpRequest, Method};
 use orderable_provider::{
     AttemptMode, BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, Currency,
     ExpectedPayment, LookupRequest, Money, NextAction, OperationKind, OperationLookup,
-    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
-    Started, VerifiedEvidence, VoidRequest, Webhook, WebhookRef,
+    OperationOutcome, OperationResult, PaymentForm, PaymentFormRequest, PaymentToken, Provider,
+    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest, Webhook,
+    WebhookRef,
 };
 
 use crate::soap::element;
@@ -389,12 +395,63 @@ impl<C: HttpClient> Mpay24<C> {
         Ok(operation_result(outcome, state_id))
     }
 
+    /// Pays with the tokenizer token through `AcceptPayment`. The token pays
+    /// once, so a `tid` mPAY24 already knows is never paid again: a
+    /// `TransactionStatus` runs first, and when it finds the payment, its
+    /// evidence is the answer. That keeps a resent start idempotent.
+    async fn accept_token(
+        &self,
+        request: &StartRequest,
+        token: &PaymentToken,
+    ) -> Result<Started, ProviderError> {
+        let tid = &request.expected.reference;
+        let amount = cents(request.expected.amount)?;
+        let started = |next, evidence| Started {
+            provider_ref: tid.clone(),
+            next,
+            evidence,
+        };
+        match self.lookup_payment(&request.expected, tid).await {
+            Ok(Some(evidence)) => return Ok(started(NextAction::None, Some(evidence))),
+            Ok(None) => {}
+            // `AcceptPayment` never left.
+            Err(ProviderError::Ambiguous) => return Err(ProviderError::NotSent),
+            Err(error) => return Err(error),
+        }
+        let payment = format!(
+            r#"<payment xsi:type="etp:PaymentTOKEN">{}{}{}{}</payment>"#,
+            element("amount", &amount.to_string()),
+            element("currency", request.expected.amount.currency().code()),
+            element("manualClearing", manual_clearing(request.mode)),
+            element("token", &token.0),
+        );
+        let confirmation = self
+            .config
+            .confirmation_url
+            .as_deref()
+            .map(|url| element("confirmationURL", url))
+            .unwrap_or_default();
+        let children = format!(
+            "{}{}{payment}{}{}{confirmation}",
+            element("tid", tid),
+            element("pType", "TOKEN"),
+            element("successURL", &request.return_url),
+            element("errorURL", &request.return_url),
+        );
+        let answer = self.call("AcceptPayment", &children).await?;
+        if !answer.ok {
+            return Err(refused(answer.return_code));
+        }
+        if answer.return_code == "REDIRECT" {
+            let url = https_location(&answer)?;
+            return Ok(started(NextAction::Redirect { url }, None));
+        }
+        let evidence = self.lookup_payment(&request.expected, tid).await?;
+        Ok(started(NextAction::None, evidence))
+    }
+
     /// The MDXI order for the payment page.
     fn mdxi(&self, request: &StartRequest, price: &str) -> String {
-        let manual_clearing = match request.mode {
-            AttemptMode::Authorize => "true",
-            _ => "false",
-        };
         let description = request.description.as_deref().map(|text| {
             text.chars()
                 .map(|c| if c.is_control() { ' ' } else { c })
@@ -419,7 +476,7 @@ impl<C: HttpClient> Mpay24<C> {
         format!(
             r#"<Order>{tid}<PaymentTypes Enable="true"><Payment Type="CC"/></PaymentTypes>{cart}{clearing}{price}{currency}<URL>{success}{error}{confirmation}{cancel}</URL></Order>"#,
             tid = element("Tid", &request.expected.reference),
-            clearing = element("ManualClearing", manual_clearing),
+            clearing = element("ManualClearing", manual_clearing(request.mode)),
             price = element("Price", price),
             currency = element("Currency", request.expected.amount.currency().code()),
             success = element("Success", &request.return_url),
@@ -434,10 +491,45 @@ impl<C: HttpClient> Provider for Mpay24<C> {
         "mpay24"
     }
 
-    /// Opens the payment page with `SelectPayment`. `Tid` is the order
-    /// reference, which is also the returned `provider_ref`. `Authorize`
-    /// sets `ManualClearing` so the card is only reserved; `Immediate`
-    /// clears at once.
+    /// Creates the tokenizer form with `CreatePaymentToken` (`pType` `CC`).
+    /// The page shows `url` in an iframe; `start` pays with the token.
+    /// `language` must be two letters and is sent upper case. A token lives
+    /// for an hour and pays once.
+    fn payment_form<'a>(
+        &'a self,
+        request: &'a PaymentFormRequest,
+    ) -> BoxFuture<'a, Result<Option<PaymentForm>, ProviderError>> {
+        Box::pin(async move {
+            let language = match request.language.as_deref() {
+                None => String::new(),
+                Some(code) if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                    element("language", &code.to_ascii_uppercase())
+                }
+                Some(_) => return Err(ProviderError::InvalidRequest),
+            };
+            let children = format!("{}{language}", element("pType", "CC"));
+            let answer = self.call("CreatePaymentToken", &children).await?;
+            if !answer.ok {
+                return Err(refused(answer.return_code));
+            }
+            let token = answer
+                .body
+                .child_text("token")
+                .filter(|token| !token.is_empty())
+                .ok_or(ProviderError::Ambiguous)?
+                .to_owned();
+            Ok(Some(PaymentForm {
+                url: https_location(&answer)?,
+                token: PaymentToken(token),
+            }))
+        })
+    }
+
+    /// With a `payment_token`, pays with it through `AcceptPayment`;
+    /// otherwise opens the payment page with `SelectPayment`. `Tid` is the
+    /// order reference, which is also the returned `provider_ref`.
+    /// `Authorize` sets manual clearing so the card is only reserved;
+    /// `Immediate` clears at once.
     fn start<'a>(
         &'a self,
         request: &'a StartRequest,
@@ -454,6 +546,9 @@ impl<C: HttpClient> Provider for Mpay24<C> {
             if !valid {
                 return Err(ProviderError::InvalidRequest);
             }
+            if let Some(token) = &request.payment_token {
+                return self.accept_token(request, token).await;
+            }
             let price = price(request.expected.amount)?;
             let mdxi = self.mdxi(request, &price);
             if mdxi.len() > MDXI_MAX {
@@ -463,15 +558,10 @@ impl<C: HttpClient> Provider for Mpay24<C> {
             if !answer.ok {
                 return Err(refused(answer.return_code));
             }
-            let location = answer
-                .body
-                .child_text("location")
-                .filter(|url| url.starts_with("https://"))
-                .ok_or(ProviderError::Ambiguous)?;
             Ok(Started {
                 provider_ref: tid.clone(),
                 next: NextAction::Redirect {
-                    url: location.to_owned(),
+                    url: https_location(&answer)?,
                 },
                 evidence: None,
             })
@@ -681,6 +771,26 @@ fn payment_outcome(status: &str) -> ProviderOutcome {
         "BILLED" | "CREDITED" => ProviderOutcome::Paid,
         "REVERSED" => ProviderOutcome::Cancelled,
         _ => ProviderOutcome::Pending,
+    }
+}
+
+/// The `location` of an `OK` answer, which must be `https`. Missing is a
+/// malformed answer.
+fn https_location(answer: &Answer) -> Result<String, ProviderError> {
+    answer
+        .body
+        .child_text("location")
+        .filter(|url| url.starts_with("https://"))
+        .map(str::to_owned)
+        .ok_or(ProviderError::Ambiguous)
+}
+
+/// The manual clearing flag: `Authorize` only reserves the amount,
+/// `Immediate` bills at once.
+fn manual_clearing(mode: AttemptMode) -> &'static str {
+    match mode {
+        AttemptMode::Authorize => "true",
+        _ => "false",
     }
 }
 

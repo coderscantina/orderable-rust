@@ -37,7 +37,7 @@ The jobs' locks and the return route's rate limit live in the app's default cach
 
 ## Tables
 
-Four package migrations, one table each, because MySQL commits every DDL statement. Names are fixed.
+Five package migrations, one table each, because MySQL commits every DDL statement. Names are fixed.
 
 ### `orderable_sessions`
 
@@ -99,6 +99,18 @@ The outbox.
 | `last_error` | text, nullable | message of the last failed run |
 | `created_at`, `updated_at` | timestamps | |
 
+### `orderable_payment_forms`
+
+The token of the last [payment form](#payment-forms) of each session.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `session_id` | string, primary key | one form per session: a new form replaces the old one |
+| `attempt` | integer | the attempt number the form was made for, the session's next attempt at the time |
+| `provider` | string(64) | the provider that made it |
+| `token` | text | `PaymentForm.token`, never shown to the browser |
+| `created_at` | timestamp | |
+
 ### Choices against the original sketch
 
 - `state` on operations is a plain string, not JSON, so reconciliation can select by it.
@@ -137,7 +149,7 @@ Attempt `n`'s provider is the provider of its `payment` or `authorization` opera
 
 `request` JSON, tagged by `"type"`:
 
-- `start`: `mode`, `expected`, `return_url`, `cancel_url`, `description`. Both URLs are the return route, `{APP_URL}/orderable/return/{provider}?session={id}`; the route looks the payment up either way.
+- `start`: `mode`, `expected`, `return_url`, `cancel_url`, `description`, and `payment_token` when the attempt took a [payment form](#payment-forms) (left out otherwise). Both URLs are the return route, `{APP_URL}/orderable/return/{provider}?session={id}`; the route looks the payment up either way.
 - `confirm`: `expected`, `provider_ref`.
 - `capture`: `provider_tx_id`, `amount`.
 - `refund`: `provider_tx_id`, `amount`.
@@ -171,7 +183,7 @@ For an outbox row with an operation:
 | Kind | Answer | Operation | Follow-up session event |
 | --- | --- | --- | --- |
 | `payment`, `authorization` | `Ok(Started)` | `Succeeded` | `VerifiedOutcome(evidence)` when `Started.evidence` is set, else none |
-| `payment`, `authorization` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | `VerifiedCancel`: starting never moves money, so no charge exists |
+| `payment`, `authorization` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | `VerifiedCancel`: a refused start moves no money, so no charge exists |
 | `payment`, `authorization` | `Ambiguous` | `Unknown` | none: the attempt stays `Pending` and reconciliation sends the start again |
 | `confirm` | `Ok(evidence)` | `Succeeded` | `VerifiedOutcome(evidence)` |
 | `confirm` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | none; reconciliation looks the attempt up |
@@ -266,7 +278,7 @@ Both are scheduled every minute by the service provider and have a 10 minute job
 
 1. Operations `Sending` for longer than `sending_timeout` (a crash between the call and its record): `TimeoutOrAmbiguous`, then `SendAmbiguous` to the attempt for `confirm`.
 2. `capture`, `refund` and `void` operations in `Pending` or `Unknown`: `lookup_operation`. A `Succeeded` or `Failed` answer applies `ReconcileSucceeded` or `ReconcileFailed` with the same follow-up as a send. `Ok(None)` and `Pending` change nothing. An `Unknown` operation the provider has no record of is never sent again: once it has been `Unknown` for `sending_timeout`, every pass reports it with its id, kind and provider, and an operator settles it with `Checkout::resolve_operation`.
-3. `payment` and `authorization` operations in `Unknown`: call `start` again with the same request and the operation id as idempotency key, without a new `Dispatch`. Starting never moves money and providers replay a create with the same key (see the [provider contract](providers.md#adapter-rules)), so the answer settles the operation: `ReconcileSucceeded` with the `provider_ref`, redirect and any evidence, or `ReconcileFailed` and `VerifiedCancel` for a refusal. `Ambiguous` and `NotSent` leave it `Unknown` for the next pass. The attempt stays `Pending` throughout, so it never waits in `Unknown` without a provider payment.
+3. `payment` and `authorization` operations in `Unknown`: call `start` again with the same request and the operation id as idempotency key, without a new `Dispatch`. Starting without a payment token never moves money and providers replay a create with the same key, and a start with a token never pays twice (see the [provider contract](providers.md#adapter-rules)), so the answer settles the operation: `ReconcileSucceeded` with the `provider_ref`, redirect and any evidence, or `ReconcileFailed` and `VerifiedCancel` for a refusal. `Ambiguous` and `NotSent` leave it `Unknown` for the next pass. The attempt stays `Pending` throughout, so it never waits in `Unknown` without a provider payment.
 4. Sessions in `paying`: refresh the last attempt through `lookup`, as a webhook does.
 5. Sessions in `paying` with a `failed` void: when the last attempt is `Authorized` under a `Cancellation` claim and every void of that claim is final with at least one `Failed`, the [lookup after a failed void](#provider-calls) runs. `VoidSucceeded` or `FoundCaptured` is applied under the session lock, after checking again that the claim has no void in flight. Otherwise nothing changes and the session is reported. No void is sent.
 6. `confirm` and `cancel_attempt` operations `Unknown` for longer than `sending_timeout`: a lookup settles them only on a final outcome, so one still `Unknown` (the payment still open, or the provider has no record) is reported with its id, kind and provider on every pass, like an unsettled capture, refund or void, for `Checkout::resolve_operation`. Neither is sent again.
@@ -320,9 +332,20 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `resolve_operation(operation_id, succeeded)` | an audited operator decision on an `Unknown` operation: under the session and operation locks, `OperatorResolved { succeeded }`, then the follow-up a provider answer would send (capture and claimed void settle or release their claim, a cancellation refund settles its obligation, a failed start sends `VerifiedCancel`; confirm and cancel_attempt wait for a lookup). An unknown id is a `404` wrapping `CheckoutError::OperationNotFound`, any other state a `409` |
 | `apply(id, event)` | any `SessionEvent`, for staff actions such as `RecordSettlement`; evidence events must come from provider lookups |
 | `refresh(id)` | looks the last attempt up, as the return route does without the confirm |
+| `payment_form(id, provider, language)` | no event: creates the provider's card form for the next attempt and stores its token, see [payment forms](#payment-forms) |
 | `session(id)`, `payment(id)` | read the state and the last attempt's payment |
 
 `start_payment` needs `provider` for `Immediate` and `Authorize`, a registered id, or it returns `CheckoutError::UnknownProvider` (`422`) before touching the session.
+
+### Payment forms
+
+`payment_form(id, provider, language) -> Option<String>` answers the URL of `provider`'s card form for the session's next attempt, which the app shows in an iframe, or `None` when the provider has none (the app then starts the payment and redirects as usual).
+
+1. An unknown `provider` is `UnknownProvider` (`422`), an unknown session `SessionNotFound` (`404`). A session that isn't `quoted` refuses with `InvalidTransition` (`409`): only a quoted session starts another attempt. All of these send nothing.
+2. Without a lock, it reads the session and calls `provider.payment_form` with the next attempt's reference `{id}-{n}`, `n` = attempts + 1.
+3. One transaction locks the session, checks that `n` is still its next attempt (`InvalidTransition` otherwise: an attempt started meanwhile), and replaces the session's row in `orderable_payment_forms` with `n`, the provider and the token.
+
+`start_payment` takes the session's form row in the transaction that records the start: it deletes the row and puts its token into the start request when the row's attempt and provider match the new attempt's, so a token pays at most one attempt and the browser never sends it. A form for another provider or an earlier attempt is dropped. Every call creates a new form, so a reloaded page shows a fresh one and the last form shown is the one that pays. orderable doesn't age tokens: the provider decides whether a token is still valid (mPAY24's lives an hour), refuses an expired one with `Declined`, and the attempt fails like any refused start, so the page asks for a new form. A start without a stored token behaves as without forms (mPAY24 falls back to its payment page).
 
 ## Testing
 

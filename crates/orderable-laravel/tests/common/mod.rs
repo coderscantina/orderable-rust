@@ -21,8 +21,9 @@ use orderable_laravel::{
 };
 use orderable_provider::{
     BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
-    OperationLookup, OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest,
-    StartRequest, Started, VoidRequest, Webhook, WebhookRef,
+    OperationLookup, OperationOutcome, OperationResult, PaymentForm, PaymentFormRequest,
+    PaymentToken, Provider, ProviderError, RefundRequest, StartRequest, Started, VoidRequest,
+    Webhook, WebhookRef,
 };
 
 /// The test application on top of the database `DATABASE_URL` names. The
@@ -87,6 +88,9 @@ pub struct FakeState {
     pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
     /// Runs inside the next lookup, before it answers.
     pub during_lookup: Mutex<Option<BoxFuture<'static, ()>>>,
+    /// The payment token of every start, `None` for a start without one.
+    pub start_tokens: Mutex<Vec<Option<String>>>,
+    pub forms: AtomicUsize,
     pub starts: AtomicUsize,
     pub confirms: AtomicUsize,
     pub cancels: AtomicUsize,
@@ -101,8 +105,10 @@ impl FakeState {
     }
 }
 
-/// A provider that starts redirect payments `pay_{reference}` and verifies
-/// webhooks that carry `x-fake-signature: valid` and the payment in the body.
+/// A provider that starts redirect payments `pay_{reference}`, creates card
+/// forms `https://pay.test/form/{reference}` with tokens `tok_{n}`, and
+/// verifies webhooks that carry `x-fake-signature: valid` and the payment in
+/// the body.
 struct Fake(Arc<FakeState>);
 
 impl Provider for Fake {
@@ -110,11 +116,26 @@ impl Provider for Fake {
         "fake"
     }
 
+    fn payment_form<'a>(
+        &'a self,
+        request: &'a PaymentFormRequest,
+    ) -> BoxFuture<'a, Result<Option<PaymentForm>, ProviderError>> {
+        let n = self.0.forms.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move {
+            Ok(Some(PaymentForm {
+                url: format!("https://pay.test/form/{}", request.reference),
+                token: PaymentToken(format!("tok_{n}")),
+            }))
+        })
+    }
+
     fn start<'a>(
         &'a self,
         request: &'a StartRequest,
     ) -> BoxFuture<'a, Result<Started, ProviderError>> {
         self.0.starts.fetch_add(1, Ordering::SeqCst);
+        let token = request.payment_token.as_ref().map(|token| token.0.clone());
+        self.0.start_tokens.lock().unwrap().push(token);
         let provider_ref = format!("pay_{}", request.expected.reference);
         let error = self.0.start_errors.lock().unwrap().pop_front();
         let during = self.0.during_start.lock().unwrap().take();
@@ -1503,4 +1524,62 @@ pub async fn reconcile_reports_a_failed_cancellation_still_open(app: Application
     assert_eq!(reports.mention(failed), 2);
     assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
     app.assert_database_count("orderable_operations", 2).await;
+}
+
+pub async fn a_payment_form_token_pays_the_next_attempt(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    checkout.open("checkout-17", priced()).await.unwrap();
+
+    let url = checkout
+        .payment_form("checkout-17", "fake", Some("de"))
+        .await
+        .unwrap();
+    assert_eq!(url.as_deref(), Some("https://pay.test/form/checkout-17-1"));
+    // A reloaded page gets a new form, which replaces the stored one.
+    checkout
+        .payment_form("checkout-17", "fake", Some("de"))
+        .await
+        .unwrap();
+    app.assert_database_count("orderable_payment_forms", 1)
+        .await;
+
+    let request = PaymentRequest {
+        mode: AttemptMode::Immediate,
+        provider: Some("fake".into()),
+        account: "acct_1".into(),
+        quote: priced(),
+        description: None,
+    };
+    checkout
+        .start_payment("checkout-17", request)
+        .await
+        .unwrap();
+    assert_eq!(
+        *fake.start_tokens.lock().unwrap(),
+        [Some("tok_2".to_owned())]
+    );
+    app.assert_database_count("orderable_payment_forms", 0)
+        .await;
+
+    // Without a form, the start carries no token.
+    begin(&checkout, "checkout-18", AttemptMode::Immediate).await;
+    assert_eq!(fake.start_tokens.lock().unwrap()[1], None);
+}
+
+pub async fn a_payment_form_needs_a_quoted_session(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    start(&checkout, "checkout-17").await;
+
+    let paying = checkout.payment_form("checkout-17", "fake", None).await;
+    assert_eq!(paying.expect_err("an attempt is running").status(), 409);
+    let missing = checkout.payment_form("checkout-18", "fake", None).await;
+    assert_eq!(missing.expect_err("no such session").status(), 404);
+    let unknown = checkout.payment_form("checkout-17", "other", None).await;
+    assert_eq!(unknown.expect_err("no such provider").status(), 422);
+
+    assert_eq!(fake.forms.load(Ordering::SeqCst), 0);
+    app.assert_database_count("orderable_payment_forms", 0)
+        .await;
 }

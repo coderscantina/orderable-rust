@@ -49,6 +49,36 @@ pub trait Provider: Send + Sync {
     /// Short stable id, for example `"stripe"`.
     fn id(&self) -> &str;
 
+    /// Creates a card form the page embeds before the attempt starts, for
+    /// providers that collect card details in their own iframe. The form's
+    /// [`PaymentToken`] stays on the server and goes to
+    /// [`start`](Provider::start) in [`StartRequest::payment_token`].
+    /// Defaults to `Ok(None)`: the provider has no form and `start` works
+    /// without a token.
+    ///
+    /// ```
+    /// use orderable_provider::{BoxFuture, PaymentForm, PaymentFormRequest, PaymentToken, ProviderError};
+    ///
+    /// // Inside `impl Provider for Tokenizer`:
+    /// fn payment_form<'a>(
+    ///     request: &'a PaymentFormRequest,
+    /// ) -> BoxFuture<'a, Result<Option<PaymentForm>, ProviderError>> {
+    ///     Box::pin(async move {
+    ///         Ok(Some(PaymentForm {
+    ///             url: format!("https://pay.test/form/{}", request.reference),
+    ///             token: PaymentToken("tok_1".into()),
+    ///         }))
+    ///     })
+    /// }
+    /// ```
+    fn payment_form<'a>(
+        &'a self,
+        request: &'a PaymentFormRequest,
+    ) -> BoxFuture<'a, Result<Option<PaymentForm>, ProviderError>> {
+        let _ = request;
+        Box::pin(async { Ok(None) })
+    }
+
     /// Creates the provider payment for an attempt.
     fn start<'a>(
         &'a self,
@@ -133,6 +163,7 @@ pub trait Provider: Send + Sync {
 ///     return_url: "https://shop.test/return".into(),
 ///     cancel_url: "https://shop.test/cancel".into(),
 ///     description: None,
+///     payment_token: None,
 /// };
 /// assert_eq!(request.mode, AttemptMode::Immediate);
 /// # Ok::<(), orderable::Error>(())
@@ -152,6 +183,63 @@ pub struct StartRequest {
     pub cancel_url: String,
     /// Text shown to the customer, if the provider shows one.
     pub description: Option<String>,
+    /// The token of the [`PaymentForm`] the customer filled in for this
+    /// attempt, if any. A provider pays with it instead of opening its
+    /// payment page.
+    pub payment_token: Option<PaymentToken>,
+}
+
+/// Asks for a card form for the next attempt.
+///
+/// ```
+/// use orderable_provider::PaymentFormRequest;
+///
+/// let request = PaymentFormRequest { reference: "checkout-17-1".into(), language: Some("de".into()) };
+/// assert_eq!(request.reference, "checkout-17-1");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentFormRequest {
+    /// The reference the attempt will expect, `{session_id}-{n}`.
+    pub reference: String,
+    /// The form's language as an ISO 639-1 code, such as `"de"`. `None`
+    /// leaves it to the provider.
+    pub language: Option<String>,
+}
+
+/// A card form the page shows in an iframe. `Debug` hides the token.
+///
+/// ```
+/// use orderable_provider::{PaymentForm, PaymentToken};
+///
+/// let form = PaymentForm { url: "https://pay.test/form/1".into(), token: PaymentToken("tok_1".into()) };
+/// assert!(!format!("{form:?}").contains("tok_1"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentForm {
+    /// The page to embed.
+    pub url: String,
+    /// What [`Provider::start`] pays with once the customer filled in the
+    /// form. Keep it on the server; the browser never needs it.
+    pub token: PaymentToken,
+}
+
+/// The provider's token for a filled-in [`PaymentForm`]. `Debug` prints
+/// `PaymentToken(<redacted>)`.
+///
+/// ```
+/// use orderable_provider::PaymentToken;
+///
+/// let token = PaymentToken("tok_1".into());
+/// assert_eq!(token.0, "tok_1");
+/// assert_eq!(format!("{token:?}"), "PaymentToken(<redacted>)");
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct PaymentToken(pub String);
+
+impl fmt::Debug for PaymentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PaymentToken(<redacted>)")
+    }
 }
 
 /// The provider payment a start created.

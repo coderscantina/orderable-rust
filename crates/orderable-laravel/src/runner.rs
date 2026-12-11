@@ -11,8 +11,8 @@ use orderable::lifecycle::{
 use orderable::session::{SessionEvent, SessionStage, SessionState};
 use orderable_provider::{
     CancelStartRequest, CaptureRequest, ConfirmRequest, NextAction, OperationLookup,
-    OperationOutcome, OperationResult, ProviderError, RefundRequest, StartRequest, Started,
-    VerifiedEvidence, VoidRequest,
+    OperationOutcome, OperationResult, PaymentToken, ProviderError, RefundRequest, StartRequest,
+    Started, VerifiedEvidence, VoidRequest,
 };
 
 use crate::checkout::{
@@ -158,6 +158,7 @@ impl Checkout {
                 return_url,
                 cancel_url,
                 description,
+                payment_token,
             } => {
                 let request = StartRequest {
                     mode: *mode,
@@ -166,6 +167,7 @@ impl Checkout {
                     return_url: return_url.clone(),
                     cancel_url: cancel_url.clone(),
                     description: description.clone(),
+                    payment_token: payment_token.clone().map(PaymentToken),
                 };
                 Answer::Started(provider.start(&request).await)
             }

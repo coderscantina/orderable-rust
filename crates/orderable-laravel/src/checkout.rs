@@ -16,7 +16,7 @@ use orderable::session::{
     SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
 };
 use orderable::{Currency, Money, Quote};
-use orderable_provider::{LookupRequest, Provider, ProviderError};
+use orderable_provider::{LookupRequest, PaymentFormRequest, Provider, ProviderError};
 
 use crate::OrderableConfig;
 use crate::hooks::{CheckoutHooks, Providers};
@@ -351,6 +351,64 @@ impl Checkout {
             .await?
             .ok_or_else(|| laravel::Error::msg("the started attempt is missing"))?;
         Ok(PaymentStart::Started(Box::new(payment)))
+    }
+
+    /// Creates `provider`'s card form for the session's next attempt and
+    /// returns the URL the page shows in an iframe, or `None` when the
+    /// provider has no form and [`start_payment`](Self::start_payment)
+    /// redirects instead. `language` is an ISO 639-1 code such as `"de"`.
+    ///
+    /// The form's token stays on the server, stored for the next attempt.
+    /// `start_payment` on the same provider pays with it and removes it; the
+    /// browser never sends it. Each call creates a new form and replaces the
+    /// stored one, so a reloaded page shows a fresh form. orderable doesn't
+    /// age tokens: the provider refuses an expired one, the attempt fails and
+    /// the page asks for a new form.
+    ///
+    /// Refused with `InvalidTransition` unless the session is quoted, which
+    /// is when a payment can start, and when an attempt started while the
+    /// provider answered.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// if let Some(url) = checkout.payment_form("checkout-17", "mpay24", Some("de")).await? {
+    ///     println!("<iframe src=\"{url}\"></iframe>");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn payment_form(
+        &self,
+        session_id: &str,
+        provider: &str,
+        language: Option<&str>,
+    ) -> laravel::Result<Option<String>> {
+        let provider_impl = self.provider(provider)?;
+        let state = self
+            .session(session_id)
+            .await?
+            .ok_or(CheckoutError::SessionNotFound)?;
+        let number = next_attempt(&state)?;
+        let request = PaymentFormRequest {
+            reference: format!("{session_id}-{number}"),
+            language: language.map(str::to_owned),
+        };
+        let Some(form) = provider_impl
+            .payment_form(&request)
+            .await
+            .map_err(provider_failed)?
+        else {
+            return Ok(None);
+        };
+        let token = form.token.0;
+        self.transact(async |tx| {
+            let state = store::lock_session(tx, session_id).await?.state;
+            if next_attempt(&state)? != number {
+                return Err(refused(TransitionError::InvalidTransition));
+            }
+            store::put_payment_form(tx, session_id, number, provider, &token).await
+        })
+        .await?;
+        Ok(Some(form.url))
     }
 
     /// Accepts the offered re-quote with this revision.
@@ -847,12 +905,15 @@ impl Checkout {
                     OperationKind::Payment
                 };
                 let url = return_url(start.provider, session_id);
+                let payment_token =
+                    store::take_payment_form(tx, session_id, number, start.provider).await?;
                 let request = OperationRequest::Start {
                     mode,
                     expected: expected.clone(),
                     return_url: url.clone(),
                     cancel_url: url,
                     description: start.description.map(str::to_owned),
+                    payment_token,
                 };
                 (kind, start.provider.to_owned(), None, request)
             }
@@ -1385,6 +1446,14 @@ pub(crate) fn attempt(state: &SessionState, number: u32) -> laravel::Result<&Att
         .and_then(|number| number.checked_sub(1))
         .and_then(|index| state.attempts.get(index))
         .ok_or_else(|| refused(TransitionError::InvalidTransition))
+}
+
+/// The number of the attempt a quoted session starts next.
+fn next_attempt(state: &SessionState) -> laravel::Result<u32> {
+    if !matches!(state.stage, SessionStage::Quoted { .. }) {
+        return Err(refused(TransitionError::InvalidTransition));
+    }
+    attempt_number(state.attempts.len() + 1)
 }
 
 /// Whether the session's last attempt is `Authorized`.
