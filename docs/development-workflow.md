@@ -1,10 +1,10 @@
 # Development workflow
 
-Owns how work is taken, changed, verified and handed back for `orderable`.
+Owns how work is taken, changed, verified and handed back for the `orderable` workspace.
 
 ## Begin an assignment
 
-1. Read [docs/STATUS.md](STATUS.md), the assigned milestone under [docs/milestones/](milestones/README.md), its prerequisite milestones, the relevant contract ([pricing](contracts/pricing.md) or [lifecycle](contracts/lifecycle.md)) and linked decision records.
+1. Read [docs/STATUS.md](STATUS.md), the assigned milestone under [docs/milestones/](milestones/README.md), its prerequisite milestones, the relevant contract under [docs/contracts/](contracts/) and linked decision records.
 2. Before editing any file, state:
    - the files you own,
    - the public API you add or change,
@@ -17,15 +17,16 @@ Roles describe responsibilities, not people. One agent may play several roles se
 
 | Role | Owned paths | Interface and test surface |
 | --- | --- | --- |
-| Foundation and release integrator | `Cargo.toml`, `src/lib.rs`, `src/error.rs`, `src/money.rs`, `src/rate.rs`, `src/math.rs`, `README.md`, `CHANGELOG.md`, `LICENSE-MIT` | Crate manifest, root re-exports, `Error`, `Currency`, `Money`, `Rate`, exact arithmetic, docs.rs and crates.io publish checks. |
-| Pricing engineer | `src/tax.rs`, `src/pricing.rs`, `src/quote.rs`, `tests/pricing*.rs`, `tests/parity.rs`, `tests/serde_quote.rs`, `tests/refund_allocation.rs` | `TaxPolicy`, `quote()`, `Quote`, `diff()`, `allocate_refund()`, optional `serde` wire format, V1/V2 fixtures, first consumer parity tests, pricing `proptest` suites. |
-| Lifecycle engineer | `src/lifecycle/**`, `tests/lifecycle*.rs` | `Attempt`, `Operation`, `Cancellation`, `TransitionError`, effects, `VerifiedEvidence`, transition and safety `proptest` suites. |
+| Release integrator | the root `Cargo.toml`, `Cargo.lock`, `.github/workflows/`, every `CHANGELOG.md`, `README.md`, `LICENSE-MIT`, `docs/STATUS.md` | Workspace manifest, CI and releases, docs.rs and crates.io publish checks. |
+| Core engineer | `crates/orderable/**` | Money, pricing, quotes, lifecycle and session machines, their fixtures and `proptest` suites. A milestone may split it further, for example pricing (`src/tax.rs`, `src/pricing.rs`, `src/quote*`) against lifecycle (`src/lifecycle/**`, `src/session/**`). |
+| Provider engineer | `crates/orderable-provider/**` and one of `crates/orderable-stripe/**`, `crates/orderable-paypal/**`, `crates/orderable-mpay24/**` | The provider trait and one adapter, its recorded fixtures and live or sandbox tests. |
+| Laravel engineer | `crates/orderable-laravel/**` | `Checkout`, migrations, routes, jobs and the SQLite and MySQL suites. |
 
 ## Shared changes
 
-`Cargo.toml`, `src/lib.rs`, `src/error.rs` and `docs/milestones/README.md` are shared files.
+The root `Cargo.toml`, `crates/orderable/src/lib.rs`, `crates/orderable/src/error.rs` and `docs/milestones/README.md` are shared files.
 
-- When two parallel workstreams need changes to `src/lib.rs` or `Cargo.toml`, each subagent edits only its owned module and notes the needed re-export or feature wiring in its completion report, or the integrator merges both task branches and wires `src/lib.rs` on the integration branch.
+- When two parallel workstreams need changes to a shared file, each subagent edits only its owned module and notes the needed re-export or feature wiring in its completion report, or the integrator merges both task branches and wires it on the integration branch.
 - Never add a runtime dependency or relax `#![forbid(unsafe_code)]` / `#![deny(missing_docs)]` without Mike's approval.
 
 ## Parallel work
@@ -42,7 +43,7 @@ Roles describe responsibilities, not people. One agent may play several roles se
 
 ## Testing strategy
 
-Tests are focused, deterministic and fast (no I/O, no network, no wall-clock sleeps). Five test layers prove the crate:
+Tests are focused, deterministic and fast: no network and no wall-clock sleeps. Only `orderable-laravel` touches a database (SQLite always, MySQL when `DATABASE_URL` is set), and provider tests replay recorded fixtures; live and sandbox tests are `#[ignore]` and need credentials. Five test layers prove the core crate:
 
 1. **Unit tests**: edge cases on `Currency`, `Money`, `Rate`, `round_half_up`, `allocate`, each `TaxPolicy`, discount caps, quote invariants, `diff()`, `allocate_refund()` and every row of the lifecycle transition tables.
 2. **V1/V2 fixture table**: data-driven tests covering every row in [contracts/pricing.md](contracts/pricing.md#test-vectors) (including Brazil, Georgia seeded, Georgia V1 legacy, split bases, stacking, deterministic ties and uneven per-unit splits).
@@ -57,26 +58,26 @@ Tests are focused, deterministic and fast (no I/O, no network, no wall-clock sle
 
 ## Checks
 
-Once milestone 01 scaffolds `Cargo.toml`, run these checks on the workspace before closing a task:
+Run these before closing a task, as in [AGENTS.md](../AGENTS.md#checks). CI runs them on every push and pull request, plus MSRV 1.99, the MySQL suite on MySQL 8.4 and MariaDB 11, and `cargo-semver-checks` against the last crates.io release.
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --no-default-features -- -D warnings
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --no-default-features
-cargo test --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --no-default-features
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo tree -e normal --no-default-features -p orderable   # must list only orderable
 ```
 
 ## Release process for crates.io
 
-Handled by [milestone 05](milestones/05-docs-audit-and-publish-gate.md) and future release tasks:
+Releases publish from GitHub Actions through crates.io trusted publishing ([`.github/workflows/release.yml`](../.github/workflows/release.yml)); no crates.io token is stored.
 
-1. Verify every check above passes on MSRV (`rustc 1.99`) and current stable.
-2. Confirm `Cargo.toml` metadata (`name = "orderable"`, `version`, `edition = "2024"`, `rust-version = "1.99"`, `license = "MIT"`, `description`, `repository`, `documentation`, `keywords`, `categories`, `[package.metadata.docs.rs] all-features = true`).
-3. Confirm `README.md`, `CHANGELOG.md` and `LICENSE-MIT` are up to date and included in the package.
-4. Run `cargo publish --dry-run` and inspect the packaged file list (`cargo package --list`) so internal docs or fixtures do not bloat the tarball unnecessarily.
-5. Stop and hand back to Mike for approval before running `cargo publish` or pushing git tags.
+1. Mike approves the release. Bump the version of each crate that changes and date its `CHANGELOG.md` entry. An adapter needs its own release to use a new breaking version of `orderable` or `orderable-provider`.
+2. Check that `cargo publish -p <crate> --dry-run` passes (`--features sqlite` for `orderable-laravel`), commit, push `main` and wait for CI.
+3. Tag the released commit, which must be on `main`: `<crate>-v<version>` (`orderable-laravel-v0.1.1`) for one crate, or `v<version>` when all six release at the same version. Push the tag. Several crate tags go out one at a time in dependency order: `orderable`, `orderable-provider`, then the adapters.
+4. The workflow reruns CI, checks the tag against the manifests and waits in the `release` environment for Mike's approval, then publishes.
 
 ## Completion report
 
