@@ -29,8 +29,7 @@ The default `reqwest` feature turns on `orderable_provider::http::ReqwestClient`
 
 | PaymentIntent status | `ProviderOutcome` |
 | --- | --- |
-| `requires_payment_method` without `last_payment_error` | `Pending` |
-| `requires_payment_method` with `last_payment_error` | `Failed` |
+| `requires_payment_method`, with or without `last_payment_error` | `Pending` |
 | `requires_confirmation`, `processing` | `Pending` |
 | `requires_action` | `RequiresAction` |
 | `requires_capture` | `Authorized` |
@@ -39,7 +38,9 @@ The default `reqwest` feature turns on `orderable_provider::http::ReqwestClient`
 
 A status this table doesn't know fails to parse and returns `Ambiguous`.
 
-`Failed` after a declined card leaves the PaymentIntent open, and Stripe.js still lets the customer retry with the same client secret. If your page keeps the old secret around, a later success on that PaymentIntent arrives as a late payment. Void it with `void` when you start a new attempt, or stop showing the old payment form.
+A declined card leaves the PaymentIntent in `requires_payment_method` with a `last_payment_error`, and Stripe.js still lets the customer retry with the same client secret. The adapter reports that as `Pending`, never `Failed`, so a retry that succeeds is not a lost sale (and a refund fee). The attempt ends when the customer pays, or when you call `cancel_start`.
+
+`cancel_start` first reads the PaymentIntent, then posts `/cancel` with the request's idempotency key. An already canceled PaymentIntent answers `Ok`. A `succeeded` or `requires_capture` one is `InvalidRequest`, because money moved or is held. After `Ok` Stripe.js can't pay it any more.
 
 `OperationLookup.currency` is the currency the adapter reads Stripe's amounts in: a succeeded capture reports `amount_received` and a found refund its `amount`, and a different currency from Stripe is `Mismatch`. Operation lookups read the PaymentIntent for captures and voids (`requires_capture` means nothing happened yet, so `Ok(None)`), and the refund by id or by `metadata[orderable_operation]` for refunds. The list lookup reads the first 100 refunds of the PaymentIntent; past that it returns `Ambiguous` rather than claim the refund doesn't exist.
 
@@ -59,7 +60,7 @@ Stripe amounts are integers in Stripe's decimals for the currency: zero for BIF,
 
 `verify_webhook` checks `Stripe-Signature`: HMAC-SHA256 with the endpoint secret over `"{t}.{body}"`, compared in constant time, any of several `v1` signatures accepted, `t` within 300 seconds of now in either direction. `Stripe::verify_webhook_at` takes the clock as Unix seconds for tests.
 
-It returns the PaymentIntent id: the object id for `payment_intent` events, `payment_intent` for `charge` and `refund` events. A signed event about any other object (a customer, say), or a charge without a PaymentIntent, is `Ok(None)`: answer 2xx and ignore it. A bad signature or unreadable body is `InvalidWebhook`. Look the PaymentIntent up to get evidence; the event body is never evidence.
+It returns the PaymentIntent id: the object id for `payment_intent` events, `payment_intent` for `charge` and `refund` events. A signed event about any other object (a customer, say), a `payment_intent` object without an id (`balance.available`), or a charge without a PaymentIntent, is `Ok(None)`: answer 2xx and ignore it. A bad signature or unreadable body is `InvalidWebhook`. Look the PaymentIntent up to get evidence; the event body is never evidence.
 
 ## Errors
 

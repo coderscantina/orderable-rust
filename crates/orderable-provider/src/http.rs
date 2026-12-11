@@ -38,14 +38,17 @@ impl Method {
     }
 }
 
-/// An outgoing request. `Debug` hides the values of `authorization` and any
-/// header whose name contains `secret`, `token`, `key` or `signature`.
+/// An outgoing request. `Debug` hides the value of any header whose name
+/// contains `authorization`, `cookie`, `password`, `secret`, `token`, `key`
+/// or `signature`, prints the URL without its query string and shows the
+/// body length instead of the body.
 ///
 /// ```
 /// use orderable_provider::http::{HttpRequest, Method};
 ///
-/// let request = HttpRequest::new(Method::Get, "https://api.test/v1/x").header("Authorization", "Bearer sk_live");
-/// assert!(!format!("{request:?}").contains("sk_live"));
+/// let request = HttpRequest::new(Method::Get, "https://api.test/v1/x?token=abc").header("Authorization", "Bearer sk_live");
+/// let shown = format!("{request:?}");
+/// assert!(!shown.contains("sk_live") && !shown.contains("abc"));
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -85,46 +88,58 @@ impl HttpRequest {
 
 fn is_sensitive(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name == "authorization"
-        || ["secret", "token", "key", "signature"]
-            .iter()
-            .any(|part| name.contains(part))
+    [
+        "authorization",
+        "cookie",
+        "password",
+        "secret",
+        "token",
+        "key",
+        "signature",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
+}
+
+/// Header pairs with sensitive values replaced, for `Debug` output.
+fn redacted(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let shown = if is_sensitive(name) {
+                "<redacted>"
+            } else {
+                value.as_str()
+            };
+            (name.as_str(), shown)
+        })
+        .collect()
 }
 
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str(),
-                    if is_sensitive(name) {
-                        "<redacted>"
-                    } else {
-                        value.as_str()
-                    },
-                )
-            })
-            .collect();
+        let url = self.url.split(['?', '#']).next().unwrap_or_default();
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
-            .field("url", &self.url)
-            .field("headers", &headers)
+            .field("url", &url)
+            .field("headers", &redacted(&self.headers))
             .field("body_len", &self.body.len())
             .finish()
     }
 }
 
-/// A response with any status. Adapters decide what a status means.
+/// A response with any status. Adapters decide what a status means. `Debug`
+/// redacts headers like [`HttpRequest`] (and `set-cookie`) and shows the body
+/// length instead of the body.
 ///
 /// ```
 /// use orderable_provider::http::HttpResponse;
 ///
-/// let response = HttpResponse { status: 200, headers: vec![], body: b"{}".to_vec() };
+/// let response = HttpResponse { status: 200, headers: vec![("Set-Cookie".into(), "sid=1".into())], body: b"{}".to_vec() };
 /// assert!(response.is_success());
+/// assert!(!format!("{response:?}").contains("sid=1"));
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     /// Status code.
     pub status: u16,
@@ -132,6 +147,16 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     /// Body bytes.
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &redacted(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl HttpResponse {
@@ -176,8 +201,12 @@ mod reqwest_client {
     use super::{HttpClient, HttpRequest, HttpResponse, Method};
     use crate::{BoxFuture, ProviderError};
 
+    /// Largest response body the client reads.
+    const MAX_BODY: usize = 1 << 20;
+
     /// [`HttpClient`] over `reqwest` with rustls, `https` only and a total
-    /// timeout per request.
+    /// timeout per request. Response bodies are capped at 1 MiB; a longer
+    /// body is [`ProviderError::Ambiguous`], since the server did answer.
     ///
     /// ```
     /// use std::time::Duration;
@@ -225,7 +254,7 @@ mod reqwest_client {
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
                 }
-                let response = builder.body(request.body).send().await.map_err(classify)?;
+                let mut response = builder.body(request.body).send().await.map_err(classify)?;
                 let status = response.status().as_u16();
                 let headers = response
                     .headers()
@@ -234,12 +263,18 @@ mod reqwest_client {
                         Some((name.to_string(), value.to_str().ok()?.to_owned()))
                     })
                     .collect();
-                // The server answered, but losing the body leaves the outcome unknown.
-                let body = response
-                    .bytes()
+                // The server answered, but losing or refusing the body leaves the outcome unknown.
+                let mut body = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
                     .await
                     .map_err(|_| ProviderError::Ambiguous)?
-                    .to_vec();
+                {
+                    if body.len() + chunk.len() > MAX_BODY {
+                        return Err(ProviderError::Ambiguous);
+                    }
+                    body.extend_from_slice(&chunk);
+                }
                 Ok(HttpResponse {
                     status,
                     headers,
@@ -257,5 +292,36 @@ mod reqwest_client {
         } else {
             ProviderError::Ambiguous
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_debug_hides_credentials_and_the_query() {
+        let request = HttpRequest::new(Method::Get, "https://api.test/x?api_key=q1#frag")
+            .header("Authorization", "Bearer a1")
+            .header("Cookie", "c1")
+            .header("X-Password", "p1")
+            .header("Accept", "json");
+        let shown = format!("{request:?}");
+        for secret in ["a1", "c1", "p1", "q1", "frag"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        assert!(shown.contains("https://api.test/x") && shown.contains("json"));
+    }
+
+    #[test]
+    fn response_debug_hides_cookies_and_the_body() {
+        let response = HttpResponse {
+            status: 200,
+            headers: vec![("Set-Cookie".into(), "sid=s1".into())],
+            body: b"card 4242".to_vec(),
+        };
+        let shown = format!("{response:?}");
+        assert!(!shown.contains("s1") && !shown.contains("4242"));
+        assert!(shown.contains("body_len: 9"));
     }
 }

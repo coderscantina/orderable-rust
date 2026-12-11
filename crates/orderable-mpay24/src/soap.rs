@@ -9,6 +9,11 @@ use quick_xml::Reader;
 use quick_xml::escape::{escape, resolve_predefined_entity};
 use quick_xml::events::Event;
 
+/// Deepest element nesting the parser accepts, so the recursive readers and
+/// `Drop` of a hostile document can't overflow the stack. Real ETP answers
+/// nest fewer than ten levels.
+const MAX_DEPTH: usize = 64;
+
 /// Target namespace of the ETP WSDL.
 const ETP_NAMESPACE: &str = "https://www.mpay24.com/soap/etp/1.5/ETP.wsdl";
 
@@ -81,18 +86,24 @@ impl Element {
 }
 
 /// Parses `xml` into a tree under a nameless root. Returns `None` for
-/// anything that is not well-formed UTF-8 XML, has a DOCTYPE or uses an
-/// entity other than the predefined five.
+/// anything that is not well-formed UTF-8 XML, has a DOCTYPE, uses an
+/// entity other than the predefined five or nests deeper than 64 elements.
 pub(crate) fn parse(xml: &[u8]) -> Option<Element> {
     let xml = std::str::from_utf8(xml).ok()?;
     let mut reader = Reader::from_str(xml);
     let mut stack = vec![Element::default()];
     loop {
         match reader.read_event().ok()? {
-            Event::Start(start) => stack.push(Element {
-                name: start.local_name().as_ref().to_owned(),
-                ..Element::default()
-            }),
+            Event::Start(start) => {
+                // The nameless root is not an element.
+                if stack.len() > MAX_DEPTH {
+                    return None;
+                }
+                stack.push(Element {
+                    name: start.local_name().as_ref().to_owned(),
+                    ..Element::default()
+                });
+            }
             Event::Empty(start) => stack.last_mut()?.children.push(Element {
                 name: start.local_name().as_ref().to_owned(),
                 ..Element::default()
@@ -138,6 +149,14 @@ mod tests {
         let a = root.child("a").unwrap();
         assert_eq!(a.child_text("b"), Some("x & A<c>"));
         assert!(a.child("e").is_some());
+    }
+
+    #[test]
+    fn refuses_nesting_deeper_than_the_cap() {
+        let nested = |depth: usize| format!("{}x{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert!(parse(nested(MAX_DEPTH).as_bytes()).is_some());
+        assert!(parse(nested(MAX_DEPTH + 1).as_bytes()).is_none());
+        assert!(parse(nested(10_000).as_bytes()).is_none());
     }
 
     #[test]

@@ -18,6 +18,7 @@ let paypal = PayPal::new(
 | `capture` | `POST /v2/payments/authorizations/{id}/capture` with `final_capture: true` |
 | `void` | `POST /v2/payments/authorizations/{id}/void` |
 | `refund` | `POST /v2/payments/captures/{id}/refund` |
+| `cancel_start` | no call, returns `Ok` |
 | `lookup` | `GET /v2/checkout/orders/{id}` |
 | `lookup_operation` | `GET` of the refund, capture or authorization |
 | `verify_webhook` | `POST /v1/notifications/verify-webhook-signature` |
@@ -35,7 +36,8 @@ Every POST sends the idempotency key as `PayPal-Request-Id` and asks for `Prefer
 - **Already done.** `AUTHORIZATION_ALREADY_CAPTURED` on capture and `PREVIOUSLY_VOIDED` on void are `Ambiguous`, so the consumer reconciles with `lookup_operation`, which reads the authorization. `ORDER_ALREADY_CAPTURED` and `ORDER_ALREADY_AUTHORIZED` on confirm re-read the order.
 - **Operation lookups.** A refund is found only through the `provider_op_ref` its send returned; without it the lookup may return `Ok(None)`. Amounts come from PayPal's answer and must be in `OperationLookup.currency`, or the lookup is `Mismatch`. A capture without `provider_op_ref` and a void are read from the authorization's status.
 - **Webhooks.** The adapter takes the order id from the event (`resource.supplementary_data.related_ids.order_id`, or `resource.id` for `CHECKOUT.ORDER.*` events), then asks PayPal to verify the five `PAYPAL-*` transmission headers. The raw body is embedded byte for byte as `webhook_event`, so numbers are never re-serialized. Only `SUCCESS` passes. A verified event that names no order (a dispute, say) is `Ok(None)`: answer 2xx and ignore it. A failed signature check is `InvalidWebhook`.
-- **Token.** OAuth client credentials, cached in memory until 5 minutes before expiry (or half its lifetime when shorter). A `401` on an API call refreshes it and resends once with the same `PayPal-Request-Id`.
+- **Abandoned orders.** `cancel_start` sends nothing. An Orders v2 order moves no money until the adapter itself calls capture or authorize in `confirm`, so a customer who approved at PayPal and never came back cannot be charged by PayPal on its own; the order simply expires.
+- **Token.** OAuth client credentials, cached in memory until 5 minutes before expiry (or half its lifetime when shorter), and never for more than a day whatever `expires_in` says. A `401` on an API call refreshes it and resends once with the same `PayPal-Request-Id`.
 
 ## Sandbox test
 

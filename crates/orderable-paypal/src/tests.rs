@@ -11,9 +11,9 @@ use orderable::lifecycle::{
 use orderable::{Currency, Money};
 use orderable_provider::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use orderable_provider::{
-    BoxFuture, CaptureRequest, ConfirmRequest, LookupRequest, NextAction, OperationLookup,
-    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
-    VoidRequest, Webhook, WebhookRef,
+    BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
+    OperationLookup, OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest,
+    StartRequest, VoidRequest, Webhook, WebhookRef,
 };
 use serde_json::{Value, json};
 
@@ -606,6 +606,50 @@ async fn the_token_is_cached_until_shortly_before_it_expires() {
         .filter(|request| path(request) == "/v1/oauth2/token")
         .count();
     assert_eq!(tokens, 2);
+}
+
+#[tokio::test]
+async fn a_hostile_token_lifetime_is_clamped_to_a_day() {
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let hostile = || {
+        answer(
+            200,
+            format!(r#"{{"access_token":"t","expires_in":{}}}"#, u64::MAX),
+        )
+    };
+    let mut paypal = paypal(vec![
+        hostile(),
+        ok("order_captured.json"),
+        ok("order_captured.json"),
+        hostile(),
+        ok("order_captured.json"),
+    ]);
+    let clock = Arc::clone(&now);
+    paypal.clock = Box::new(move || *clock.lock().unwrap());
+
+    paypal.lookup(&lookup_request()).await.unwrap();
+    *now.lock().unwrap() += Duration::from_secs(86_400 - 301);
+    paypal.lookup(&lookup_request()).await.unwrap();
+    *now.lock().unwrap() += Duration::from_secs(1);
+    paypal.lookup(&lookup_request()).await.unwrap();
+
+    let tokens = paypal
+        .sent()
+        .iter()
+        .filter(|request| path(request) == "/v1/oauth2/token")
+        .count();
+    assert_eq!(tokens, 2);
+}
+
+#[tokio::test]
+async fn cancel_start_sends_nothing() {
+    let paypal = paypal(vec![]);
+    let request = CancelStartRequest {
+        provider_ref: "ORDER1".into(),
+        idempotency_key: "op-cancel".into(),
+    };
+    assert_eq!(paypal.cancel_start(&request).await, Ok(()));
+    assert!(paypal.sent().is_empty());
 }
 
 #[tokio::test]

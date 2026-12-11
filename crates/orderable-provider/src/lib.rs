@@ -80,6 +80,17 @@ pub trait Provider: Send + Sync {
         request: &'a RefundRequest,
     ) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
 
+    /// Makes a started, unpaid payment unpayable, so an abandoned attempt
+    /// can end. After `Ok`, a lookup reports the payment cancelled, or the
+    /// provider guarantees no money can move without the consumer's own
+    /// [`confirm`](Provider::confirm) call. Providers where a late payment
+    /// stays possible say so in their docs, and the consumer relies on
+    /// late-payment compensation.
+    fn cancel_start<'a>(
+        &'a self,
+        request: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>>;
+
     /// Fetches the payment and builds evidence from the provider's answer.
     /// `Ok(None)` means the provider has no record yet, which is never
     /// failure evidence.
@@ -201,6 +212,22 @@ pub struct ConfirmRequest {
     /// The provider payment from [`Started`].
     pub provider_ref: String,
     /// The confirm operation id.
+    pub idempotency_key: String,
+}
+
+/// Cancels a started payment nobody paid.
+///
+/// ```
+/// use orderable_provider::CancelStartRequest;
+///
+/// let request = CancelStartRequest { provider_ref: "pi_1".into(), idempotency_key: "op_9".into() };
+/// assert_eq!(request.provider_ref, "pi_1");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelStartRequest {
+    /// The provider payment from [`Started`].
+    pub provider_ref: String,
+    /// The cancel operation id.
     pub idempotency_key: String,
 }
 

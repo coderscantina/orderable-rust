@@ -50,7 +50,7 @@ pub(crate) fn verify(
         serde_json::from_slice(&webhook.body).map_err(|_| ProviderError::InvalidWebhook)?;
     let object = event.data.object;
     let provider_ref = match object.object.as_str() {
-        "payment_intent" => Some(object.id),
+        "payment_intent" => object.id,
         "charge" | "refund" => object.payment_intent,
         _ => None,
     };

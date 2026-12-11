@@ -51,10 +51,10 @@ use std::net::{IpAddr, Ipv4Addr};
 use orderable::lifecycle::ProviderOutcome;
 use orderable_provider::http::{HttpClient, HttpRequest, Method};
 use orderable_provider::{
-    AttemptMode, BoxFuture, CaptureRequest, ConfirmRequest, Currency, ExpectedPayment,
-    LookupRequest, Money, NextAction, OperationKind, OperationLookup, OperationOutcome,
-    OperationResult, Provider, ProviderError, RefundRequest, StartRequest, Started,
-    VerifiedEvidence, VoidRequest, Webhook, WebhookRef,
+    AttemptMode, BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, Currency,
+    ExpectedPayment, LookupRequest, Money, NextAction, OperationKind, OperationLookup,
+    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
+    Started, VerifiedEvidence, VoidRequest, Webhook, WebhookRef,
 };
 
 use crate::soap::element;
@@ -527,6 +527,16 @@ impl<C: HttpClient> Provider for Mpay24<C> {
         })
     }
 
+    /// Does nothing and returns `Ok`: mPAY24 has no way to close a payment
+    /// page. A customer who still pays on it is a late payment, which the
+    /// consumer compensates through `VerifiedLatePayment`.
+    fn cancel_start<'a>(
+        &'a self,
+        _: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// `TransactionStatus` by `tid` (the `provider_ref`).
     fn lookup<'a>(
         &'a self,
@@ -621,13 +631,14 @@ impl Params {
 }
 
 /// Maps the `STATUS` of a payment. States this adapter can't place, such
-/// as `SUSPENDED` or a chargeback, stay `Pending`.
+/// as `SUSPENDED` or a chargeback, stay `Pending`. `ERROR` is `Pending` too:
+/// the customer can retry on the same payment page under the same `Tid`, and
+/// a `Failed` attempt would hide a later `BILLED` one.
 fn payment_outcome(status: &str) -> ProviderOutcome {
     match status {
         "RESERVED" => ProviderOutcome::Authorized,
         "BILLED" | "CREDITED" => ProviderOutcome::Paid,
         "REVERSED" => ProviderOutcome::Cancelled,
-        "ERROR" => ProviderOutcome::Failed,
         _ => ProviderOutcome::Pending,
     }
 }

@@ -44,10 +44,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orderable::lifecycle::ProviderOutcome;
 use orderable_provider::http::{HttpClient, HttpRequest, Method};
 use orderable_provider::{
-    AttemptMode, BoxFuture, CaptureRequest, ConfirmRequest, ExpectedPayment, LookupRequest,
-    NextAction, OperationKind, OperationLookup, OperationOutcome, OperationResult, Provider,
-    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest, Webhook,
-    WebhookRef,
+    AttemptMode, BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, ExpectedPayment,
+    LookupRequest, NextAction, OperationKind, OperationLookup, OperationOutcome, OperationResult,
+    Provider, ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest,
+    Webhook, WebhookRef,
 };
 use serde::de::DeserializeOwned;
 
@@ -269,9 +269,8 @@ impl<C: HttpClient> Stripe<C> {
         }
         let amount = from_stripe(intent.amount, &intent.currency, expected.amount.currency())?;
         let outcome = match intent.status {
-            IntentStatus::RequiresPaymentMethod if intent.last_payment_error.is_some() => {
-                ProviderOutcome::Failed
-            }
+            // After a failed charge the intent still takes a new payment method
+            // with the same client secret, so it is not a failed attempt.
             IntentStatus::RequiresPaymentMethod
             | IntentStatus::RequiresConfirmation
             | IntentStatus::Processing => ProviderOutcome::Pending,
@@ -416,6 +415,29 @@ impl<C: HttpClient> Stripe<C> {
             provider_op_ref: Some(intent.id),
             amount: None,
         })
+    }
+
+    async fn cancel_start_intent(&self, request: &CancelStartRequest) -> Result<(), ProviderError> {
+        let intent = self.get_intent(&request.provider_ref).await?;
+        self.check_intent(&intent, &request.provider_ref)?;
+        match intent.status {
+            IntentStatus::Canceled => return Ok(()),
+            // Money moved or is held; cancelling would void an authorization.
+            IntentStatus::Succeeded | IntentStatus::RequiresCapture => {
+                return Err(ProviderError::InvalidRequest);
+            }
+            _ => {}
+        }
+        let path = format!("/payment_intents/{}/cancel", intent.id);
+        let canceled: PaymentIntent = self
+            .post(&path, &request.idempotency_key, Form::default())
+            .await?;
+        self.check_intent(&canceled, &request.provider_ref)?;
+        if canceled.status == IntentStatus::Canceled {
+            Ok(())
+        } else {
+            Err(ProviderError::Ambiguous)
+        }
     }
 
     async fn refund_intent(
@@ -592,6 +614,17 @@ impl<C: HttpClient> Provider for Stripe<C> {
         request: &'a RefundRequest,
     ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
         Box::pin(self.refund_intent(request))
+    }
+
+    /// Cancels the PaymentIntent, so Stripe.js can no longer pay it. A
+    /// PaymentIntent that is already canceled answers `Ok`; one that
+    /// succeeded or holds an authorization is `InvalidRequest`, because
+    /// money moved.
+    fn cancel_start<'a>(
+        &'a self,
+        request: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(self.cancel_start_intent(request))
     }
 
     fn lookup<'a>(

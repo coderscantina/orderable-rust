@@ -19,9 +19,9 @@ use orderable_laravel::{
     PaymentRequest, PaymentStart, Providers, Reconcile,
 };
 use orderable_provider::{
-    BoxFuture, CaptureRequest, ConfirmRequest, LookupRequest, NextAction, OperationLookup,
-    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
-    Started, VoidRequest, Webhook, WebhookRef,
+    BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
+    OperationLookup, OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest,
+    StartRequest, Started, VoidRequest, Webhook, WebhookRef,
 };
 
 /// The test application on top of the database `DATABASE_URL` names. The
@@ -154,6 +154,13 @@ impl Provider for Fake {
                 outcome,
             }))
         })
+    }
+
+    fn cancel_start<'a>(
+        &'a self,
+        _: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn lookup_operation<'a>(

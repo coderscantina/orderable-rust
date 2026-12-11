@@ -14,19 +14,21 @@ pub trait Provider: Send + Sync {
     fn capture<'a>(&'a self, request: &'a CaptureRequest) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
     fn void<'a>(&'a self, request: &'a VoidRequest) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
     fn refund<'a>(&'a self, request: &'a RefundRequest) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
+    fn cancel_start<'a>(&'a self, request: &'a CancelStartRequest) -> BoxFuture<'a, Result<(), ProviderError>>;
     fn lookup<'a>(&'a self, request: &'a LookupRequest) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>>;
     fn lookup_operation<'a>(&'a self, request: &'a OperationLookup) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>>;
     fn verify_webhook<'a>(&'a self, webhook: &'a Webhook) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>>;
 }
 ```
 
-Methods return boxed futures, so `dyn Provider` works and no `async-trait` dependency is needed. Every type below is a plain struct or enum with public fields, `Debug`, `Clone`, `PartialEq`, `Eq`. Secrets never appear in `Debug` output.
+Methods return boxed futures, so `dyn Provider` works and no `async-trait` dependency is needed. Every type below is a plain struct or enum with public fields, `Debug`, `Clone`, `PartialEq`, `Eq`. Secrets never appear in `Debug` output: `HttpRequest` and `HttpResponse` redact any header whose name contains `authorization`, `cookie`, `password`, `secret`, `token`, `key` or `signature`, print the request URL without its query string and show the body length, not the body.
 
 ## Types
 
 - `StartRequest { mode: AttemptMode, expected: ExpectedPayment, idempotency_key: String, return_url: String, cancel_url: String, description: Option<String> }`. `mode` is `Immediate` or `Authorize`; other modes return `ProviderError::InvalidRequest`. `return_url` and `cancel_url` are used per provider: PayPal and mPAY24 send them, Stripe does not (the page passes `return_url` to Stripe.js when it confirms).
 - `Started { provider_ref: String, next: NextAction, evidence: Option<VerifiedEvidence> }`. `provider_ref` is the provider's payment object (PaymentIntent, Order, Mpay24 transaction). `evidence` is set only when the provider's API response already settles the outcome.
 - `NextAction`: `None` or `Redirect { url: String }`.
+- `CancelStartRequest { provider_ref: String, idempotency_key: String }`: makes a started, unpaid payment unpayable, so an abandoned attempt can end. After `Ok`, a lookup reports the payment `Cancelled`, or the provider guarantees no money can move without the consumer's own `confirm` call. Providers where a late payment stays possible say so, and the consumer relies on late-payment compensation. Stripe cancels the PaymentIntent (already canceled is `Ok`; succeeded or `requires_capture` is `InvalidRequest`, since money moved). PayPal sends nothing: an order moves no money until the adapter's own `confirm` captures or authorizes it. mPAY24 sends nothing and can't close its payment page, so a late payment stays possible and is compensated through `VerifiedLatePayment`.
 - `ConfirmRequest { expected: ExpectedPayment, provider_ref: String, idempotency_key: String }`: run after the customer approved (the session's `StartConfirmOperation`).
 - `CaptureRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`, `VoidRequest { provider_tx_id: String, idempotency_key: String }`, `RefundRequest { provider_tx_id: String, amount: Money, idempotency_key: String }`. The idempotency key is the consumer's operation id. `RefundRequest.provider_tx_id` may be an authorization id for `Authorize` payments; the adapter resolves the capture (PayPal does).
 - `OperationResult { outcome: OperationOutcome, provider_op_ref: Option<String>, amount: Option<Money> }`, with `OperationOutcome` `Succeeded`, `Pending` or `Failed`. Maps to `ProviderSucceeded`, `ProviderAccepted`, `ProviderFailed` on the `Operation` machine, or `ReconcileSucceeded`/`ReconcileFailed` after a lookup.
@@ -60,6 +62,7 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 ## Adapter rules
 
 - Configuration structs take secrets as values the caller loads; adapters read no environment variables outside `#[ignore]` sandbox tests.
+- `ReqwestClient` reads at most 1 MiB of response body; a longer one is `Ambiguous`, since the server did answer.
 - Every network call has a timeout. A timeout after the request was written is `Ambiguous`.
 - Idempotency keys go to the provider wherever it supports them (Stripe `Idempotency-Key`, PayPal `PayPal-Request-Id`). Providers without them (mPAY24) rely on the `Operation` machine never resending an operation in `Sending` or `Unknown`, and on a lookup before any retry. mPAY24 allows one credit per transaction.
 - `start` never moves money and must be idempotent by `idempotency_key`, so the consumer reconciles an ambiguous start by calling `start` again with the same key until it answers. Stripe creates an unconfirmed PaymentIntent under `Idempotency-Key`, PayPal creates an order under `PayPal-Request-Id`, and both replay the first answer. mPAY24's `SelectPayment` only opens a payment page; its `provider_ref` is the reference (`Tid`) itself, so a repeated start names the same payment.

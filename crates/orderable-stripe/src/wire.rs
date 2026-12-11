@@ -35,7 +35,6 @@ pub(crate) struct PaymentIntent {
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
     pub next_action: Option<IntentNextAction>,
-    pub last_payment_error: Option<ErrorDetail>,
     pub client_secret: Option<String>,
 }
 
@@ -103,7 +102,9 @@ pub(crate) struct EventData {
 #[derive(Debug, Deserialize)]
 pub(crate) struct EventObject {
     pub object: String,
-    pub id: String,
+    /// Absent on events like `balance.available`.
+    #[serde(default)]
+    pub id: Option<String>,
     pub payment_intent: Option<String>,
 }
 

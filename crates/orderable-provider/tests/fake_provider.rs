@@ -87,6 +87,13 @@ impl Provider for Fake {
         Box::pin(async move { self.operation() })
     }
 
+    fn cancel_start<'a>(
+        &'a self,
+        _: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn lookup<'a>(
         &'a self,
         request: &'a LookupRequest,

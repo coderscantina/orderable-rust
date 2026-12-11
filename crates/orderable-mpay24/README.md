@@ -37,8 +37,13 @@ let mpay24 = Mpay24::new(
 | `capture` | `ManualClear` | `clearingDetails` with `mpayTID` and `amount` in cents. |
 | `void` | `ManualReverse` | `mpayTID`. |
 | `refund` | `ManualCredit` | `mpayTID` and `amount` in cents. |
+| `cancel_start` | none | Returns `Ok`; mPAY24 can't close a payment page. |
 | `lookup_operation` | `TransactionStatus` by `mpayTID` | See the operation table below. |
 | `verify_webhook` | none | Reads `TID` from the callback query. |
+
+### Abandoned payments
+
+`cancel_start` sends nothing, because mPAY24 has no call that closes a payment page. A customer who still pays after the attempt ended is a late payment, which the consumer compensates through `VerifiedLatePayment`.
 
 ### Clearing modes
 
@@ -61,7 +66,7 @@ let mpay24 = Mpay24::new(
 | `BILLED` | `Paid` | The only state in which the merchant receives the money. |
 | `CREDITED` | `Paid` | It was billed, then credited. The refund belongs to the refund `Operation`, not the attempt. |
 | `REVERSED` | `Cancelled` | Reservation released. |
-| `ERROR` | `Failed` | The last request failed. |
+| `ERROR` | `Pending` | The last try failed, but the customer can retry on the same payment page under the same `Tid`. `Failed` would hide a later `BILLED`. |
 | `SUSPENDED` | `Pending` | Waiting for an external interface. |
 | anything else (`*_REVERSAL` chargebacks, `REDIRECTED`, `CALLBACK`, ...) | `Pending` | The adapter never invents a final outcome; disputes need an operator. |
 

@@ -294,12 +294,15 @@ fn every_intent_status_maps_to_an_outcome() {
             None,
         );
     }
+}
 
+#[test]
+fn a_declined_charge_leaves_the_intent_pending() {
     let fake = Fake::default().answer(200, fixture("payment_intent_failed"));
     let evidence = ready(stripe(&fake).lookup(&lookup_request()))
         .unwrap()
         .unwrap();
-    assert_eq!(evidence.outcome, ProviderOutcome::Failed);
+    assert_eq!(evidence.outcome, ProviderOutcome::Pending);
 }
 
 #[test]
@@ -406,6 +409,52 @@ fn void_cancels_the_intent() {
         "/payment_intents/pi_3QabcEUR/cancel",
         Some("op-void-1"),
     );
+}
+
+fn cancel_start_request() -> CancelStartRequest {
+    CancelStartRequest {
+        provider_ref: "pi_3QabcEUR".into(),
+        idempotency_key: "op-cancel-1".into(),
+    }
+}
+
+#[test]
+fn cancel_start_cancels_an_unpaid_intent_and_accepts_an_already_canceled_one() {
+    let fake = Fake::default()
+        .answer(200, intent("requires_payment_method"))
+        .answer(200, intent("canceled"));
+    assert_eq!(
+        ready(stripe(&fake).cancel_start(&cancel_start_request())),
+        Ok(())
+    );
+    let sent = fake.sent();
+    assert_request(&sent[0], Method::Get, "/payment_intents/pi_3QabcEUR", None);
+    assert_request(
+        &sent[1],
+        Method::Post,
+        "/payment_intents/pi_3QabcEUR/cancel",
+        Some("op-cancel-1"),
+    );
+
+    let fake = Fake::default().answer(200, intent("canceled"));
+    assert_eq!(
+        ready(stripe(&fake).cancel_start(&cancel_start_request())),
+        Ok(())
+    );
+    assert_eq!(fake.sent().len(), 1);
+}
+
+#[test]
+fn cancel_start_refuses_an_intent_where_money_moved() {
+    for status in ["succeeded", "requires_capture"] {
+        let fake = Fake::default().answer(200, intent(status));
+        assert_eq!(
+            ready(stripe(&fake).cancel_start(&cancel_start_request())),
+            Err(ProviderError::InvalidRequest),
+            "{status}"
+        );
+        assert_eq!(fake.sent().len(), 1, "{status}");
+    }
 }
 
 #[test]
@@ -773,6 +822,17 @@ fn signed_events_about_other_objects_are_ignorable() {
     let header = format!("t={NOW},v1={}", sign(&body, NOW, WEBHOOK_SECRET));
     assert_eq!(
         stripe(&fake).verify_webhook_at(&webhook(&body, Some(header)), NOW),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_signed_event_without_an_object_id_is_ignorable() {
+    let fake = Fake::default();
+    let body = r#"{"id":"evt_1","type":"balance.available","data":{"object":{"object":"balance","available":[]}}}"#;
+    let header = format!("t={NOW},v1={}", sign(body, NOW, WEBHOOK_SECRET));
+    assert_eq!(
+        stripe(&fake).verify_webhook_at(&webhook(body, Some(header)), NOW),
         Ok(None)
     );
 }

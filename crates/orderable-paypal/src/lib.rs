@@ -59,9 +59,9 @@ use std::time::{Duration, Instant};
 use orderable::lifecycle::{AttemptMode, OperationKind, VerifiedEvidence};
 use orderable_provider::http::{HttpClient, HttpRequest, HttpResponse, Method};
 use orderable_provider::{
-    BoxFuture, CaptureRequest, ConfirmRequest, LookupRequest, NextAction, OperationLookup,
-    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
-    Started, VoidRequest, Webhook, WebhookRef,
+    BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
+    OperationLookup, OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest,
+    StartRequest, Started, VoidRequest, Webhook, WebhookRef,
 };
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -70,6 +70,8 @@ use crate::api::{CreatedOrder, ErrorBody, Event, Order, Payment, TokenResponse, 
 
 /// A token is refreshed this long before PayPal says it expires.
 const TOKEN_MARGIN: Duration = Duration::from_secs(300);
+/// The longest a token is cached, whatever `expires_in` claims.
+const TOKEN_MAX_LIFETIME: Duration = Duration::from_secs(86_400);
 
 /// Which PayPal API the adapter talks to.
 ///
@@ -230,8 +232,11 @@ impl<C: HttpClient> PayPal<C> {
         }
         let token: TokenResponse =
             serde_json::from_slice(&response.body).map_err(|_| ProviderError::NotSent)?;
-        let lifetime = Duration::from_secs(token.expires_in);
-        let refresh_at = (self.clock)() + lifetime.saturating_sub(TOKEN_MARGIN).max(lifetime / 2);
+        let lifetime = Duration::from_secs(token.expires_in).min(TOKEN_MAX_LIFETIME);
+        let now = (self.clock)();
+        let refresh_at = now
+            .checked_add(lifetime.saturating_sub(TOKEN_MARGIN).max(lifetime / 2))
+            .unwrap_or(now);
         *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(Token {
             value: token.access_token.clone(),
             refresh_at,
@@ -625,6 +630,16 @@ impl<C: HttpClient> Provider for PayPal<C> {
         request: &'a VoidRequest,
     ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
         Box::pin(self.void_authorization(request))
+    }
+
+    /// Does nothing and returns `Ok`. An Orders v2 order cannot move money
+    /// unless this adapter calls capture or authorize in
+    /// [`confirm`](Provider::confirm), so an abandoned order is safe to leave.
+    fn cancel_start<'a>(
+        &'a self,
+        _: &'a CancelStartRequest,
+    ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn refund<'a>(

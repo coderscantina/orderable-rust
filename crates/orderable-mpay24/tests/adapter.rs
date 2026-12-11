@@ -268,6 +268,10 @@ async fn transport_faults_and_malformed_answers_are_ambiguous_or_rejected() {
         (ok(&ok_body[..ok_body.len() / 2]), ProviderError::Ambiguous),
         (ok(doctype), ProviderError::Ambiguous),
         (
+            ok(format!("{}{}", "<a>".repeat(10_000), "</a>".repeat(10_000))),
+            ProviderError::Ambiguous,
+        ),
+        (
             ok(ok_body.replace("<status>OK</status>", "<status>MAYBE</status>")),
             ProviderError::Ambiguous,
         ),
@@ -294,7 +298,7 @@ async fn lookup_maps_every_status_from_the_status_call() {
         ("BILLED", ProviderOutcome::Paid),
         ("CREDITED", ProviderOutcome::Paid),
         ("REVERSED", ProviderOutcome::Cancelled),
-        ("ERROR", ProviderOutcome::Failed),
+        ("ERROR", ProviderOutcome::Pending),
         ("SUSPENDED", ProviderOutcome::Pending),
         ("BILLED_REVERSAL", ProviderOutcome::Pending),
     ];
