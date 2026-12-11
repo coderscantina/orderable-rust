@@ -144,6 +144,7 @@ fn a_dyn_provider_drives_an_attempt_to_paid() {
         return_url: "https://shop.test/return".into(),
         cancel_url: "https://shop.test/cancel".into(),
         description: None,
+        payment_token: None,
     };
     let evidence = ready(provider.start(&request)).unwrap().evidence.unwrap();
     let (state, effects) =
@@ -185,4 +186,16 @@ fn operation_answers_map_to_operation_events() {
         ProviderError::NotSent.send_event(),
         Some(OperationEvent::NotSent)
     );
+}
+
+#[test]
+fn a_provider_without_a_form_answers_none() {
+    let provider: Box<dyn Provider> = Box::new(Fake {
+        outcome: Ok(OperationOutcome::Succeeded),
+    });
+    let request = PaymentFormRequest {
+        reference: "order-17".into(),
+        language: None,
+    };
+    assert_eq!(ready(provider.payment_form(&request)), Ok(None));
 }

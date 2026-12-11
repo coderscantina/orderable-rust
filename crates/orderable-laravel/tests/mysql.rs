@@ -310,3 +310,21 @@ async fn reconcile_refunds_a_failed_cancellation_the_provider_captured(app: Appl
 async fn reconcile_reports_a_failed_cancellation_still_open(app: Application) {
     common::reconcile_reports_a_failed_cancellation_still_open(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_payment_form_token_pays_the_next_attempt(app: Application) {
+    common::a_payment_form_token_pays_the_next_attempt(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_payment_form_needs_a_quoted_session(app: Application) {
+    common::a_payment_form_needs_a_quoted_session(app).await;
+}

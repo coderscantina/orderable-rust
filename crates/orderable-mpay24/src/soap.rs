@@ -23,7 +23,7 @@ pub(crate) fn envelope(operation: &str, children: &str) -> String {
     format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
-            r#"<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:etp="{ns}">"#,
+            r#"<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:etp="{ns}" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">"#,
             "<SOAP-ENV:Body><etp:{op}>{children}</etp:{op}></SOAP-ENV:Body></SOAP-ENV:Envelope>"
         ),
         ns = ETP_NAMESPACE,

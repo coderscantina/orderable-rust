@@ -94,6 +94,7 @@ fn start_request(mode: AttemptMode) -> StartRequest {
         return_url: "https://shop.test/return".into(),
         cancel_url: "https://shop.test/cancel".into(),
         description: Some("2 x Panorama tour".into()),
+        payment_token: None,
     }
 }
 
@@ -302,6 +303,138 @@ async fn transport_faults_and_malformed_answers_are_ambiguous_or_rejected() {
             Err(error)
         );
     }
+}
+
+#[tokio::test]
+async fn payment_form_creates_a_card_tokenizer() {
+    let fake = Fake::default().reply(ok(fixture("create_payment_token_ok.xml")));
+    let request = PaymentFormRequest {
+        reference: "order-17".into(),
+        language: Some("de".into()),
+    };
+    let form = adapter(&fake).payment_form(&request).await.unwrap();
+    assert_eq!(
+        form,
+        Some(PaymentForm {
+            url: "https://test.mpay24.com/app/bin/checkout/payment/y6Pz0aJ4W1qL8sKc?lang=DE".into(),
+            token: PaymentToken("y6Pz0aJ4W1qL8sKc".into()),
+        })
+    );
+    assert!(fake.sent().contains(
+        "<etp:CreatePaymentToken><merchantID>91234</merchantID><pType>CC</pType><language>DE</language></etp:CreatePaymentToken>"
+    ));
+
+    let fake = Fake::default();
+    let german = PaymentFormRequest {
+        reference: "order-17".into(),
+        language: Some("deu".into()),
+    };
+    assert_eq!(
+        adapter(&fake).payment_form(&german).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(fake.requests().is_empty());
+}
+
+fn token_request(mode: AttemptMode) -> StartRequest {
+    StartRequest {
+        payment_token: Some(PaymentToken("y6Pz0aJ4W1qL8sKc".into())),
+        ..start_request(mode)
+    }
+}
+
+/// The bodies of every request sent.
+fn bodies(fake: &Fake) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .map(|request| String::from_utf8(request.body.clone()).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_token_start_pays_and_reads_the_amount_from_the_status_call() {
+    let fake = Fake::default()
+        .reply(ok(fixture("transaction_status_not_found.xml")))
+        .reply(ok(fixture("accept_payment_ok.xml")))
+        .reply(ok(status_fixture("BILLED")));
+    let started = adapter(&fake)
+        .start(&token_request(AttemptMode::Immediate))
+        .await
+        .unwrap();
+
+    assert_eq!(started.provider_ref, "order-17");
+    assert_eq!(started.next, NextAction::None);
+    let evidence = started.evidence.unwrap();
+    assert_eq!(evidence.outcome, ProviderOutcome::Paid);
+    assert_eq!(evidence.amount, eur(12_050));
+
+    let bodies = bodies(&fake);
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].contains(concat!(
+        "<etp:AcceptPayment><merchantID>91234</merchantID><tid>order-17</tid><pType>TOKEN</pType>",
+        r#"<payment xsi:type="etp:PaymentTOKEN"><amount>12050</amount><currency>EUR</currency>"#,
+        "<manualClearing>false</manualClearing><token>y6Pz0aJ4W1qL8sKc</token></payment>",
+        "<successURL>https://shop.test/return</successURL><errorURL>https://shop.test/return</errorURL>",
+        "<confirmationURL>https://shop.test/mpay24/confirm?a=1&amp;b=2</confirmationURL></etp:AcceptPayment>"
+    )));
+    assert!(bodies[2].contains("<tid>order-17</tid></etp:TransactionStatus>"));
+    assert!(!format!("{:?}", token_request(AttemptMode::Immediate)).contains("y6Pz0aJ4W1qL8sKc"));
+}
+
+#[tokio::test]
+async fn a_token_start_redirects_for_3d_secure_or_is_declined() {
+    let fake = Fake::default()
+        .reply(ok(fixture("transaction_status_not_found.xml")))
+        .reply(ok(fixture("accept_payment_redirect.xml")));
+    let started = adapter(&fake)
+        .start(&token_request(AttemptMode::Authorize))
+        .await
+        .unwrap();
+    assert_eq!(
+        started,
+        Started {
+            provider_ref: "order-17".into(),
+            next: NextAction::Redirect {
+                url: "https://test.mpay24.com/app/bin/3ds/1234567".into()
+            },
+            evidence: None,
+        }
+    );
+    assert!(bodies(&fake)[1].contains("<manualClearing>true</manualClearing>"));
+
+    let fake = Fake::default()
+        .reply(ok(fixture("transaction_status_not_found.xml")))
+        .reply(ok(fixture("accept_payment_error.xml")));
+    assert_eq!(
+        adapter(&fake)
+            .start(&token_request(AttemptMode::Immediate))
+            .await,
+        Err(ProviderError::Declined {
+            code: "EXTERNAL_ERROR".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_token_start_never_pays_a_known_tid_again() {
+    let fake = Fake::default().reply(ok(status_fixture("BILLED")));
+    let started = adapter(&fake)
+        .start(&token_request(AttemptMode::Immediate))
+        .await
+        .unwrap();
+    assert_eq!(started.next, NextAction::None);
+    assert_eq!(started.evidence.unwrap().outcome, ProviderOutcome::Paid);
+    assert!(!fake.sent().contains("AcceptPayment"));
+
+    // The payment never left when the status check is ambiguous.
+    let fake = Fake::default().reply(status(503, ""));
+    assert_eq!(
+        adapter(&fake)
+            .start(&token_request(AttemptMode::Immediate))
+            .await,
+        Err(ProviderError::NotSent)
+    );
+    assert!(!fake.sent().contains("AcceptPayment"));
 }
 
 #[tokio::test]

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:SOAP-ENC="http://schemas.xmlsoap.org/soap/encoding/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:etp="https://www.mpay24.com/soap/etp/1.5/ETP.wsdl">
+  <SOAP-ENV:Body>
+    <etp:CreatePaymentTokenResponse>
+      <status>OK</status>
+      <returnCode>REDIRECT</returnCode>
+      <token>y6Pz0aJ4W1qL8sKc</token>
+      <apiKey>a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4</apiKey>
+      <location>https://test.mpay24.com/app/bin/checkout/payment/y6Pz0aJ4W1qL8sKc?lang=DE</location>
+    </etp:CreatePaymentTokenResponse>
+  </SOAP-ENV:Body>
+</SOAP-ENV:Envelope>
