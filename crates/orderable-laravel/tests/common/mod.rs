@@ -900,3 +900,45 @@ pub async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_e
         SessionStage::Paid { .. }
     ));
 }
+
+pub async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let quote = priced();
+
+    // Fill an entire 100-row expiry batch with unpaid invoice sessions.
+    for index in 0..100 {
+        let id = format!("invoice-{index:03}");
+        checkout.open(&id, quote.clone()).await.unwrap();
+        checkout
+            .start_payment(
+                &id,
+                PaymentRequest {
+                    mode: AttemptMode::Invoice,
+                    provider: None,
+                    account: "acct_1".into(),
+                    quote: quote.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    app.travel(1.second());
+    checkout.open("z-quoted", quote).await.unwrap();
+    start(&checkout, "z-abandoned").await;
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(
+        session(&checkout, "z-quoted").await.stage,
+        SessionStage::Expired
+    );
+    assert_eq!(
+        session(&checkout, "z-abandoned").await.stage,
+        SessionStage::Expired
+    );
+}

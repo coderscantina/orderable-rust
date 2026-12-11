@@ -164,3 +164,12 @@ async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evide
 ) {
     common::customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) {
+    common::unexpirable_paying_sessions_do_not_starve_expiry(app).await;
+}
