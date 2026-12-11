@@ -24,6 +24,7 @@ Three reviewers covered Stripe and PayPal, mPAY24 and the HTTP seam, and the Lar
 
 ## Open before publish
 
-- Live sandbox runs. Stripe and PayPal passed on 2026-12-11: Stripe starts an authorize PaymentIntent, looks it up as pending and voids it; PayPal creates an order and looks it up as waiting for the payer. Still open: a PayPal run through buyer approval, which settles whether the capture and authorize responses carry `payee.merchant_id` and `custom_id`; a Stripe run through capture and refund; and mPAY24 (no credentials yet), which settles which transaction it returns when several share a Tid, its callback IP ranges and Basic auth user format.
-- The scheduled jobs in a real worker. (The MySQL suite passed on MariaDB 11 and MySQL 8.4 on 2026-12-11.)
-- MSRV 1.99 (no 1.99 toolchain installed).
+- Live sandbox runs. Stripe passed on 2026-12-11 through confirm (test card), partial capture, refund and the capture, void and refund lookups. PayPal passed creating an order and looking it up as waiting for the payer. Still open: the guided PayPal run through buyer approval (`PAYPAL_PAYER_APPROVES=1`), which settles whether the capture and authorize responses carry `payee.merchant_id` and `custom_id`; and mPAY24 (no credentials yet), which settles which transaction it returns when several share a Tid, its callback IP ranges, Basic auth user format, and the tokenizer path of [decision 0012](../decisions/0012-payment-form-and-requote.md).
+- Stripe's server-side confirm: `confirm` posts `/confirm` on a `requires_confirmation` intent without a `return_url`, which Stripe refuses when automatic payment methods are on. Waits on Mike's choice of fix. The usual flow, where the page confirms through Stripe.js, works.
+
+Settled on 2026-12-11: the scheduled jobs ran in a real Laravel Rust 0.3 worker (`schedule:work` dispatching every minute, `queue:work` running them, cache locks keeping passes apart, the 10 minute timeout holding), and the workspace tests pass on rustc 1.99.1, the MSRV. The MySQL suite passed on MariaDB 11 and MySQL 8.4 before decision 0012 and has not run since.
