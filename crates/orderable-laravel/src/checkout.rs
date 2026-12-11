@@ -526,6 +526,77 @@ impl Checkout {
         Ok(state)
     }
 
+    /// Sends the void of a one-step [`cancel`](Self::cancel) again after the
+    /// provider refused it. The session keeps its `Cancellation` claim
+    /// through a failed void, so it stays `Paying` with its holds until a
+    /// void goes through. The new void has a fresh idempotency key and
+    /// settles the same claim.
+    ///
+    /// Refused with `InvalidTransition` unless the last attempt is under a
+    /// `Cancellation` claim and every void sent for it has failed, so at most
+    /// one void per claim is ever open. Nothing retries on its own: a failed
+    /// cancellation void is reported, and staff call this once the cause is
+    /// fixed.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// checkout.retry_cancel("checkout-17").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn retry_cancel(&self, session_id: &str) -> laravel::Result<SessionState> {
+        let state = self
+            .transact(async |tx| {
+                let state = store::lock_session(tx, session_id).await?.state;
+                let number = attempt_number(state.attempts.len())?;
+                let Some(AttemptState::Authorized {
+                    provider_tx_id,
+                    claim: Some(claim),
+                    ..
+                }) = state.attempts.last()
+                else {
+                    return Err(refused(TransitionError::InvalidTransition));
+                };
+                if claim.kind != ClaimKind::Cancellation {
+                    return Err(refused(TransitionError::InvalidTransition));
+                }
+                let voids =
+                    store::attempt_operations_of_kind(tx, session_id, number, OperationKind::Void)
+                        .await?;
+                let mut failed = false;
+                for void in &voids {
+                    let OperationRequest::Void {
+                        claim: Some(id), ..
+                    } = &void.request
+                    else {
+                        continue;
+                    };
+                    if *id != claim.operation_id {
+                        continue;
+                    }
+                    if void.state()? != OperationState::Failed {
+                        return Err(refused(TransitionError::InvalidTransition));
+                    }
+                    failed = true;
+                }
+                if !failed {
+                    return Err(refused(TransitionError::InvalidTransition));
+                }
+                let id = insert_cancellation_void(
+                    tx,
+                    &state,
+                    number,
+                    &claim.operation_id,
+                    provider_tx_id,
+                )
+                .await?;
+                store::insert_effect(tx, session_id, None, Some(&id)).await?;
+                Ok(state)
+            })
+            .await?;
+        self.dispatch(session_id).await;
+        Ok(state)
+    }
+
     /// Takes a claim of `kind` on the authorized last attempt and queues the
     /// operation `request` builds from its transaction, currency and the
     /// claim's operation id, which is the new row's id.

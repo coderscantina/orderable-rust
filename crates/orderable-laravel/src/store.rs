@@ -433,6 +433,26 @@ pub(crate) async fn open_operations(
     .await
 }
 
+/// Every operation of `kind` on attempt `number`, oldest first.
+pub(crate) async fn attempt_operations_of_kind(
+    tx: &mut Transaction<'_>,
+    session_id: &str,
+    number: u32,
+    kind: OperationKind,
+) -> laravel::Result<Vec<OperationRow>> {
+    let attempt = i64::from(number);
+    let kind = kind_name(kind);
+    db::query!(
+        tx,
+        "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+         FROM orderable_operations
+         WHERE session_id = {session_id} AND attempt = {attempt} AND kind = {kind}
+         ORDER BY id"
+    )
+    .select_as::<OperationRow>()
+    .await
+}
+
 /// Reads an operation without locking it.
 pub(crate) async fn find_operation(
     tx: &mut Transaction<'_>,

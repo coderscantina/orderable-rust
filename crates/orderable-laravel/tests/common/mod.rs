@@ -66,6 +66,8 @@ pub struct FakeState {
     pub start_errors: Mutex<VecDeque<ProviderError>>,
     /// Answers for the next refunds; empty means `Succeeded`.
     pub refund_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
+    /// Answers for the next voids; empty means `Succeeded`.
+    pub void_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
     /// What an operation lookup finds.
     pub operation_lookup: Mutex<Option<OperationOutcome>>,
     /// Errors for the next confirms; empty means `confirm_outcome` or `InvalidRequest`.
@@ -161,7 +163,14 @@ impl Provider for Fake {
         _: &'a VoidRequest,
     ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
         self.0.voids.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(operation(OperationOutcome::Succeeded)) })
+        let answer = self
+            .0
+            .void_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(OperationOutcome::Succeeded));
+        Box::pin(async move { answer.map(operation) })
     }
 
     fn refund<'a>(
@@ -1128,4 +1137,36 @@ pub async fn an_authorized_session_is_cancelled_in_one_step(app: Application) {
     assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
     assert_eq!(hooks.count(unwound), 1);
     assert_eq!(hooks.count(released), 1);
+}
+
+pub async fn a_failed_cancellation_void_is_retried(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let early = checkout.retry_cancel("checkout-17").await;
+    assert_eq!(early.expect_err("nothing was cancelled").status(), 409);
+    fake.void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+
+    checkout.cancel("checkout-17").await.unwrap();
+    let paying = session(&checkout, "checkout-17").await;
+    assert_eq!(paying.stage, SessionStage::Paying);
+    assert!(matches!(
+        paying.attempts[0],
+        AttemptState::Authorized { claim: Some(_), .. }
+    ));
+
+    checkout.retry_cancel("checkout-17").await.unwrap();
+
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Cancelled
+    );
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 2);
+    app.assert_database_count("orderable_operations", 3).await;
+    let again = checkout.retry_cancel("checkout-17").await;
+    assert_eq!(again.expect_err("the session is cancelled").status(), 409);
+    assert_eq!(app.resolve::<Recorder>().await.count(released), 1);
 }

@@ -197,6 +197,8 @@ Follow-ups of a final capture, refund or void answer:
 
 `Cancel` on a session whose last attempt `n` is `Authorized` takes a `Cancellation` claim with the operation id `{id}-{n}-cancel` and emits `StartCancellationVoid` ([session contract](session.md#cancelling-an-authorization)). The adapter doesn't use that id as the row id: `orderable_operations.id` is 26 characters and the provider idempotency key, and an app's session id makes `{id}-{n}-cancel` arbitrarily long. The void row gets a ULID and stores the claim's id in `request.claim`, and its follow-up names the claim. `VoidSucceeded` ends the session `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds`.
 
+A failed void sends `ClaimedOperationFailed`: the session keeps the claim and stays `Paying` with its holds. `Checkout::retry_cancel(id)` queues a new void with a fresh ULID (a provider replays a failed answer for a reused idempotency key) and the same `claim`. It is refused with `InvalidTransition` unless the last attempt holds a `Cancellation` claim and every void stored for that claim is `Failed`, so at most one is ever open. Nothing retries on its own, since most refusals (`InvalidRequest`, `Unauthorized`) need someone to fix the cause first; staff call it.
+
 ## Routes
 
 Registered with `routes`, outside the `web` and `api` groups: no session, no CSRF check, no prefix.
@@ -277,6 +279,7 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `cancel_lines(id, cancellation_id, lines)` | `CancelLines` |
 | `capture(id, amount)` | `AcquireClaim { kind: Capture }` on the authorized last attempt plus a `capture` operation, in one transaction; the provider's answer sends `CaptureSucceeded` or `ClaimedOperationFailed` |
 | `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again |
+| `retry_cancel(id)` | no event: a new `void` under the session's `Cancellation` claim, when every earlier void of that claim `Failed`, see [cancellation voids](#cancellation-voids) |
 | `retry_refund(id, cancellation_id)` | no event: a new `refund` operation for `obligations_total - obligations_settled()` of an `Applied` cancellation, when every earlier refund of it is final and at least one `Failed` |
 | `resolve_operation(operation_id, succeeded)` | an audited operator decision on an `Unknown` operation: under the session and operation locks, `OperatorResolved { succeeded }`, then the follow-up a provider answer would send (capture and claimed void settle or release their claim, a cancellation refund settles its obligation, a failed start sends `VerifiedCancel`; confirm and cancel_attempt wait for a lookup). An unknown id is a `404` wrapping `CheckoutError::OperationNotFound`, any other state a `409` |
 | `apply(id, event)` | any `SessionEvent`, for staff actions such as `RecordSettlement`; evidence events must come from provider lookups |

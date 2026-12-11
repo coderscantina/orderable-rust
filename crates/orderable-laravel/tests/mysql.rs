@@ -209,3 +209,12 @@ async fn an_old_authorization_already_captured_is_paid(app: Application) {
 async fn an_authorized_session_is_cancelled_in_one_step(app: Application) {
     common::an_authorized_session_is_cancelled_in_one_step(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_failed_cancellation_void_is_retried(app: Application) {
+    common::a_failed_cancellation_void_is_retried(app).await;
+}

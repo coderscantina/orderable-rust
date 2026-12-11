@@ -122,6 +122,11 @@ async fn an_authorized_session_is_cancelled_in_one_step(app: Application) {
     common::an_authorized_session_is_cancelled_in_one_step(app).await;
 }
 
+#[laravel::test(app = sqlite)]
+async fn a_failed_cancellation_void_is_retried(app: Application) {
+    common::a_failed_cancellation_void_is_retried(app).await;
+}
+
 /// SQLite only: a trigger that drops every versioned session write stands
 /// in for other writers winning each version check.
 #[laravel::test(app = sqlite)]
