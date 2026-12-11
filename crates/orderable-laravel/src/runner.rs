@@ -576,7 +576,7 @@ impl Checkout {
                 event: AttemptEvent::ClaimedOperationFailed { operation_id },
             }) if matches!(row.request, OperationRequest::Void { .. }) => {
                 let event = match self
-                    .void_lookup(&row.session_id, number, &operation_id)
+                    .void_lookup(&row.session_id, &row.provider, number, &operation_id)
                     .await
                 {
                     Ok(Some(found)) => found,
@@ -603,22 +603,23 @@ impl Checkout {
 
     /// What a failed void under claim `claim_id` means once attempt
     /// `number`'s payment is looked up: `VoidSucceeded` when the provider
-    /// reports it cancelled, `FoundCaptured` when it reports it captured
-    /// under a `Cancellation` or `Expiry` claim (a `Void` claim is released
-    /// and the next lookup pays the session), `None` for a plain failure.
-    /// A failed cancellation void is reported, since the session keeps its
-    /// holds until [`Checkout::retry_cancel`].
+    /// reports it cancelled, `FoundCaptured` when it was captured under a
+    /// `Cancellation` or `Expiry` claim, see `captured_outside` (a `Void`
+    /// claim is released and the next lookup pays the session), `None` for
+    /// a plain failure. A failed cancellation void is reported, since the
+    /// session keeps its holds until [`Checkout::retry_cancel`].
     async fn void_lookup(
         &self,
         session_id: &str,
+        provider: &str,
         number: u32,
         claim_id: &str,
     ) -> laravel::Result<Option<AttemptEvent>> {
         let (state, found) = self.look_up(session_id, number, None).await?;
         let Ok(AttemptState::Authorized {
             expected,
+            provider_tx_id,
             claim: Some(claim),
-            ..
         }) = attempt(&state, number)
         else {
             return Ok(None);
@@ -633,13 +634,11 @@ impl Checkout {
                     operation_id: claim_id.to_owned(),
                 })
             }
-            Some(evidence)
-                if evidence.outcome == ProviderOutcome::Paid && claim.kind != ClaimKind::Void =>
-            {
+            Some(evidence) if claim.kind != ClaimKind::Void => {
                 same_payment(&evidence, expected)?;
-                Some(AttemptEvent::FoundCaptured {
-                    captured: evidence.amount,
-                })
+                self.captured_outside(provider, provider_tx_id, &evidence, claim_id)
+                    .await?
+                    .map(|captured| AttemptEvent::FoundCaptured { captured })
             }
             _ => None,
         };
@@ -650,6 +649,49 @@ impl Checkout {
             )));
         }
         Ok(event)
+    }
+
+    /// What the provider captured of authorization `provider_tx_id` outside
+    /// orderable, for a payment `lookup` found and `same_payment` accepted.
+    /// The capture lookup decides, since a lookup reports the authorized
+    /// amount (Stripe) or only `Authorized` (PayPal) for a capture:
+    /// `Succeeded` with an amount is that exact amount, `Succeeded` without
+    /// one cannot be settled and is an error, and anything else falls back
+    /// to a lookup that reports the payment `Paid`.
+    async fn captured_outside(
+        &self,
+        provider: &str,
+        provider_tx_id: &str,
+        evidence: &VerifiedEvidence,
+        idempotency_key: &str,
+    ) -> laravel::Result<Option<Money>> {
+        let lookup = OperationLookup {
+            kind: OperationKind::Capture,
+            provider_tx_id: provider_tx_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            provider_op_ref: None,
+            currency: evidence.amount.currency(),
+        };
+        let found = self
+            .provider(provider)?
+            .lookup_operation(&lookup)
+            .await
+            .map_err(provider_failed)?;
+        match found {
+            Some(OperationResult {
+                outcome: OperationOutcome::Succeeded,
+                amount: Some(captured),
+                ..
+            }) => Ok(Some(captured)),
+            Some(OperationResult {
+                outcome: OperationOutcome::Succeeded,
+                ..
+            }) => Err(laravel::Error::msg(format!(
+                "the provider reports authorization {provider_tx_id} captured \
+                 without an amount; check the amount and settle it by hand"
+            ))),
+            _ => Ok((evidence.outcome == ProviderOutcome::Paid).then_some(evidence.amount)),
+        }
     }
 
     async fn after_reconcile(&self, session_id: &str, recorded: laravel::Result<usize>) {
@@ -731,8 +773,10 @@ impl Checkout {
     }
 
     /// Ends an authorization nobody captured or voided in time. A lookup
-    /// first: when the provider reports the payment captured, an `Expiry`
-    /// claim and `FoundCaptured` pay the session in one transaction, and the
+    /// first: when the provider reports the payment captured (see
+    /// `captured_outside`, which also catches a capture made outside
+    /// orderable), an `Expiry` claim and `FoundCaptured` with the captured
+    /// amount pay the session in one transaction, and the
     /// claim names no operation, since nothing is sent. Otherwise an
     /// `Expiry` claim and a claimed `void` go through the outbox like
     /// [`Checkout::void`]: `VoidSucceeded` cancels the attempt and the
@@ -748,18 +792,37 @@ impl Checkout {
             .ok_or(CheckoutError::SessionNotFound)?;
         let Some(AttemptState::Authorized {
             expected,
+            provider_tx_id,
             claim: None,
-            ..
         }) = state.attempts.last()
         else {
             return store::touch_session(session_id).await;
         };
         let number = attempt_number(state.attempts.len())?;
         let (_, found) = self.look_up(session_id, number, None).await?;
-        let captured = found
+        let found = found
             .map(|(evidence, _)| evidence)
-            .filter(|evidence| evidence.outcome == ProviderOutcome::Paid);
-        let Some(evidence) = captured else {
+            .filter(|evidence| evidence.outcome != ProviderOutcome::Cancelled);
+        let captured = match found {
+            Some(evidence) => {
+                same_payment(&evidence, expected)?;
+                let provider = db::transaction(async |tx| {
+                    store::payment_operation(tx, session_id, number).await
+                })
+                .await?
+                .ok_or_else(|| laravel::Error::msg("the attempt has no provider payment"))?
+                .provider;
+                self.captured_outside(
+                    &provider,
+                    provider_tx_id,
+                    &evidence,
+                    &store::new_operation_id(),
+                )
+                .await?
+            }
+            None => None,
+        };
+        let Some(captured) = captured else {
             let claimed = self
                 .transact(async |tx| {
                     let state = store::lock_session(tx, session_id).await?.state;
@@ -818,14 +881,11 @@ impl Checkout {
             }
             return Ok(());
         };
-        same_payment(&evidence, expected)?;
         let claim = AttemptEvent::AcquireClaim {
             operation_id: store::new_operation_id(),
             kind: ClaimKind::Expiry,
         };
-        let found = AttemptEvent::FoundCaptured {
-            captured: evidence.amount,
-        };
+        let found = AttemptEvent::FoundCaptured { captured };
         let recorded = self
             .transact(async |tx| {
                 let state = store::lock_session(tx, session_id).await?.state;

@@ -10,7 +10,8 @@ use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use orderable::lifecycle::{
-    AttemptEffect, AttemptMode, AttemptState, CancellationState, ProviderOutcome, VerifiedEvidence,
+    AttemptEffect, AttemptMode, AttemptState, CancellationState, OperationKind, ProviderOutcome,
+    VerifiedEvidence,
 };
 use orderable::session::{SessionEffect, SessionStage, SessionState};
 use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
@@ -72,6 +73,10 @@ pub struct FakeState {
     pub void_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
     /// What an operation lookup finds.
     pub operation_lookup: Mutex<Option<OperationOutcome>>,
+    /// What a capture lookup finds; without it, `operation_lookup` answers.
+    pub capture_lookup: Mutex<Option<OperationResult>>,
+    /// The amount of every refund sent.
+    pub refunded: Mutex<Vec<Money>>,
     /// Errors for the next confirms; empty means `confirm_outcome` or `InvalidRequest`.
     pub confirm_errors: Mutex<VecDeque<ProviderError>>,
     /// Outcome returned by `confirm` when `confirm_errors` is empty.
@@ -179,9 +184,10 @@ impl Provider for Fake {
 
     fn refund<'a>(
         &'a self,
-        _: &'a RefundRequest,
+        request: &'a RefundRequest,
     ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
         self.0.refunds.fetch_add(1, Ordering::SeqCst);
+        self.0.refunded.lock().unwrap().push(request.amount);
         let answer = self
             .0
             .refund_answers
@@ -242,8 +248,12 @@ impl Provider for Fake {
 
     fn lookup_operation<'a>(
         &'a self,
-        _: &'a OperationLookup,
+        request: &'a OperationLookup,
     ) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>> {
+        let captured = self.0.capture_lookup.lock().unwrap().clone();
+        if request.kind == OperationKind::Capture && captured.is_some() {
+            return Box::pin(async move { Ok(captured) });
+        }
         let found = *self.0.operation_lookup.lock().unwrap();
         Box::pin(async move { Ok(found.map(operation)) })
     }
@@ -1217,6 +1227,60 @@ pub async fn a_cancellation_void_that_finds_a_capture_refunds_it(app: Applicatio
     let hooks = app.resolve::<Recorder>().await;
     assert_eq!(hooks.count(unwound), 1);
     assert_eq!(hooks.count(released), 1);
+}
+
+/// An authorization someone captured in part outside orderable: the lookup
+/// still says `Authorized`, the capture lookup says what was captured.
+fn partly_captured(fake: &FakeState) -> Money {
+    let captured = Money::new(4_000, Currency::new("EUR", 2).unwrap());
+    *fake.capture_lookup.lock().unwrap() = Some(OperationResult {
+        outcome: OperationOutcome::Succeeded,
+        provider_op_ref: Some("cap_1".into()),
+        amount: Some(captured),
+    });
+    captured
+}
+
+pub async fn an_old_authorization_captured_in_part_is_paid_once(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let captured = partly_captured(&fake);
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    let paid = session(&checkout, "checkout-17").await;
+    assert!(matches!(paid.stage, SessionStage::Paid { .. }));
+    assert!(matches!(
+        paid.attempts[0],
+        AttemptState::Paid { captured: amount, .. } if amount == captured
+    ));
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 0);
+    app.assert_database_count("orderable_operations", 1).await;
+}
+
+pub async fn a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(
+    app: Application,
+) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    let captured = partly_captured(&fake);
+
+    checkout.cancel("checkout-17").await.unwrap();
+
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Cancelled
+    );
+    assert_eq!(*fake.refunded.lock().unwrap(), vec![captured]);
 }
 
 pub async fn an_old_authorization_the_provider_released_expires(app: Application) {

@@ -254,3 +254,23 @@ async fn authorization_expiry_does_not_void_a_newer_attempt(app: Application) {
 async fn failing_authorization_expiries_do_not_starve_later_ones(app: Application) {
     common::failing_authorization_expiries_do_not_starve_later_ones(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_old_authorization_captured_in_part_is_paid_once(app: Application) {
+    common::an_old_authorization_captured_in_part_is_paid_once(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(
+    app: Application,
+) {
+    common::a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(app).await;
+}

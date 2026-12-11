@@ -165,3 +165,15 @@ async fn a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(app: App
     })
     .await;
 }
+
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_captured_in_part_is_paid_once(app: Application) {
+    common::an_old_authorization_captured_in_part_is_paid_once(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(
+    app: Application,
+) {
+    common::a_cancellation_void_that_finds_a_partial_capture_refunds_what_was_captured(app).await;
+}
