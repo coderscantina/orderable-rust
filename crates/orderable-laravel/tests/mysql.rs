@@ -144,3 +144,12 @@ async fn the_return_route_is_rate_limited(app: Application) {
 async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: Application) {
     common::capture_refuses_invalid_or_excess_amounts_without_claiming(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app: Application) {
+    common::retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app).await;
+}

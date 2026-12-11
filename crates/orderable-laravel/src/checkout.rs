@@ -480,14 +480,17 @@ impl Checkout {
                 let SessionStage::Paid { cancellations } = &state.stage else {
                     return Err(refused(TransitionError::InvalidTransition));
                 };
-                let rest = cancellations
+                let (rest, settled) = cancellations
                     .get(cancellation_id)
                     .and_then(|cancellation| match &cancellation.state {
                         CancellationState::Applied {
-                            obligations_total, ..
+                            obligations_total,
+                            settled_obligations,
                         } => obligations_total
                             .checked_sub(cancellation.state.obligations_settled()?)
-                            .ok(),
+                            .ok()
+                            .filter(|rest| rest.minor() > 0)
+                            .map(|rest| (rest, settled_obligations)),
                         _ => None,
                     })
                     .ok_or_else(|| refused(TransitionError::InvalidTransition))?;
@@ -497,7 +500,7 @@ impl Checkout {
                 for refund in &refunds {
                     match refund.state()? {
                         OperationState::Failed => failed = true,
-                        OperationState::Succeeded => {}
+                        OperationState::Succeeded if settled.contains_key(&refund.id) => {}
                         _ => return Err(refused(TransitionError::InvalidTransition)),
                     }
                 }

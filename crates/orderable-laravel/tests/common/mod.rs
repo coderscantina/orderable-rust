@@ -800,3 +800,48 @@ pub async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: App
         AttemptState::Authorized { claim: None, .. }
     ));
 }
+
+pub async fn retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ProviderError::Ambiguous));
+
+    let lines = BTreeMap::from([("tour".to_owned(), 1)]);
+    checkout
+        .cancel_lines("checkout-17", "cancel-1", lines)
+        .await
+        .unwrap();
+    checkout
+        .retry_refund("checkout-17", "cancel-1")
+        .await
+        .unwrap();
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+
+    // Simulate a refund that succeeded at the provider while the session
+    // update failed to record it in settled_obligations.
+    laravel::db::query!(
+        "UPDATE orderable_operations SET state = 'succeeded' WHERE kind = 'refund' AND state = 'unknown'"
+    )
+    .update()
+    .await
+    .unwrap();
+
+    let error = checkout
+        .retry_refund("checkout-17", "cancel-1")
+        .await
+        .expect_err("an uncounted succeeded refund must block a retry");
+    assert_eq!(error.status(), 409);
+    assert_eq!(
+        error.downcast_ref::<orderable::lifecycle::TransitionError>(),
+        Some(&orderable::lifecycle::TransitionError::InvalidTransition)
+    );
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+}
