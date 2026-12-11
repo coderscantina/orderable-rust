@@ -56,6 +56,11 @@ pub enum CheckoutError {
     /// No operation has this id. `404`.
     #[status(404)]
     OperationNotFound,
+    /// The session's open attempt can't be cancelled now: money may be
+    /// moving (a confirm in flight, an unknown outcome, an authorization)
+    /// or it is paid, or it is an invoice. `409`.
+    #[status(409)]
+    AttemptNotCancellable,
 }
 
 impl fmt::Display for CheckoutError {
@@ -65,6 +70,7 @@ impl fmt::Display for CheckoutError {
             Self::VersionConflict => "checkout session changed concurrently",
             Self::UnknownProvider => "no registered payment provider",
             Self::OperationNotFound => "payment operation not found",
+            Self::AttemptNotCancellable => "the open payment attempt can't be cancelled now",
         })
     }
 }
@@ -447,6 +453,40 @@ impl Checkout {
     /// ```
     pub async fn cancel(&self, session_id: &str) -> laravel::Result<SessionState> {
         self.apply(session_id, SessionEvent::Cancel).await
+    }
+
+    /// Cancels the session's open payment attempt and keeps the session and
+    /// its holds, so the customer can pay another way at once, for example
+    /// with another provider. Ends the provider payment the way expiry ends
+    /// an abandoned attempt: `cancel_start`, then a lookup. A late return or
+    /// webhook for the cancelled attempt never confirms it, and a payment
+    /// found anyway is refunded as a late payment.
+    ///
+    /// Answers the `Quoted` session, also when no attempt was open. Refuses
+    /// with [`CheckoutError::AttemptNotCancellable`] while money may be
+    /// moving (a confirm in flight, an `Unknown` or `Authorized` attempt),
+    /// once paid, and for an invoice; with `InvalidTransition` on an
+    /// expired or cancelled session.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout, request: orderable_laravel::PaymentRequest) -> laravel::Result<()> {
+    /// checkout.cancel_attempt("checkout-17").await?;
+    /// checkout.start_payment("checkout-17", request).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn cancel_attempt(&self, session_id: &str) -> laravel::Result<SessionState> {
+        let ended = self.end_abandoned(session_id).await?;
+        let state = self
+            .session(session_id)
+            .await?
+            .ok_or(CheckoutError::SessionNotFound)?;
+        match state.stage {
+            SessionStage::Quoted { .. } if ended => Ok(state),
+            SessionStage::Expired | SessionStage::Cancelled => {
+                Err(refused(TransitionError::InvalidTransition))
+            }
+            _ => Err(CheckoutError::AttemptNotCancellable.into()),
+        }
     }
 
     /// Cancels line quantities of a paid order. The refund runs against the
@@ -1055,7 +1095,8 @@ impl Checkout {
     /// Looks attempt `number` up with its provider and applies the evidence.
     /// `provider_ref` overrides the stored provider payment, for a webhook
     /// that names it. With `confirm`, an attempt still waiting for approval
-    /// gets `ConfirmApproval`, because the customer came back.
+    /// gets `ConfirmApproval`, because the customer came back or the
+    /// provider's webhook says so.
     pub(crate) async fn refresh_attempt(
         &self,
         session_id: &str,
@@ -1153,7 +1194,10 @@ impl Checkout {
     }
 
     /// Finds the attempt a webhook's provider payment belongs to and
-    /// refreshes it. A payment no attempt knows is ignored.
+    /// refreshes it. A payment no attempt knows is ignored. Like the return
+    /// route, it confirms an attempt still waiting for approval, so a payer
+    /// who approves at PayPal but never comes back still pays; whichever of
+    /// the two arrives first confirms, once.
     pub(crate) async fn refresh_payment(
         &self,
         provider: &str,
@@ -1173,7 +1217,7 @@ impl Checkout {
         })
         .await?;
         if let Some((session_id, number)) = target {
-            self.refresh_attempt(&session_id, number, Some(provider_ref), false)
+            self.refresh_attempt(&session_id, number, Some(provider_ref), true)
                 .await?;
         }
         Ok(())

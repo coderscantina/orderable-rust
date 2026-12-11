@@ -1001,7 +1001,7 @@ impl Checkout {
     /// `Unknown`, `Authorized` or have a confirm in flight are left alone.
     ///
     /// Returns `true` when the session is no longer `Paying`.
-    async fn end_abandoned(&self, session_id: &str) -> laravel::Result<bool> {
+    pub(crate) async fn end_abandoned(&self, session_id: &str) -> laravel::Result<bool> {
         let (number, cancel) = match self
             .transact(async |tx| self.queue_cancel(tx, session_id).await)
             .await?

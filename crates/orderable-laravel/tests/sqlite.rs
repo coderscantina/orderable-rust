@@ -212,3 +212,13 @@ async fn a_payment_form_token_pays_the_next_attempt(app: Application) {
 async fn a_payment_form_needs_a_quoted_session(app: Application) {
     common::a_payment_form_needs_a_quoted_session(app).await;
 }
+
+#[laravel::test(app = sqlite)]
+async fn a_webhook_confirms_an_approval_the_payer_never_returned_from(app: Application) {
+    common::a_webhook_confirms_an_approval_the_payer_never_returned_from(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_open_attempt_is_cancelled_so_the_cart_can_pay_another_way(app: Application) {
+    common::an_open_attempt_is_cancelled_so_the_cart_can_pay_another_way(app).await;
+}

@@ -16,8 +16,8 @@ use orderable::lifecycle::{
 use orderable::session::{SessionEffect, SessionEvent, SessionStage, SessionState};
 use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
 use orderable_laravel::{
-    AppEffect, Checkout, CheckoutHooks, ExpireSessions, OrderableServiceProvider, Payment,
-    PaymentRequest, PaymentStart, Providers, Reconcile, RunEffects,
+    AppEffect, Checkout, CheckoutError, CheckoutHooks, ExpireSessions, OrderableServiceProvider,
+    Payment, PaymentRequest, PaymentStart, Providers, Reconcile, RunEffects,
 };
 use orderable_provider::{
     BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
@@ -1690,4 +1690,83 @@ pub async fn a_payment_form_needs_a_quoted_session(app: Application) {
     assert_eq!(fake.forms.load(Ordering::SeqCst), 0);
     app.assert_database_count("orderable_payment_forms", 0)
         .await;
+}
+
+pub async fn a_webhook_confirms_an_approval_the_payer_never_returned_from(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+    // The payer approved at the provider and closed the tab.
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    *fake.confirm_outcome.lock().unwrap() = Some(ProviderOutcome::Paid);
+
+    webhook(&app, &provider_ref).await.assert_ok();
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paid { .. }
+    ));
+
+    // A late return and a second webhook confirm nothing again.
+    app.get("/orderable/return/fake?session=checkout-17")
+        .await
+        .assert_redirect_to("/checkout/checkout-17");
+    webhook(&app, &provider_ref).await.assert_ok();
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
+    assert_eq!(hooks.count(finalized), 1);
+}
+
+pub async fn an_open_attempt_is_cancelled_so_the_cart_can_pay_another_way(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    let first = start(&checkout, "checkout-17").await;
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+
+    let state = checkout.cancel_attempt("checkout-17").await.unwrap();
+    assert_eq!(state.stage, SessionStage::Quoted { offered: None });
+    assert!(matches!(state.attempts[0], AttemptState::Cancelled { .. }));
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    let released = |effect: &SessionEffect| matches!(effect, SessionEffect::ReleaseHolds { .. });
+    assert_eq!(hooks.count(released), 0);
+    // With nothing open it answers the session as it is.
+    checkout.cancel_attempt("checkout-17").await.unwrap();
+
+    let request = PaymentRequest {
+        mode: AttemptMode::Immediate,
+        provider: Some("fake".into()),
+        account: "acct_1".into(),
+        quote: priced(),
+        description: None,
+    };
+    let PaymentStart::Started(_) = checkout
+        .start_payment("checkout-17", request)
+        .await
+        .unwrap()
+    else {
+        panic!("the quote did not change");
+    };
+    // The fake reports every payment cancelled after a cancel.
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    // The cancelled attempt's approval comes in late: it is never confirmed.
+    *fake.confirm_outcome.lock().unwrap() = Some(ProviderOutcome::Paid);
+    webhook(&app, &first).await.assert_ok();
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 0);
+
+    // A confirm in flight on the new attempt refuses the cancel.
+    checkout.refresh("checkout-17").await.unwrap();
+    fake.confirm_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::Ambiguous);
+    app.get("/orderable/return/fake?session=checkout-17")
+        .await
+        .assert_redirect_to("/checkout/checkout-17");
+    let refused = checkout.cancel_attempt("checkout-17").await;
+    assert_eq!(
+        refused
+            .expect_err("money may be moving")
+            .downcast_ref::<CheckoutError>(),
+        Some(&CheckoutError::AttemptNotCancellable)
+    );
 }
