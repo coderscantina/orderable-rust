@@ -488,6 +488,30 @@ async fn refund_on_a_credited_payment_sends_no_credit() {
 }
 
 #[tokio::test]
+async fn a_pending_refund_without_a_state_id_is_ambiguous() {
+    let pending_without_state_id = fixture("manual_credit_ok.xml")
+        .replace("<tStatus>CREDITED</tStatus>", "<tStatus>BILLED</tStatus>")
+        .replace("<stateID>7654322</stateID>", "");
+    let fake = Fake::default()
+        .reply(ok(status_fixture("BILLED")))
+        .reply(ok(pending_without_state_id));
+    assert_eq!(
+        adapter(&fake).refund(&refund_request()).await,
+        Err(ProviderError::Ambiguous)
+    );
+
+    // With a stateID, `lookup_operation` can tie a later `CREDITED` to it.
+    let pending_with_state_id = fixture("manual_credit_ok.xml")
+        .replace("<tStatus>CREDITED</tStatus>", "<tStatus>BILLED</tStatus>");
+    let fake = Fake::default()
+        .reply(ok(status_fixture("BILLED")))
+        .reply(ok(pending_with_state_id));
+    let result = adapter(&fake).refund(&refund_request()).await.unwrap();
+    assert_eq!(result.outcome, OperationOutcome::Pending);
+    assert_eq!(result.provider_op_ref.as_deref(), Some("7654322"));
+}
+
+#[tokio::test]
 async fn manual_operation_answers_map_to_outcomes_and_errors() {
     let capture = CaptureRequest {
         provider_tx_id: "1234567".into(),
