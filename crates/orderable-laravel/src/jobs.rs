@@ -38,9 +38,11 @@ impl RunEffects {
     }
 }
 
-/// Settles what is still open: operations stuck in `Sending`, refunds and
-/// voids in `Pending` or `Unknown`, sessions still paying, and outbox rows
-/// nobody ran. The service provider schedules it every minute.
+/// Settles what is still open: operations stuck in `Sending`, captures,
+/// refunds and voids in `Pending` or `Unknown`, sessions still paying, and
+/// outbox rows nobody ran. `Unknown` operations the provider can't settle are
+/// reported for `Checkout::resolve_operation`. The service provider schedules
+/// it every minute.
 ///
 /// A pass takes at most 100 rows per step, oldest first, and stops after 10
 /// minutes. A pass that finds another one running skips, which needs a cache

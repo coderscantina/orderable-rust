@@ -327,8 +327,10 @@ impl Checkout {
 
     /// Settles an operation stuck in `Unknown` by an audited operator
     /// decision, after checking with the provider by hand. Reconciliation
-    /// reports every `Unknown` operation the provider has no record of once
-    /// it is older than `ORDERABLE_SENDING_TIMEOUT`; this is how they end.
+    /// reports every `Unknown` operation the provider can't settle (a
+    /// capture, refund or void it has no record of, a confirm or
+    /// cancel-attempt no lookup settled) once it is older than
+    /// `ORDERABLE_SENDING_TIMEOUT`; this is how they end.
     ///
     /// The operation becomes `Succeeded` or `Failed` through the core's
     /// `OperatorResolved`, and its session gets the same follow-up a provider
@@ -439,6 +441,18 @@ impl Checkout {
             }
         }
 
+        let unsettled = db::query!(
+            "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+             FROM orderable_operations
+             WHERE state = 'unknown' AND kind IN ('confirm', 'cancel_attempt') AND updated_at < {cutoff}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<OperationRow>()
+        .await?;
+        for row in unsettled {
+            laravel::report(unresolved(&row, "no lookup has settled it"));
+        }
+
         let quiet = laravel::now().checked_sub(1.minute())?;
         let waiting = db::query!(
             "SELECT session_id FROM orderable_effects
@@ -522,11 +536,7 @@ impl Checkout {
             if state != OperationState::Unknown {
                 store::touch_operation(&row.id).await?;
             } else if store::unchanged_since(&row.id, cutoff).await? {
-                laravel::report(laravel::Error::msg(format!(
-                    "operation {} ({} on {}) is unknown and the provider has no record of it; \
-                     check with the provider and settle it with Checkout::resolve_operation",
-                    row.id, row.kind, row.provider
-                )));
+                laravel::report(unresolved(row, "the provider has no record of it"));
             }
             return Ok(0);
         };
@@ -719,6 +729,15 @@ enum CancelQueue {
     LeftPaying,
     Skip,
     Queued(u32, Box<OperationRow>),
+}
+
+/// The report for an `Unknown` operation only an operator can settle.
+fn unresolved(row: &OperationRow, why: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "operation {} ({} on {}) is unknown and {why}; \
+         check with the provider and settle it with Checkout::resolve_operation",
+        row.id, row.kind, row.provider
+    ))
 }
 
 /// What an abandoned attempt's lookup after a cancel means: final evidence

@@ -245,7 +245,8 @@ Both are scheduled every minute by the service provider and have a 10 minute job
 2. `capture`, `refund` and `void` operations in `Pending` or `Unknown`: `lookup_operation`. A `Succeeded` or `Failed` answer applies `ReconcileSucceeded` or `ReconcileFailed` with the same follow-up as a send. `Ok(None)` and `Pending` change nothing. An `Unknown` operation the provider has no record of is never sent again: once it has been `Unknown` for `sending_timeout`, every pass reports it with its id, kind and provider, and an operator settles it with `Checkout::resolve_operation`.
 3. `payment` and `authorization` operations in `Unknown`: call `start` again with the same request and the operation id as idempotency key, without a new `Dispatch`. Starting never moves money and providers replay a create with the same key (see the [provider contract](providers.md#adapter-rules)), so the answer settles the operation: `ReconcileSucceeded` with the `provider_ref`, redirect and any evidence, or `ReconcileFailed` and `VerifiedCancel` for a refusal. `Ambiguous` and `NotSent` leave it `Unknown` for the next pass. The attempt stays `Pending` throughout, so it never waits in `Unknown` without a provider payment.
 4. Sessions in `paying`: refresh the last attempt through `lookup`, as a webhook does.
-5. Sessions with `pending` outbox rows untouched for a minute: run them.
+5. `confirm` and `cancel_attempt` operations `Unknown` for longer than `sending_timeout`: a lookup settles them only on a final outcome, so one still `Unknown` (the payment still open, or the provider has no record) is reported with its id, kind and provider on every pass, like an unsettled capture, refund or void, for `Checkout::resolve_operation`. Neither is sent again.
+6. Sessions with `pending` outbox rows untouched for a minute: run them.
 Errors are reported per item and do not stop the job.
 
 ### `ExpireSessions` (`orderable.expire_sessions`)

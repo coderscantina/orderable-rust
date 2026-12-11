@@ -140,3 +140,9 @@ Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.m
 - Nothing else changed: `#[db(json)]` decoding, `db::is_unique_violation`, `Driver::Sqlite` and the `FOR UPDATE` branch, `query!` parameter binding, `migrations!`, the cache lock, `Throttle` and the test helpers compiled and passed unchanged.
 - 0.3 still doesn't compile its database layer without a driver, so the `mysql` and `sqlite` features stay.
 - README, the Cargo comment and the contract say 0.3.
+
+### Unsettled confirms and cancels are reported (item 4)
+
+- `Reconcile` gets a step after the paying-session refresh: `confirm` and `cancel_attempt` operations still `Unknown` after `sending_timeout` are reported on every pass with id, kind and provider, with the same message shape as an unsettled capture, refund or void. The refresh before it settles any the lookup can, so only the stuck ones are reported. `updated_at` dates the `Unknown` state, since lookups that change nothing don't touch these rows.
+- Docs on `Reconcile`, `resolve_operation` and the contract's reconcile steps say so.
+- Scenario `unsettled_confirms_and_cancels_are_reported`: an ambiguous confirm and an ambiguous expiry cancel are not reported right away, are reported once each after 11 minutes, and neither is sent again. The test app records reports through `Errors::report_all`; the fake provider takes queued `cancel_start` errors.
