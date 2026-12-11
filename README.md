@@ -154,6 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `lifecycle::transition_operation` keeps an outbound provider call from being sent twice, and `lifecycle::transition_cancellation` tracks the voids and refunds a cancellation owes until they settle.
 
+Invoice settlements, refunds and cancellation obligations carry an id. A replay with the same id and amount changes nothing, and one with another amount is refused, so a redelivered success is never counted twice. Send capture confirmations through `CaptureSucceeded`, not `VerifiedOutcome`. A charge for the wrong amount fails the evidence check and needs a manual refund path outside the machine.
+
 ## Feature flags
 
 | Feature | Default | Effect |

@@ -270,15 +270,17 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
         &paid,
         AttemptEvent::RecordRefund {
             amount: plan.gross(),
+            operation_id: "refund-1".into(),
         },
     )
     .unwrap();
-    assert!(matches!(&paid, AttemptState::Paid { refunded, .. } if *refunded == plan.gross()));
+    assert_eq!(paid.refunded(), Some(plan.gross()));
 
     let (settled, effects) = transition_cancellation(
         &applied,
         CancellationEvent::ObligationSucceeded {
             amount: plan.gross(),
+            operation_id: "refund-1".into(),
         },
     )
     .unwrap();
@@ -304,6 +306,7 @@ fn paid_order_refunds_one_seat_and_settles_the_cancellation() {
             &paid,
             AttemptEvent::RecordRefund {
                 amount: order.total(),
+                operation_id: "refund-2".into(),
             },
         ),
         Err(TransitionError::OverSettlement)

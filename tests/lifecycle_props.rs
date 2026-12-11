@@ -39,41 +39,52 @@ fn eur() -> Currency {
 
 /// Random inputs for one attempt event. A `kind` from 14 up picks one of the
 /// events the current state accepts, so runs reach deep states such as a
-/// claimed authorization. `exact` picks an amount that hits an equality guard
-/// instead of `raw`; `perturb` above 4 breaks one evidence field.
+/// claimed authorization. `fill` 1 picks the amount that hits an equality
+/// guard and 2 half of it, instead of `raw`; `perturb` above 4 breaks one evidence field. `key`
+/// picks the id of a keyed event from a small set (3 is the empty id), and
+/// `replay` reuses the amount already counted under that id, if any.
 #[derive(Debug, Clone)]
 struct Seed {
     kind: u8,
     outcome: usize,
     tx: u8,
     raw: i64,
-    exact: bool,
+    fill: u8,
     perturb: u8,
     claim: usize,
     op: u8,
+    key: u8,
+    replay: bool,
 }
 
 fn seed() -> impl Strategy<Value = Seed> {
     (
-        0u8..28,
-        0..OUTCOMES.len(),
-        0u8..3,
-        -100i64..12_000,
-        any::<bool>(),
-        0u8..9,
-        0..CLAIMS.len(),
-        0u8..2,
+        (0u8..28, 0..OUTCOMES.len(), 0u8..3, -100i64..12_000),
+        (0u8..3, 0u8..9, 0..CLAIMS.len(), 0u8..2),
+        (0u8..4, any::<bool>()),
     )
-        .prop_map(|(kind, outcome, tx, raw, exact, perturb, claim, op)| Seed {
-            kind,
-            outcome,
-            tx,
-            raw,
-            exact,
-            perturb,
-            claim,
-            op,
-        })
+        .prop_map(
+            |((kind, outcome, tx, raw), (fill, perturb, claim, op), (key, replay))| Seed {
+                kind,
+                outcome,
+                tx,
+                raw,
+                fill,
+                perturb,
+                claim,
+                op,
+                key,
+                replay,
+            },
+        )
+}
+
+fn key_id(prefix: &str, key: u8) -> String {
+    if key == 3 {
+        String::new()
+    } else {
+        format!("{prefix}_{key}")
+    }
 }
 
 fn expected_of(state: &AttemptState) -> &ExpectedPayment {
@@ -91,13 +102,30 @@ fn expected_of(state: &AttemptState) -> &ExpectedPayment {
 /// The amount that exactly fills the current state's limit.
 fn exact_amount(state: &AttemptState) -> i64 {
     match state {
-        AttemptState::Pending {
-            expected, settled, ..
-        } => expected.amount.minor() - settled.minor(),
-        AttemptState::Paid {
-            captured, refunded, ..
-        } => captured.minor() - refunded.minor(),
+        AttemptState::Pending { expected, .. } => {
+            expected.amount.minor() - state.settled().map_or(0, |m| m.minor())
+        }
+        AttemptState::Paid { captured, .. } => {
+            captured.minor() - state.refunded().map_or(0, |m| m.minor())
+        }
         other => expected_of(other).amount.minor(),
+    }
+}
+
+/// The id a keyed event carries and the amount already counted under it.
+fn keyed<'a>(
+    state: &'a AttemptState,
+    event: &'a AttemptEvent,
+) -> Option<(&'a str, Option<&'a Money>)> {
+    match (state, event) {
+        (
+            AttemptState::Pending { settlements, .. },
+            AttemptEvent::RecordSettlement { reference, .. },
+        ) => Some((reference, settlements.get(reference))),
+        (AttemptState::Paid { refunds, .. }, AttemptEvent::RecordRefund { operation_id, .. }) => {
+            Some((operation_id, refunds.get(operation_id)))
+        }
+        _ => None,
     }
 }
 
@@ -124,7 +152,24 @@ fn evidence(state: &AttemptState, s: &Seed) -> VerifiedEvidence {
 }
 
 fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
-    let amount = Money::new(if s.exact { exact_amount(state) } else { s.raw }, eur());
+    let minor = match s.fill {
+        1 => exact_amount(state),
+        2 => exact_amount(state) / 2,
+        _ => s.raw,
+    };
+    let mut amount = Money::new(minor, eur());
+    let reference = key_id("bank", s.key);
+    let refund_id = key_id("refund", s.key);
+    let counted = match state {
+        AttemptState::Pending { settlements, .. } => settlements.get(&reference),
+        AttemptState::Paid { refunds, .. } => refunds.get(&refund_id),
+        _ => None,
+    };
+    if s.replay
+        && let Some(counted) = counted
+    {
+        amount = *counted;
+    }
     let operation_id = format!("op_{}", s.op);
     let kind = if s.kind < 14 {
         s.kind
@@ -133,12 +178,10 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
         accepted[usize::from(s.kind - 14) % accepted.len()]
     };
     match kind {
-        0 => AttemptEvent::RecordSettlement {
-            amount,
-            reference: "bank".into(),
-        },
+        0 => AttemptEvent::RecordSettlement { amount, reference },
         1 => AttemptEvent::CancelInvoice {
             new_amount_due: Money::new(s.raw.min(9_000), eur()),
+            refund_id,
         },
         2 => AttemptEvent::VerifiedOutcome(evidence(state, s)),
         3 => AttemptEvent::VerifiedOutcomeWithoutResources(evidence(state, s)),
@@ -156,9 +199,12 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
             captured: amount,
         },
         9 => AttemptEvent::VoidSucceeded { operation_id },
-        10 => AttemptEvent::ExpiryFoundCaptured { captured: amount },
+        10 => AttemptEvent::FoundCaptured { captured: amount },
         11 => AttemptEvent::ClaimedOperationFailed { operation_id },
-        12 => AttemptEvent::RecordRefund { amount },
+        12 => AttemptEvent::RecordRefund {
+            amount,
+            operation_id: refund_id,
+        },
         _ => AttemptEvent::VerifiedLatePayment(evidence(state, s)),
     }
 }
@@ -239,7 +285,9 @@ proptest! {
             let state = AttemptState::Authorized { expected, provider_tx_id: "tx_0".into(), claim };
             (state, false)
         };
-        let mut compensations: HashMap<(String, bool), AttemptEffect> = HashMap::new();
+        // Keyed by tx, kind and whether a found capture emitted it: that
+        // refund carries the captured amount, which may be below expected.
+        let mut compensations: HashMap<(String, bool, bool), AttemptEffect> = HashMap::new();
 
         for s in &seeds {
             let event = event(&state, s);
@@ -281,6 +329,30 @@ proptest! {
                 prop_assert_eq!(cancellation_claim(next), Some(claim));
             }
 
+            // 8. A counted id never counts twice; a confirm starts once.
+            if let Some((id, counted)) = keyed(&state, &event) {
+                if id.is_empty() {
+                    prop_assert_eq!(&result, &Err(TransitionError::InvalidTransition));
+                }
+                if let Some(counted) = counted {
+                    let amount = match &event {
+                        AttemptEvent::RecordSettlement { amount, .. }
+                        | AttemptEvent::RecordRefund { amount, .. } => amount,
+                        _ => unreachable!(),
+                    };
+                    if amount == counted {
+                        prop_assert_eq!(&result, &Ok((state.clone(), vec![])));
+                    } else {
+                        prop_assert_eq!(&result, &Err(TransitionError::InvalidTransition));
+                    }
+                }
+            }
+            if matches!(event, AttemptEvent::ConfirmApproval { .. })
+                && !matches!(state, AttemptState::RequiresAction { .. })
+            {
+                prop_assert!(result.is_err());
+            }
+
             let Ok((next, effects)) = result else { continue };
 
             // 2. An ambiguous send always lands in Unknown.
@@ -289,13 +361,19 @@ proptest! {
                 prop_assert!(unknown, "ambiguous send left Unknown");
             }
 
-            // 5. Refunds never exceed the captured amount.
-            if let AttemptState::Paid { captured, refunded, .. } = &next {
-                prop_assert!(!refunded.is_negative());
-                prop_assert!(refunded.minor() <= captured.minor());
+            // 5. Refunds never exceed the captured amount, and invoice
+            // settlements stay below what is due while pending.
+            if let AttemptState::Paid { captured, .. } = &next {
+                let refunded = next.refunded();
+                prop_assert!(refunded.is_some_and(|r| r.minor() <= captured.minor()));
+            }
+            if let AttemptState::Pending { expected, .. } = &next {
+                let settled = next.settled();
+                prop_assert!(settled.is_some_and(|s| s.minor() < expected.amount.minor()));
             }
 
             // 7. Finalize at most once; compensation is identical per tx and kind.
+            let found = matches!(event, AttemptEvent::FoundCaptured { .. });
             for effect in &effects {
                 match effect {
                     AttemptEffect::FinalizeOrder => {
@@ -306,7 +384,7 @@ proptest! {
                     | AttemptEffect::StartCompensationVoid { provider_tx_id } => {
                         let refund = matches!(effect, AttemptEffect::StartCompensationRefund { .. });
                         let first = compensations
-                            .entry((provider_tx_id.clone(), refund))
+                            .entry((provider_tx_id.clone(), refund, found))
                             .or_insert_with(|| effect.clone());
                         prop_assert_eq!(&*first, effect);
                     }
@@ -356,26 +434,55 @@ proptest! {
     #[test]
     fn cancellation_never_over_settles(
         total in -100i64..10_000,
-        events in prop::collection::vec((any::<bool>(), any::<bool>(), -100i64..12_000), 0..30),
+        events in prop::collection::vec(
+            (any::<bool>(), 0u8..3, -100i64..12_000, 0u8..4),
+            0..30,
+        ),
     ) {
         let mut state = CancellationState::Recorded { obligations_total: Money::new(total, eur()) };
         let mut settled_marks = 0;
-        for (apply, exact, raw) in events {
+        // `amount_from`: 0 uses `raw`, 1 fills the remaining total exactly and
+        // 2 replays the amount already counted under the id, if any.
+        for (apply, amount_from, raw, key) in events {
+            let operation_id = key_id("op", key);
+            let counted = match &state {
+                CancellationState::Applied { settled_obligations, .. } => {
+                    settled_obligations.get(&operation_id).copied()
+                }
+                _ => None,
+            };
             let event = if apply {
                 CancellationEvent::Apply
             } else {
-                let minor = match (&state, exact) {
-                    (CancellationState::Applied { obligations_total, obligations_settled }, true) => {
-                        obligations_total.minor() - obligations_settled.minor()
-                    }
-                    _ => raw,
+                let amount = match (&state, amount_from, counted) {
+                    (CancellationState::Applied { obligations_total, .. }, 1, _) => Money::new(
+                        obligations_total.minor()
+                            - state.obligations_settled().map_or(0, |m| m.minor()),
+                        eur(),
+                    ),
+                    (_, 2, Some(counted)) => counted,
+                    _ => Money::new(raw, eur()),
                 };
-                CancellationEvent::ObligationSucceeded { amount: Money::new(minor, eur()) }
+                CancellationEvent::ObligationSucceeded { amount, operation_id: operation_id.clone() }
             };
-            let Ok((next, effects)) = transition_cancellation(&state, event) else { continue };
-            if let CancellationState::Applied { obligations_total, obligations_settled } = &next {
-                prop_assert!(!obligations_settled.is_negative());
-                prop_assert!(obligations_settled.minor() < obligations_total.minor());
+            let result = transition_cancellation(&state, event.clone());
+
+            // 8. A counted operation id never counts twice.
+            if let (CancellationEvent::ObligationSucceeded { amount, .. }, Some(counted)) = (&event, counted) {
+                if *amount == counted {
+                    prop_assert_eq!(&result, &Ok((state.clone(), vec![])));
+                } else {
+                    prop_assert_eq!(&result, &Err(TransitionError::InvalidTransition));
+                }
+            }
+            if operation_id.is_empty() && !apply {
+                prop_assert_eq!(&result, &Err(TransitionError::InvalidTransition));
+            }
+
+            let Ok((next, effects)) = result else { continue };
+            if let CancellationState::Applied { obligations_total, .. } = &next {
+                let settled = next.obligations_settled();
+                prop_assert!(settled.is_some_and(|s| s.minor() < obligations_total.minor()));
             }
             settled_marks += effects
                 .iter()

@@ -39,9 +39,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::Money;
+use crate::{Currency, Money};
 
 mod attempt;
 mod cancellation;
@@ -130,6 +131,11 @@ pub struct ExpectedPayment {
 /// Provider evidence the consumer built only after authenticating and
 /// verifying a provider response or webhook.
 ///
+/// Evidence must match the attempt's [`ExpectedPayment`] exactly. A charge
+/// for another amount fails with [`TransitionError::EvidenceMismatch`] and
+/// stays outside the machine: no event records or compensates it, so the
+/// consumer needs its own manual refund path for it.
+///
 /// ```
 /// use orderable::lifecycle::{ProviderOutcome, VerifiedEvidence};
 /// use orderable::{Currency, Money};
@@ -194,6 +200,49 @@ pub enum ProviderOutcome {
     Failed,
     /// The payment was cancelled.
     Cancelled,
+}
+
+/// Amounts counted once per idempotency key, such as settlements by
+/// reference or refunds by operation id.
+pub(crate) type Keyed = BTreeMap<String, Money>;
+
+/// Sums `entries` in `i128`. Every entry must be positive and in `currency`,
+/// so a corrupt stored map fails instead of producing a wrong total.
+pub(crate) fn sum(entries: &Keyed, currency: Currency) -> Result<Money, TransitionError> {
+    let mut total = 0i128;
+    for amount in entries.values() {
+        if amount.currency() != currency || amount.minor() <= 0 {
+            return Err(TransitionError::InvalidTransition);
+        }
+        total += i128::from(amount.minor());
+    }
+    let total = i64::try_from(total).map_err(|_| TransitionError::OverSettlement)?;
+    Ok(Money::new(total, currency))
+}
+
+/// Counts `amount` under `id` on top of `entries`, keeping the sum within
+/// `limit`. Returns the new map and sum, or `None` for an exact replay of a
+/// counted id. An empty id or a replay with another amount is refused.
+pub(crate) fn record(
+    entries: &Keyed,
+    id: String,
+    amount: Money,
+    limit: Money,
+) -> Result<Option<(Keyed, Money)>, TransitionError> {
+    if id.is_empty() {
+        return Err(TransitionError::InvalidTransition);
+    }
+    let current = sum(entries, limit.currency())?;
+    match entries.get(&id) {
+        Some(counted) if *counted == amount => Ok(None),
+        Some(_) => Err(TransitionError::InvalidTransition),
+        None => {
+            let total = add_within(current, amount, limit)?;
+            let mut entries = entries.clone();
+            entries.insert(id, amount);
+            Ok(Some((entries, total)))
+        }
+    }
 }
 
 /// Adds a positive `amount` to a non-negative `current` as long as all three

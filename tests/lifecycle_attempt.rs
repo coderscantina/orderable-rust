@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use orderable::lifecycle::{
     AttemptClaim, AttemptEffect as Fx, AttemptEvent as E, AttemptMode, AttemptState as S,
     ClaimKind, ExpectedPayment, ProviderOutcome, TransitionError, VerifiedEvidence,
@@ -33,19 +35,47 @@ fn evidence(outcome: ProviderOutcome, tx: &str) -> VerifiedEvidence {
     }
 }
 
+fn keyed(entries: &[(&str, i64)]) -> BTreeMap<String, Money> {
+    entries
+        .iter()
+        .map(|&(id, minor)| (id.to_owned(), m(minor)))
+        .collect()
+}
+
 fn pending(mode: AttemptMode) -> S {
     S::Pending {
         mode,
         expected: expected(10_000),
-        settled: m(0),
+        settlements: keyed(&[]),
     }
 }
 
-fn invoice(settled: i64) -> S {
+fn invoice(settlements: &[(&str, i64)]) -> S {
     S::Pending {
         mode: AttemptMode::Invoice,
         expected: expected(10_000),
-        settled: m(settled),
+        settlements: keyed(settlements),
+    }
+}
+
+fn settle(minor: i64, reference: &str) -> E {
+    E::RecordSettlement {
+        amount: m(minor),
+        reference: reference.into(),
+    }
+}
+
+fn refund(minor: i64, operation_id: &str) -> E {
+    E::RecordRefund {
+        amount: m(minor),
+        operation_id: operation_id.into(),
+    }
+}
+
+fn cancel_invoice(due: i64) -> E {
+    E::CancelInvoice {
+        new_amount_due: m(due),
+        refund_id: "manual-1".into(),
     }
 }
 
@@ -60,12 +90,12 @@ fn authorized(claim: Option<(&str, ClaimKind)>) -> S {
     }
 }
 
-fn paid(mode: AttemptMode, captured: i64, refunded: i64, tx: Option<&str>) -> S {
+fn paid(mode: AttemptMode, captured: i64, refunds: &[(&str, i64)], tx: Option<&str>) -> S {
     S::Paid {
         mode,
         expected: expected(10_000),
         captured: m(captured),
-        refunded: m(refunded),
+        refunds: keyed(refunds),
         provider_tx_id: tx.map(Into::into),
     }
 }
@@ -98,7 +128,7 @@ fn start_free_is_paid_and_finalizes() {
             mode: AttemptMode::Free,
             expected: expected(0),
             captured: m(0),
-            refunded: m(0),
+            refunds: keyed(&[]),
             provider_tx_id: None,
         }
     );
@@ -108,7 +138,7 @@ fn start_free_is_paid_and_finalizes() {
 #[test]
 fn start_invoice_creates_unpaid_order() {
     let (state, effects) = S::start(AttemptMode::Invoice, expected(10_000)).unwrap();
-    assert_eq!(state, invoice(0));
+    assert_eq!(state, invoice(&[]));
     assert_eq!(effects, vec![Fx::CreateUnpaidOrder]);
 }
 
@@ -141,23 +171,18 @@ fn start_rejects_amounts_that_do_not_fit_the_mode() {
 
 #[test]
 fn partial_invoice_settlement_stays_pending() {
-    let event = E::RecordSettlement {
-        amount: m(4_000),
-        reference: "bank-1".into(),
-    };
-    assert_eq!(step(&invoice(1_000), event), (invoice(5_000), vec![]));
+    assert_eq!(
+        step(&invoice(&[("bank-0", 1_000)]), settle(4_000, "bank-1")),
+        (invoice(&[("bank-0", 1_000), ("bank-1", 4_000)]), vec![])
+    );
 }
 
 #[test]
 fn full_invoice_settlement_marks_paid() {
-    let event = E::RecordSettlement {
-        amount: m(4_000),
-        reference: "bank-1".into(),
-    };
     assert_eq!(
-        step(&invoice(6_000), event),
+        step(&invoice(&[("bank-0", 6_000)]), settle(4_000, "bank-1")),
         (
-            paid(AttemptMode::Invoice, 10_000, 0, None),
+            paid(AttemptMode::Invoice, 10_000, &[], None),
             vec![Fx::MarkOrderPaid]
         )
     );
@@ -165,12 +190,8 @@ fn full_invoice_settlement_marks_paid() {
 
 #[test]
 fn invoice_over_settlement_is_refused() {
-    let event = E::RecordSettlement {
-        amount: m(4_001),
-        reference: "bank-1".into(),
-    };
     assert_eq!(
-        transition_attempt(&invoice(6_000), event),
+        transition_attempt(&invoice(&[("bank-0", 6_000)]), settle(4_001, "bank-1")),
         Err(TransitionError::OverSettlement)
     );
 }
@@ -184,102 +205,134 @@ fn invoice_settlement_needs_a_positive_amount_in_the_same_currency() {
             reference: "bank-1".into(),
         };
         assert_eq!(
-            transition_attempt(&invoice(0), event),
+            transition_attempt(&invoice(&[]), event),
             Err(TransitionError::InvalidTransition)
         );
     }
 }
 
 #[test]
-fn negative_stored_running_totals_are_refused() {
-    let settle = E::RecordSettlement {
-        amount: m(1_000),
-        reference: "bank-1".into(),
-    };
+fn replayed_settlement_is_counted_once() {
+    let state = invoice(&[("bank-1", 4_000)]);
     assert_eq!(
-        transition_attempt(&invoice(-500), settle),
+        step(&state, settle(4_000, "bank-1")),
+        (state.clone(), vec![])
+    );
+    for event in [settle(3_000, "bank-1"), settle(4_000, "")] {
+        assert_eq!(
+            transition_attempt(&state, event),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+    assert_eq!(state.settled(), Some(m(4_000)));
+}
+
+#[test]
+fn corrupt_stored_amounts_are_refused() {
+    let invoice = invoice(&[("bank-0", -500)]);
+    assert_eq!(invoice.settled(), None);
+    assert_eq!(
+        transition_attempt(&invoice, settle(1_000, "bank-1")),
         Err(TransitionError::InvalidTransition)
     );
-    let refund = E::RecordRefund { amount: m(1_000) };
+    let paid = paid(
+        AttemptMode::Immediate,
+        10_000,
+        &[("refund-0", -1_000)],
+        Some("tx_1"),
+    );
+    assert_eq!(paid.refunded(), None);
     assert_eq!(
-        transition_attempt(
-            &paid(AttemptMode::Immediate, 10_000, -1_000, Some("tx_1")),
-            refund
-        ),
+        transition_attempt(&paid, refund(1_000, "refund-1")),
         Err(TransitionError::InvalidTransition)
     );
 }
 
 #[test]
 fn full_invoice_cancel_refunds_what_was_settled() {
-    let event = E::CancelInvoice {
-        new_amount_due: m(0),
-    };
     let cancelled = S::Cancelled {
         mode: AttemptMode::Invoice,
         expected: expected(10_000),
     };
     assert_eq!(
-        step(&invoice(0), event.clone()),
+        step(&invoice(&[]), cancel_invoice(0)),
         (cancelled.clone(), vec![])
     );
     assert_eq!(
-        step(&invoice(3_000), event),
-        (cancelled, vec![Fx::RecordManualRefund { amount: m(3_000) }])
-    );
-}
-
-#[test]
-fn partial_invoice_cancel_covered_by_settlements_marks_paid() {
-    let event = E::CancelInvoice {
-        new_amount_due: m(6_000),
-    };
-    let paid_at = |settled: i64| S::Paid {
-        mode: AttemptMode::Invoice,
-        expected: expected(6_000),
-        captured: m(settled),
-        refunded: m(settled - 6_000),
-        provider_tx_id: None,
-    };
-    assert_eq!(
-        step(&invoice(6_000), event.clone()),
-        (paid_at(6_000), vec![Fx::MarkOrderPaid])
-    );
-    assert_eq!(
-        step(&invoice(8_000), event),
+        step(&invoice(&[("bank-0", 3_000)]), cancel_invoice(0)),
         (
-            paid_at(8_000),
-            vec![
-                Fx::MarkOrderPaid,
-                Fx::RecordManualRefund { amount: m(2_000) }
-            ]
+            cancelled,
+            vec![Fx::RecordManualRefund {
+                amount: m(3_000),
+                refund_id: "manual-1".into()
+            }]
         )
     );
 }
 
 #[test]
-fn partial_invoice_cancel_not_yet_covered_lowers_the_amount_due() {
-    let event = E::CancelInvoice {
-        new_amount_due: m(6_000),
-    };
-    let next = S::Pending {
+fn partial_invoice_cancel_covered_by_settlements_marks_paid() {
+    let paid_at = |settled: i64, refunds: &[(&str, i64)]| S::Paid {
         mode: AttemptMode::Invoice,
         expected: expected(6_000),
-        settled: m(2_000),
+        captured: m(settled),
+        refunds: keyed(refunds),
+        provider_tx_id: None,
     };
-    assert_eq!(step(&invoice(2_000), event), (next, vec![]));
+    assert_eq!(
+        step(&invoice(&[("bank-0", 6_000)]), cancel_invoice(6_000)),
+        (paid_at(6_000, &[]), vec![Fx::MarkOrderPaid])
+    );
+    let (paid, effects) = step(&invoice(&[("bank-0", 8_000)]), cancel_invoice(6_000));
+    assert_eq!(
+        (&paid, effects),
+        (
+            &paid_at(8_000, &[("manual-1", 2_000)]),
+            vec![
+                Fx::MarkOrderPaid,
+                Fx::RecordManualRefund {
+                    amount: m(2_000),
+                    refund_id: "manual-1".into()
+                }
+            ]
+        )
+    );
+    // Reporting the manual refund later is a replay of the same id.
+    assert_eq!(
+        step(&paid, refund(2_000, "manual-1")),
+        (paid.clone(), vec![])
+    );
 }
 
 #[test]
-fn invoice_cancel_rejects_amounts_outside_zero_to_expected() {
-    for due in [-1, 10_000, 12_000] {
-        let event = E::CancelInvoice {
-            new_amount_due: m(due),
-        };
+fn partial_invoice_cancel_not_yet_covered_lowers_the_amount_due() {
+    let next = S::Pending {
+        mode: AttemptMode::Invoice,
+        expected: expected(6_000),
+        settlements: keyed(&[("bank-0", 2_000)]),
+    };
+    assert_eq!(
+        step(&invoice(&[("bank-0", 2_000)]), cancel_invoice(6_000)),
+        (next, vec![])
+    );
+}
+
+#[test]
+fn invoice_cancel_rejects_amounts_outside_zero_to_expected_and_empty_ids() {
+    let empty_id = E::CancelInvoice {
+        new_amount_due: m(0),
+        refund_id: String::new(),
+    };
+    for event in [
+        cancel_invoice(-1),
+        cancel_invoice(10_000),
+        cancel_invoice(12_000),
+        empty_id,
+    ] {
         assert_eq!(
-            transition_attempt(&invoice(0), event),
+            transition_attempt(&invoice(&[]), event.clone()),
             Err(TransitionError::InvalidTransition),
-            "{due}"
+            "{event:?}"
         );
     }
 }
@@ -302,7 +355,10 @@ fn verified_outcome_maps_each_provider_outcome() {
             );
             assert_eq!(
                 outcome(ProviderOutcome::Paid),
-                (paid(mode, 10_000, 0, Some("tx_1")), vec![Fx::FinalizeOrder])
+                (
+                    paid(mode, 10_000, &[], Some("tx_1")),
+                    vec![Fx::FinalizeOrder]
+                )
             );
             assert_eq!(
                 outcome(ProviderOutcome::Failed),
@@ -402,24 +458,32 @@ fn outcome_without_resources_cancels_and_compensates() {
 }
 
 #[test]
-fn confirm_approval_starts_confirm_operation() {
+fn confirm_approval_moves_to_pending_and_starts_confirm_operation_once() {
     let state = S::RequiresAction {
         mode: AttemptMode::Immediate,
         expected: expected(10_000),
     };
-    let approve = |reference: &str| {
+    let approve = |state: &S, reference: &str| {
         transition_attempt(
-            &state,
+            state,
             E::ConfirmApproval {
                 reference: reference.into(),
             },
         )
     };
+    let next = pending(AttemptMode::Immediate);
     assert_eq!(
-        approve("order-17"),
-        Ok((state.clone(), vec![Fx::StartConfirmOperation]))
+        approve(&state, "order-17"),
+        Ok((next.clone(), vec![Fx::StartConfirmOperation]))
     );
-    assert_eq!(approve("order-18"), Err(TransitionError::EvidenceMismatch));
+    assert_eq!(
+        approve(&next, "order-17"),
+        Err(TransitionError::InvalidTransition)
+    );
+    assert_eq!(
+        approve(&state, "order-18"),
+        Err(TransitionError::EvidenceMismatch)
+    );
 }
 
 #[test]
@@ -472,7 +536,7 @@ fn duplicate_authorization_on_authorized_is_a_no_op() {
 fn second_charge_on_authorized_or_paid_is_compensated() {
     for state in [
         authorized(None),
-        paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1")),
+        paid(AttemptMode::Immediate, 10_000, &[], Some("tx_1")),
     ] {
         assert_eq!(
             step(
@@ -504,7 +568,7 @@ fn second_charge_on_authorized_or_paid_is_compensated() {
 
 #[test]
 fn duplicate_delivery_on_paid_is_a_no_op() {
-    let state = paid(AttemptMode::Authorize, 6_000, 0, Some("tx_1"));
+    let state = paid(AttemptMode::Authorize, 6_000, &[], Some("tx_1"));
     for outcome in [ProviderOutcome::Paid, ProviderOutcome::Authorized] {
         assert_eq!(
             step(&state, E::VerifiedOutcome(evidence(outcome, "tx_1"))),
@@ -544,7 +608,7 @@ fn claimed_capture_finalizes_with_the_captured_amount() {
     assert_eq!(
         capture("op_1", 6_000),
         Ok((
-            paid(AttemptMode::Authorize, 6_000, 0, Some("tx_1")),
+            paid(AttemptMode::Authorize, 6_000, &[], Some("tx_1")),
             vec![Fx::FinalizeOrder]
         ))
     );
@@ -596,23 +660,57 @@ fn claimed_void_cancels_and_unwinds_unless_it_was_a_cancellation() {
 
 #[test]
 fn expiry_that_finds_a_capture_finalizes() {
-    let event = E::ExpiryFoundCaptured {
-        captured: m(10_000),
-    };
+    let event = E::FoundCaptured { captured: m(8_000) };
     assert_eq!(
-        step(
-            &authorized(Some(("op_1", ClaimKind::Expiry))),
-            event.clone()
-        ),
+        step(&authorized(Some(("op_1", ClaimKind::Expiry))), event),
         (
-            paid(AttemptMode::Authorize, 10_000, 0, Some("tx_1")),
+            paid(AttemptMode::Authorize, 8_000, &[], Some("tx_1")),
             vec![Fx::FinalizeOrder]
         )
     );
+}
+
+#[test]
+fn cancellation_that_finds_a_capture_cancels_and_refunds_it() {
+    let state = authorized(Some(("op_1", ClaimKind::Cancellation)));
+    let found = |captured| {
+        transition_attempt(
+            &state,
+            E::FoundCaptured {
+                captured: m(captured),
+            },
+        )
+    };
     assert_eq!(
-        transition_attempt(&authorized(Some(("op_1", ClaimKind::Void))), event),
-        Err(TransitionError::ClaimConflict)
+        found(8_000),
+        Ok((
+            S::Cancelled {
+                mode: AttemptMode::Authorize,
+                expected: expected(10_000),
+            },
+            vec![Fx::StartCompensationRefund {
+                amount: m(8_000),
+                provider_tx_id: "tx_1".into()
+            }]
+        ))
     );
+    assert_eq!(found(0), Err(TransitionError::InvalidTransition));
+    assert_eq!(found(10_001), Err(TransitionError::OverSettlement));
+}
+
+#[test]
+fn found_capture_needs_an_expiry_or_cancellation_claim() {
+    let event = E::FoundCaptured { captured: m(8_000) };
+    for claim in [
+        None,
+        Some(("op_1", ClaimKind::Capture)),
+        Some(("op_1", ClaimKind::Void)),
+    ] {
+        assert_eq!(
+            transition_attempt(&authorized(claim), event.clone()),
+            Err(TransitionError::ClaimConflict)
+        );
+    }
 }
 
 #[test]
@@ -640,18 +738,55 @@ fn failed_claimed_operation_releases_all_but_cancellation_claims() {
 }
 
 #[test]
-fn refund_on_paid_tracks_refunded_up_to_captured() {
-    let state = paid(AttemptMode::Immediate, 10_000, 4_000, Some("tx_1"));
-    let refund = |minor| transition_attempt(&state, E::RecordRefund { amount: m(minor) });
+fn refund_on_paid_tracks_refunds_up_to_captured() {
+    let state = paid(
+        AttemptMode::Immediate,
+        10_000,
+        &[("refund-0", 4_000)],
+        Some("tx_1"),
+    );
+    let apply = |event| transition_attempt(&state, event);
     assert_eq!(
-        refund(6_000),
+        apply(refund(6_000, "refund-1")),
         Ok((
-            paid(AttemptMode::Immediate, 10_000, 10_000, Some("tx_1")),
+            paid(
+                AttemptMode::Immediate,
+                10_000,
+                &[("refund-0", 4_000), ("refund-1", 6_000)],
+                Some("tx_1")
+            ),
             vec![]
         ))
     );
-    assert_eq!(refund(6_001), Err(TransitionError::OverSettlement));
-    assert_eq!(refund(0), Err(TransitionError::InvalidTransition));
+    assert_eq!(
+        apply(refund(6_001, "refund-1")),
+        Err(TransitionError::OverSettlement)
+    );
+    assert_eq!(
+        apply(refund(0, "refund-1")),
+        Err(TransitionError::InvalidTransition)
+    );
+}
+
+#[test]
+fn replayed_refund_is_counted_once() {
+    let state = paid(
+        AttemptMode::Immediate,
+        10_000,
+        &[("refund-0", 4_000)],
+        Some("tx_1"),
+    );
+    assert_eq!(
+        step(&state, refund(4_000, "refund-0")),
+        (state.clone(), vec![])
+    );
+    for event in [refund(3_000, "refund-0"), refund(1_000, "")] {
+        assert_eq!(
+            transition_attempt(&state, event),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+    assert_eq!(state.refunded(), Some(m(4_000)));
 }
 
 #[test]
@@ -718,7 +853,7 @@ fn mismatched_evidence_is_refused_in_every_state() {
     let states = [
         pending(AttemptMode::Immediate),
         authorized(None),
-        paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1")),
+        paid(AttemptMode::Immediate, 10_000, &[], Some("tx_1")),
         S::Cancelled {
             mode: AttemptMode::Immediate,
             expected: expected(10_000),
@@ -744,16 +879,14 @@ fn mismatched_evidence_is_refused_in_every_state() {
 fn representative_illegal_transitions_are_refused() {
     let invalid = [
         (
-            invoice(0),
+            invoice(&[]),
             E::VerifiedOutcome(evidence(ProviderOutcome::Paid, "tx_1")),
         ),
-        (invoice(0), E::SendAmbiguous),
+        (invoice(&[]), E::SendAmbiguous),
+        (pending(AttemptMode::Immediate), settle(1, "bank-1")),
         (
-            pending(AttemptMode::Immediate),
-            E::RecordSettlement {
-                amount: m(1),
-                reference: "bank-1".into(),
-            },
+            pending(AttemptMode::Authorize),
+            E::FoundCaptured { captured: m(1) },
         ),
         (
             S::Unknown {
@@ -762,16 +895,13 @@ fn representative_illegal_transitions_are_refused() {
             },
             E::SendAmbiguous,
         ),
-        (
-            pending(AttemptMode::Immediate),
-            E::RecordRefund { amount: m(1) },
-        ),
+        (pending(AttemptMode::Immediate), refund(1, "refund-1")),
         (
             authorized(None),
             E::VerifiedOutcome(evidence(ProviderOutcome::Paid, "tx_1")),
         ),
         (
-            paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1")),
+            paid(AttemptMode::Immediate, 10_000, &[], Some("tx_1")),
             E::VerifiedCancel,
         ),
         (
@@ -801,7 +931,12 @@ fn representative_illegal_transitions_are_refused() {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_uses_snake_case_tags_and_integer_minor_units() {
-    let state = paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1"));
+    let state = paid(
+        AttemptMode::Immediate,
+        10_000,
+        &[("refund-1", 2_500)],
+        Some("tx_1"),
+    );
     let json = serde_json::to_value(&state).unwrap();
     assert_eq!(
         json,
@@ -814,7 +949,9 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
                 "reference": "order-17",
             },
             "captured": {"minor": 10_000, "currency": {"code": "EUR", "exponent": 2}},
-            "refunded": {"minor": 0, "currency": {"code": "EUR", "exponent": 2}},
+            "refunds": {
+                "refund-1": {"minor": 2_500, "currency": {"code": "EUR", "exponent": 2}},
+            },
             "provider_tx_id": "tx_1",
         })
     );
@@ -845,10 +982,13 @@ fn serde_uses_snake_case_tags_and_integer_minor_units() {
 #[cfg(feature = "serde")]
 #[test]
 fn serde_requires_optional_state_keys() {
-    let mut paid =
-        serde_json::to_value(paid(AttemptMode::Immediate, 10_000, 0, Some("tx_1"))).unwrap();
-    paid.as_object_mut().unwrap().remove("provider_tx_id");
-    assert!(serde_json::from_value::<S>(paid).is_err());
+    let paid =
+        serde_json::to_value(paid(AttemptMode::Immediate, 10_000, &[], Some("tx_1"))).unwrap();
+    for key in ["provider_tx_id", "refunds"] {
+        let mut lost = paid.clone();
+        lost.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<S>(lost).is_err(), "{key}");
+    }
 
     let mut claimed = serde_json::to_value(authorized(None)).unwrap();
     assert_eq!(claimed["claim"], serde_json::Value::Null);
