@@ -11,9 +11,9 @@ Mark a milestone complete only after its acceptance criteria pass and an evidenc
 | 03 | [Serde snapshots, quote diff and refund allocation](03-serde-quote-diff-and-refund-math.md) | 02 | Pricing engineer | Complete ([evidence](../evidence/m03-serde-diff-refund-math.md)) |
 | 04 | [Pure lifecycle state machines](04-pure-lifecycle-state-machines.md) | 01 | Lifecycle engineer | Complete ([evidence](../evidence/m04-pure-lifecycle-state-machines.md)) |
 | 05 | [Docs audit and 0.1.0 publish gate](05-docs-audit-and-publish-gate.md) | 03, 04 | Foundation and release integrator | Gate passed, awaiting publish approval ([evidence](../evidence/m05-publish-gate.md)) |
-| 06 | [Lifecycle replay and claim fixes](06-lifecycle-replay-and-claim-fixes.md) | 05 | Lifecycle engineer | In progress |
+| 06 | [Lifecycle replay and claim fixes](06-lifecycle-replay-and-claim-fixes.md) | 05 | Lifecycle engineer | Complete ([evidence](../evidence/m06-lifecycle-replay-and-claim-fixes.md)) |
 | 07 | [Checkout session state machine](07-checkout-session.md) | 06, 08 | Session engineer | Planned |
-| 08 | [Workspace split and provider trait](08-workspace-and-provider-trait.md) | 06 | Integrator | Planned |
+| 08 | [Workspace split and provider trait](08-workspace-and-provider-trait.md) | 06 | Integrator | Complete ([evidence](../evidence/m08-workspace-and-provider-trait.md)) |
 | 09 | [Stripe adapter](09-stripe-adapter.md) | 08 | Provider engineer | Planned |
 | 10 | [PayPal adapter](10-paypal-adapter.md) | 08 | Provider engineer | Planned |
 | 11 | [Mpay24 adapter](11-mpay24-adapter.md) | 08 | Provider engineer | Planned |

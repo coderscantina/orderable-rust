@@ -1,0 +1,460 @@
+//! The payment provider trait for `orderable` adapters.
+//!
+//! An adapter (`orderable-stripe`, `orderable-paypal`, `orderable-mpay24`)
+//! implements [`Provider`] and turns provider API responses into the pure
+//! [`orderable::lifecycle`] events. The contract lives in
+//! `docs/contracts/providers.md`; its two rules that matter most:
+//!
+//! - [`VerifiedEvidence`] comes only from a provider API response the adapter
+//!   fetched itself, never from webhook or return-URL fields.
+//! - A request that was sent but whose outcome is unknown is
+//!   [`ProviderError::Ambiguous`], never a failure.
+//!
+//! ```
+//! use orderable::lifecycle::OperationEvent;
+//! use orderable_provider::{OperationOutcome, ProviderError};
+//!
+//! assert_eq!(OperationOutcome::Pending.send_event(), OperationEvent::ProviderAccepted);
+//! assert_eq!(ProviderError::Ambiguous.send_event(), Some(OperationEvent::TimeoutOrAmbiguous));
+//! assert_eq!(ProviderError::NotSent.send_event(), None);
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+pub use orderable::lifecycle::{
+    AttemptMode, ExpectedPayment, OperationEvent, OperationKind, VerifiedEvidence,
+};
+pub use orderable::{Currency, Money};
+
+/// A boxed, sendable future, so [`Provider`] works as `dyn Provider`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One payment provider. Every method does network I/O and returns a boxed
+/// future.
+///
+/// ```
+/// use orderable_provider::Provider;
+///
+/// fn accepts_any(_providers: &[Box<dyn Provider>]) {}
+/// accepts_any(&[]);
+/// ```
+pub trait Provider: Send + Sync {
+    /// Short stable id, for example `"stripe"`.
+    fn id(&self) -> &str;
+
+    /// Creates the provider payment for an attempt.
+    fn start<'a>(
+        &'a self,
+        request: &'a StartRequest,
+    ) -> BoxFuture<'a, Result<Started, ProviderError>>;
+
+    /// Confirms a payment after the customer approved it and returns the
+    /// fetched evidence.
+    fn confirm<'a>(
+        &'a self,
+        request: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>>;
+
+    /// Captures authorized funds.
+    fn capture<'a>(
+        &'a self,
+        request: &'a CaptureRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
+
+    /// Voids an authorization.
+    fn void<'a>(
+        &'a self,
+        request: &'a VoidRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
+
+    /// Refunds captured funds.
+    fn refund<'a>(
+        &'a self,
+        request: &'a RefundRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>>;
+
+    /// Fetches the payment and builds evidence from the provider's answer.
+    /// `Ok(None)` means the provider has no record yet, which is never
+    /// failure evidence.
+    fn lookup<'a>(
+        &'a self,
+        request: &'a LookupRequest,
+    ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>>;
+
+    /// Fetches the state of a capture, void or refund. `Ok(None)` means no
+    /// record yet.
+    fn lookup_operation<'a>(
+        &'a self,
+        request: &'a OperationLookup,
+    ) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>>;
+
+    /// Authenticates a webhook where the provider signs them and returns
+    /// the payment to look up. Never returns evidence.
+    fn verify_webhook<'a>(
+        &'a self,
+        webhook: &'a Webhook,
+    ) -> BoxFuture<'a, Result<WebhookRef, ProviderError>>;
+}
+
+/// Starts a provider payment for an attempt in `Immediate` or `Authorize`
+/// mode.
+///
+/// ```
+/// use orderable_provider::{AttemptMode, Currency, ExpectedPayment, Money, StartRequest};
+///
+/// let request = StartRequest {
+///     mode: AttemptMode::Immediate,
+///     expected: ExpectedPayment {
+///         amount: Money::new(10_000, Currency::new("EUR", 2)?),
+///         account: "acct_1".into(),
+///         reference: "order-17".into(),
+///     },
+///     idempotency_key: "attempt-1".into(),
+///     return_url: "https://shop.test/return".into(),
+///     cancel_url: "https://shop.test/cancel".into(),
+///     description: None,
+/// };
+/// assert_eq!(request.mode, AttemptMode::Immediate);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartRequest {
+    /// `Immediate` or `Authorize`.
+    pub mode: AttemptMode,
+    /// What the provider must collect.
+    pub expected: ExpectedPayment,
+    /// The consumer's key for this start, sent to the provider when it
+    /// supports idempotency.
+    pub idempotency_key: String,
+    /// Where the provider sends the customer after approval.
+    pub return_url: String,
+    /// Where the provider sends the customer after cancelling.
+    pub cancel_url: String,
+    /// Text shown to the customer, if the provider shows one.
+    pub description: Option<String>,
+}
+
+/// The provider payment a start created.
+///
+/// ```
+/// use orderable_provider::{NextAction, Started};
+///
+/// let started = Started { provider_ref: "pi_1".into(), next: NextAction::None, evidence: None };
+/// assert_eq!(started.next, NextAction::None);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Started {
+    /// The provider's payment object id.
+    pub provider_ref: String,
+    /// What the customer must do next.
+    pub next: NextAction,
+    /// Evidence, when the provider's API response already settles the
+    /// outcome.
+    pub evidence: Option<VerifiedEvidence>,
+}
+
+/// What the customer must do after a start.
+///
+/// ```
+/// use orderable_provider::NextAction;
+///
+/// let next = NextAction::Redirect { url: "https://pay.test/approve".into() };
+/// assert!(matches!(next, NextAction::Redirect { .. }));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextAction {
+    /// Nothing; wait for the outcome.
+    None,
+    /// Send the customer to `url`.
+    Redirect {
+        /// Provider approval page.
+        url: String,
+    },
+}
+
+/// Confirms a payment the customer approved.
+///
+/// ```
+/// use orderable_provider::{ConfirmRequest, Currency, ExpectedPayment, Money};
+///
+/// let request = ConfirmRequest {
+///     expected: ExpectedPayment { amount: Money::new(100, Currency::new("EUR", 2)?), account: "a".into(), reference: "r".into() },
+///     provider_ref: "order_1".into(),
+///     idempotency_key: "op_1".into(),
+/// };
+/// assert_eq!(request.provider_ref, "order_1");
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    /// What the provider must have collected.
+    pub expected: ExpectedPayment,
+    /// The provider payment from [`Started`].
+    pub provider_ref: String,
+    /// The confirm operation id.
+    pub idempotency_key: String,
+}
+
+/// Captures authorized funds.
+///
+/// ```
+/// use orderable_provider::{CaptureRequest, Currency, Money};
+///
+/// let request = CaptureRequest { provider_tx_id: "auth_1".into(), amount: Money::new(500, Currency::new("EUR", 2)?), idempotency_key: "op_2".into() };
+/// assert_eq!(request.amount.minor(), 500);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureRequest {
+    /// The authorizing transaction.
+    pub provider_tx_id: String,
+    /// Amount to capture, at most the authorized amount.
+    pub amount: Money,
+    /// The capture operation id.
+    pub idempotency_key: String,
+}
+
+/// Voids an authorization.
+///
+/// ```
+/// use orderable_provider::VoidRequest;
+///
+/// let request = VoidRequest { provider_tx_id: "auth_1".into(), idempotency_key: "op_3".into() };
+/// assert_eq!(request.idempotency_key, "op_3");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoidRequest {
+    /// The authorizing transaction.
+    pub provider_tx_id: String,
+    /// The void operation id.
+    pub idempotency_key: String,
+}
+
+/// Refunds captured funds.
+///
+/// ```
+/// use orderable_provider::{Currency, Money, RefundRequest};
+///
+/// let request = RefundRequest { provider_tx_id: "tx_1".into(), amount: Money::new(250, Currency::new("EUR", 2)?), idempotency_key: "op_4".into() };
+/// assert_eq!(request.amount.minor(), 250);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefundRequest {
+    /// The paying or captured transaction.
+    pub provider_tx_id: String,
+    /// Amount to refund.
+    pub amount: Money,
+    /// The refund operation id.
+    pub idempotency_key: String,
+}
+
+/// What the provider answered for a capture, void or refund.
+///
+/// ```
+/// use orderable_provider::{OperationOutcome, OperationResult};
+///
+/// let result = OperationResult { outcome: OperationOutcome::Succeeded, provider_op_ref: Some("re_1".into()), amount: None };
+/// assert_eq!(result.outcome, OperationOutcome::Succeeded);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationResult {
+    /// The outcome.
+    pub outcome: OperationOutcome,
+    /// The provider's id for the operation, when it has one.
+    pub provider_op_ref: Option<String>,
+    /// The amount the provider reports for the operation, when it reports
+    /// one.
+    pub amount: Option<Money>,
+}
+
+/// The outcome of a provider operation.
+///
+/// ```
+/// use orderable::lifecycle::OperationEvent;
+/// use orderable_provider::OperationOutcome;
+///
+/// assert_eq!(OperationOutcome::Failed.reconcile_event(), Some(OperationEvent::ReconcileFailed));
+/// assert_eq!(OperationOutcome::Pending.reconcile_event(), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationOutcome {
+    /// Done.
+    Succeeded,
+    /// Accepted, outcome follows later.
+    Pending,
+    /// Definitely refused.
+    Failed,
+}
+
+impl OperationOutcome {
+    /// The `Operation` event for an answer to the send itself.
+    pub fn send_event(self) -> OperationEvent {
+        match self {
+            Self::Succeeded => OperationEvent::ProviderSucceeded,
+            Self::Pending => OperationEvent::ProviderAccepted,
+            Self::Failed => OperationEvent::ProviderFailed,
+        }
+    }
+
+    /// The `Operation` event for an answer to a lookup, or `None` while the
+    /// operation is still pending.
+    pub fn reconcile_event(self) -> Option<OperationEvent> {
+        match self {
+            Self::Succeeded => Some(OperationEvent::ReconcileSucceeded),
+            Self::Pending => None,
+            Self::Failed => Some(OperationEvent::ReconcileFailed),
+        }
+    }
+}
+
+/// Looks up a provider payment.
+///
+/// ```
+/// use orderable_provider::{Currency, ExpectedPayment, LookupRequest, Money};
+///
+/// let request = LookupRequest {
+///     expected: ExpectedPayment { amount: Money::new(100, Currency::new("EUR", 2)?), account: "a".into(), reference: "r".into() },
+///     provider_ref: "pi_1".into(),
+/// };
+/// assert_eq!(request.provider_ref, "pi_1");
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupRequest {
+    /// What the attempt expects; the adapter uses its currency to read
+    /// provider amounts.
+    pub expected: ExpectedPayment,
+    /// The provider payment.
+    pub provider_ref: String,
+}
+
+/// Looks up a capture, void or refund.
+///
+/// ```
+/// use orderable_provider::{OperationKind, OperationLookup};
+///
+/// let lookup = OperationLookup { kind: OperationKind::Refund, provider_tx_id: "tx_1".into(), idempotency_key: "op_4".into(), provider_op_ref: None };
+/// assert_eq!(lookup.kind, OperationKind::Refund);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationLookup {
+    /// `Capture`, `Void` or `Refund`.
+    pub kind: OperationKind,
+    /// The payment or authorization the operation acted on.
+    pub provider_tx_id: String,
+    /// The operation id sent as idempotency key.
+    pub idempotency_key: String,
+    /// The provider's id for the operation, if the send returned one.
+    pub provider_op_ref: Option<String>,
+}
+
+/// An incoming webhook, as raw as the HTTP layer can give it.
+///
+/// ```
+/// use orderable_provider::Webhook;
+///
+/// let webhook = Webhook { headers: vec![("stripe-signature".into(), "t=1,v1=ab".into())], body: b"{}".to_vec() };
+/// assert_eq!(webhook.header("Stripe-Signature"), Some("t=1,v1=ab"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Webhook {
+    /// Header names and values.
+    pub headers: Vec<(String, String)>,
+    /// The exact body bytes, which signatures cover.
+    pub body: Vec<u8>,
+}
+
+impl Webhook {
+    /// The first header named `name`, ignoring ASCII case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// The payment an authenticated webhook is about. Look it up to get
+/// evidence.
+///
+/// ```
+/// use orderable_provider::WebhookRef;
+///
+/// let reference = WebhookRef { provider_ref: "pi_1".into() };
+/// assert_eq!(reference.provider_ref, "pi_1");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookRef {
+    /// The provider payment to look up.
+    pub provider_ref: String,
+}
+
+/// Why a provider call did not give an answer.
+///
+/// ```
+/// use orderable_provider::ProviderError;
+///
+/// assert_eq!(ProviderError::Ambiguous.to_string(), "provider outcome unknown");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProviderError {
+    /// The request never left; retry with the same idempotency key.
+    NotSent,
+    /// The request was sent and the outcome is unknown. Reconcile with a
+    /// lookup, never treat it as a failure.
+    Ambiguous,
+    /// The provider definitely refused.
+    Declined {
+        /// The provider's reason code.
+        code: String,
+    },
+    /// The request breaks the adapter's or provider's rules.
+    InvalidRequest,
+    /// The provider rejected the credentials.
+    Unauthorized,
+    /// A webhook signature is missing, wrong or stale, or its body does not
+    /// parse.
+    InvalidWebhook,
+    /// The provider's answer does not belong to the request: another
+    /// reference, account or currency, or an amount the currency can't hold.
+    Mismatch,
+}
+
+impl ProviderError {
+    /// The `Operation` event for a failed send, or `None` when nothing was
+    /// sent or the error is not about the outcome.
+    pub fn send_event(&self) -> Option<OperationEvent> {
+        match self {
+            Self::Ambiguous => Some(OperationEvent::TimeoutOrAmbiguous),
+            Self::Declined { .. } => Some(OperationEvent::ProviderFailed),
+            Self::NotSent
+            | Self::InvalidRequest
+            | Self::Unauthorized
+            | Self::InvalidWebhook
+            | Self::Mismatch => None,
+        }
+    }
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSent => f.write_str("provider request not sent"),
+            Self::Ambiguous => f.write_str("provider outcome unknown"),
+            Self::Declined { code } => write!(f, "provider declined: {code}"),
+            Self::InvalidRequest => f.write_str("invalid provider request"),
+            Self::Unauthorized => f.write_str("provider credentials rejected"),
+            Self::InvalidWebhook => f.write_str("invalid webhook"),
+            Self::Mismatch => f.write_str("provider response does not match the request"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}

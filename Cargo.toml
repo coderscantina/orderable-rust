@@ -1,32 +1,16 @@
-[package]
-name = "orderable"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-description = "Exact integer order pricing with tax policies, discounts and refunds, plus pure payment lifecycle state machines"
-documentation = "https://docs.rs/orderable"
-readme = "README.md"
-keywords = ["pricing", "tax", "money", "payments", "checkout"]
-categories = ["finance"]
-include = [
-    "/src/**",
-    "/tests/**",
-    "/README.md",
-    "/CHANGELOG.md",
-    "/LICENSE-MIT",
-    "/Cargo.toml",
-]
 
-[features]
-serde = ["dep:serde"]
-
-[dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
-
-[dev-dependencies]
-proptest = "1.12"
+[workspace.dependencies]
+orderable = { path = "crates/orderable", version = "0.1.0" }
+orderable-provider = { path = "crates/orderable-provider", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-
-[package.metadata.docs.rs]
-all-features = true
+proptest = "1.12"

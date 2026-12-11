@@ -1,0 +1,32 @@
+[package]
+name = "orderable"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Exact integer order pricing with tax policies, discounts and refunds, plus pure payment lifecycle state machines"
+documentation = "https://docs.rs/orderable"
+readme = "README.md"
+keywords = ["pricing", "tax", "money", "payments", "checkout"]
+categories = ["finance"]
+include = [
+    "/src/**",
+    "/tests/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/Cargo.toml",
+]
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

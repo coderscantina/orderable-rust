@@ -9,8 +9,8 @@ Read [docs/README.md](docs/README.md) and follow its reading order. The [technic
 ## Rules that apply to every task
 
 - Work from an assigned milestone or brief. Before editing, state the files you own, the public API you add or change and the check that proves it.
-- Stay inside your file ownership. Shared files (`Cargo.toml`, `src/lib.rs`, `src/error.rs`, `docs/milestones/README.md`) coordinate through the integrator.
-- The core stays pure: no I/O, no async, no database, HTTP, framework or payment provider code. `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`.
+- Stay inside your file ownership. Shared files (the root `Cargo.toml`, `crates/orderable/src/lib.rs`, `crates/orderable/src/error.rs`, `docs/milestones/README.md`) coordinate through the integrator.
+- The workspace lives under `crates/` ([decision 0008](docs/decisions/0008-headless-checkout-workspace.md)). The `orderable` core stays pure: no I/O, no async, no database, HTTP, framework or payment provider code. Adapter crates (`orderable-provider`, `-stripe`, `-paypal`, `-mpay24`, `-laravel`) do the I/O and never build payment evidence from callback fields. Every crate has `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`.
 - Money is `i64` minor units with `i128` intermediate arithmetic. No floats anywhere, including `serde`.
 - Every public item has a doc comment with a compiling example. Every new public item is a semver decision; write a decision record when a change adds public API, wire format or dependencies the contracts don't already describe.
 - Scope changes, new dependencies and crates.io publishes go to Mike. Routine choices inside the contracts are yours.
@@ -22,13 +22,13 @@ Read [docs/README.md](docs/README.md) and follow its reading order. The [technic
 Run these before handing back. Parallel worktrees set their own `CARGO_TARGET_DIR`.
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --no-default-features -- -D warnings
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --no-default-features
-cargo test --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
-cargo tree -e normal --no-default-features   # must list only orderable
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --no-default-features
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo tree -e normal --no-default-features -p orderable   # must list only orderable
 ```
 
 ## Writing

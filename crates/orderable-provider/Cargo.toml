@@ -1,0 +1,13 @@
+[package]
+name = "orderable-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Payment provider trait for orderable adapters: start, confirm, capture, void, refund, lookup and webhook verification"
+documentation = "https://docs.rs/orderable-provider"
+keywords = ["payments", "checkout", "provider", "orderable"]
+categories = ["finance"]
+
+[dependencies]
+orderable.workspace = true
