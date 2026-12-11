@@ -16,7 +16,7 @@
 //!
 //! assert_eq!(OperationOutcome::Pending.send_event(), OperationEvent::ProviderAccepted);
 //! assert_eq!(ProviderError::Ambiguous.send_event(), Some(OperationEvent::TimeoutOrAmbiguous));
-//! assert_eq!(ProviderError::NotSent.send_event(), None);
+//! assert_eq!(ProviderError::NotSent.send_event(), Some(OperationEvent::NotSent));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -453,17 +453,17 @@ pub enum ProviderError {
 }
 
 impl ProviderError {
-    /// The `Operation` event for a failed send, or `None` when nothing was
-    /// sent or the error is not about the outcome.
+    /// The `Operation` event for a failed send: `NotSent` puts the operation
+    /// back in the queue, `Ambiguous` makes it unknown, `Declined` fails it.
+    /// `None` when the error says nothing about the outcome.
     pub fn send_event(&self) -> Option<OperationEvent> {
         match self {
             Self::Ambiguous => Some(OperationEvent::TimeoutOrAmbiguous),
             Self::Declined { .. } => Some(OperationEvent::ProviderFailed),
-            Self::NotSent
-            | Self::InvalidRequest
-            | Self::Unauthorized
-            | Self::InvalidWebhook
-            | Self::Mismatch => None,
+            Self::NotSent => Some(OperationEvent::NotSent),
+            Self::InvalidRequest | Self::Unauthorized | Self::InvalidWebhook | Self::Mismatch => {
+                None
+            }
         }
     }
 }

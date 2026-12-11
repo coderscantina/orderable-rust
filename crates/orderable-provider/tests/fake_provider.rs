@@ -3,8 +3,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use orderable::lifecycle::{
-    AttemptEffect, AttemptEvent, AttemptState, OperationState, ProviderOutcome, transition_attempt,
-    transition_operation,
+    AttemptEffect, AttemptEvent, AttemptState, OperationEvent, OperationState, ProviderOutcome,
+    transition_attempt, transition_operation,
 };
 use orderable_provider::*;
 
@@ -174,5 +174,8 @@ fn operation_answers_map_to_operation_events() {
         let (state, _) = transition_operation(&OperationState::Sending, event).unwrap();
         assert_eq!(state, expected_state);
     }
-    assert_eq!(ProviderError::NotSent.send_event(), None);
+    assert_eq!(
+        ProviderError::NotSent.send_event(),
+        Some(OperationEvent::NotSent)
+    );
 }
