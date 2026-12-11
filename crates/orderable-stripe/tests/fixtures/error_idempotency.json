@@ -1,0 +1,6 @@
+{
+  "error": {
+    "type": "idempotency_error",
+    "message": "There is currently another in-progress request using this Stripe-Idempotency-Key."
+  }
+}

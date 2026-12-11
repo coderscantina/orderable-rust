@@ -1,0 +1,22 @@
+{
+  "id": "pi_3QabcEUR",
+  "object": "payment_intent",
+  "amount": 10000,
+  "amount_capturable": 0,
+  "amount_received": 0,
+  "automatic_payment_methods": { "allow_redirects": "always", "enabled": true },
+  "capture_method": "automatic",
+  "client_secret": "pi_3QabcEUR_secret_k2Xy",
+  "confirmation_method": "automatic",
+  "created": 1765440000,
+  "currency": "eur",
+  "description": "Tour tickets",
+  "last_payment_error": null,
+  "latest_charge": null,
+  "livemode": false,
+  "metadata": { "orderable_reference": "order-17" },
+  "next_action": null,
+  "payment_method": null,
+  "payment_method_types": ["card"],
+  "status": "requires_payment_method"
+}
