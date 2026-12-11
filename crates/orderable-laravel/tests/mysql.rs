@@ -1,0 +1,56 @@
+//! The adapter on MySQL or MariaDB. Runs when `DATABASE_URL` is set at build
+//! time, for example `mysql://root@127.0.0.1/orderable_test`; the user needs
+//! permission to create databases for the per-test copies.
+
+mod common;
+
+use laravel::Application;
+
+fn mysql() -> Application {
+    common::configure().create()
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_webhook_pays_the_session(app: Application) {
+    common::a_webhook_pays_the_session(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_duplicate_webhook_changes_nothing(app: Application) {
+    common::a_duplicate_webhook_changes_nothing(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_ambiguous_refund_reconciles(app: Application) {
+    common::an_ambiguous_refund_reconciles(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_late_payment_is_refunded_once(app: Application) {
+    common::a_late_payment_is_refunded_once(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn expiry_waits_for_an_active_attempt(app: Application) {
+    common::expiry_waits_for_an_active_attempt(app).await;
+}

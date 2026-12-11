@@ -1,0 +1,420 @@
+//! The fake provider, the recording hooks and the scenarios both database
+//! suites run.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use laravel::foundation::ApplicationBuilder;
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use laravel::time::ToSpan;
+use orderable::lifecycle::{
+    AttemptEffect, AttemptMode, CancellationState, ProviderOutcome, VerifiedEvidence,
+};
+use orderable::session::{SessionEffect, SessionStage, SessionState};
+use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
+use orderable_laravel::{
+    AppEffect, Checkout, CheckoutHooks, ExpireSessions, OrderableServiceProvider, PaymentRequest,
+    PaymentStart, Providers, Reconcile,
+};
+use orderable_provider::{
+    BoxFuture, CaptureRequest, ConfirmRequest, LookupRequest, NextAction, OperationLookup,
+    OperationOutcome, OperationResult, Provider, ProviderError, RefundRequest, StartRequest,
+    Started, VoidRequest, Webhook, WebhookRef,
+};
+
+/// The test application on top of the database `DATABASE_URL` names. The
+/// fake provider's state and the hooks are registered too, so tests resolve
+/// them.
+pub fn configure() -> ApplicationBuilder {
+    let fake = Arc::new(FakeState::default());
+    let hooks = Arc::new(Recorder::default());
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("QUEUE_CONNECTION", "sync"),
+            ("ORDERABLE_RETURN_REDIRECT", "/checkout/{session}"),
+        ])
+        .with_providers(|providers| {
+            providers.add(OrderableServiceProvider);
+        })
+        .with_services(move |app| {
+            app.instance(Providers::new().with(Box::new(Fake(Arc::clone(&fake)))));
+            app.instance_as(fake);
+            app.instance_as::<dyn CheckoutHooks>(hooks.clone());
+            app.instance_as(hooks);
+        })
+        .refresh_database()
+}
+
+/// What the fake provider answers, and what it was asked.
+#[derive(Default)]
+pub struct FakeState {
+    /// What a payment lookup finds; `None` is "not found yet".
+    pub outcome: Mutex<Option<ProviderOutcome>>,
+    /// Answers for the next refunds; empty means `Succeeded`.
+    pub refund_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
+    /// What an operation lookup finds.
+    pub operation_lookup: Mutex<Option<OperationOutcome>>,
+    pub starts: AtomicUsize,
+    pub refunds: AtomicUsize,
+}
+
+impl FakeState {
+    pub fn set_outcome(&self, outcome: ProviderOutcome) {
+        *self.outcome.lock().unwrap() = Some(outcome);
+    }
+}
+
+/// A provider that starts redirect payments `pay_{reference}` and verifies
+/// webhooks that carry `x-fake-signature: valid` and the payment in the body.
+struct Fake(Arc<FakeState>);
+
+impl Provider for Fake {
+    fn id(&self) -> &str {
+        "fake"
+    }
+
+    fn start<'a>(
+        &'a self,
+        request: &'a StartRequest,
+    ) -> BoxFuture<'a, Result<Started, ProviderError>> {
+        self.0.starts.fetch_add(1, Ordering::SeqCst);
+        let provider_ref = format!("pay_{}", request.expected.reference);
+        Box::pin(async move {
+            Ok(Started {
+                provider_ref,
+                next: NextAction::Redirect {
+                    url: "https://pay.test/approve".into(),
+                },
+                evidence: None,
+            })
+        })
+    }
+
+    fn confirm<'a>(
+        &'a self,
+        _: &'a ConfirmRequest,
+    ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>> {
+        Box::pin(async { Err(ProviderError::InvalidRequest) })
+    }
+
+    fn capture<'a>(
+        &'a self,
+        _: &'a CaptureRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        Box::pin(async { Err(ProviderError::InvalidRequest) })
+    }
+
+    fn void<'a>(
+        &'a self,
+        _: &'a VoidRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        Box::pin(async { Err(ProviderError::InvalidRequest) })
+    }
+
+    fn refund<'a>(
+        &'a self,
+        _: &'a RefundRequest,
+    ) -> BoxFuture<'a, Result<OperationResult, ProviderError>> {
+        self.0.refunds.fetch_add(1, Ordering::SeqCst);
+        let answer = self
+            .0
+            .refund_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(OperationOutcome::Succeeded));
+        Box::pin(async move { answer.map(operation) })
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        request: &'a LookupRequest,
+    ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>> {
+        let outcome = *self.0.outcome.lock().unwrap();
+        Box::pin(async move {
+            Ok(outcome.map(|outcome| VerifiedEvidence {
+                amount: request.expected.amount,
+                account: request.expected.account.clone(),
+                reference: request.expected.reference.clone(),
+                provider_tx_id: request.provider_ref.clone(),
+                outcome,
+            }))
+        })
+    }
+
+    fn lookup_operation<'a>(
+        &'a self,
+        _: &'a OperationLookup,
+    ) -> BoxFuture<'a, Result<Option<OperationResult>, ProviderError>> {
+        let found = *self.0.operation_lookup.lock().unwrap();
+        Box::pin(async move { Ok(found.map(operation)) })
+    }
+
+    fn verify_webhook<'a>(
+        &'a self,
+        webhook: &'a Webhook,
+    ) -> BoxFuture<'a, Result<Option<WebhookRef>, ProviderError>> {
+        Box::pin(async move {
+            let signed = webhook
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-fake-signature" && value == "valid");
+            if !signed {
+                return Err(ProviderError::InvalidWebhook);
+            }
+            let provider_ref = String::from_utf8(webhook.body.clone())
+                .map_err(|_| ProviderError::InvalidWebhook)?;
+            Ok(Some(WebhookRef { provider_ref }))
+        })
+    }
+}
+
+fn operation(outcome: OperationOutcome) -> OperationResult {
+    OperationResult {
+        outcome,
+        provider_op_ref: Some("re_1".into()),
+        amount: None,
+    }
+}
+
+/// Hooks that record every effect they ran.
+#[derive(Default)]
+pub struct Recorder(Mutex<Vec<SessionEffect>>);
+
+impl Recorder {
+    pub fn count(&self, matches: impl Fn(&SessionEffect) -> bool) -> usize {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|effect| matches(effect))
+            .count()
+    }
+}
+
+impl CheckoutHooks for Recorder {
+    fn run<'a>(&'a self, effect: &'a AppEffect) -> BoxFuture<'a, laravel::Result<()>> {
+        self.0.lock().unwrap().push(effect.effect.clone());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn finalized(effect: &SessionEffect) -> bool {
+    matches!(
+        effect,
+        SessionEffect::Attempt {
+            effect: AttemptEffect::FinalizeOrder,
+            ..
+        }
+    )
+}
+
+/// Two tours at 50.00 and one lunch at 15.00, VAT included.
+fn priced() -> Quote {
+    let eur = Currency::new("EUR", 2).unwrap();
+    let vat = TaxRule {
+        id: "vat_20".into(),
+        rate: Rate::percent("20").unwrap(),
+        method: TaxMethod::Extract,
+        label: "20% VAT".into(),
+    };
+    let line = |key: &str, quantity, unit| Line {
+        key: key.into(),
+        quantity,
+        unit_gross: Money::new(unit, eur),
+        tax: TaxPolicy::Inclusive(vat.clone()),
+        discount_base_cap: None,
+    };
+    orderable::quote(
+        eur,
+        Rounding::PerUnit,
+        &[line("tour", 2, 5_000), line("lunch", 1, 1_500)],
+        &[],
+    )
+    .unwrap()
+}
+
+async fn session(checkout: &Checkout, id: &str) -> SessionState {
+    checkout
+        .session(id)
+        .await
+        .unwrap()
+        .expect("the session exists")
+}
+
+/// Opens session `id` and starts a fake payment for it. Returns the provider
+/// payment.
+async fn start(checkout: &Checkout, id: &str) -> String {
+    checkout.open(id, priced()).await.unwrap();
+    let request = PaymentRequest {
+        mode: AttemptMode::Immediate,
+        provider: Some("fake".into()),
+        account: "acct_1".into(),
+        quote: priced(),
+        description: None,
+    };
+    let PaymentStart::Started(payment) = checkout.start_payment(id, request).await.unwrap() else {
+        panic!("the quote did not change");
+    };
+    assert_eq!(
+        payment.redirect_url.as_deref(),
+        Some("https://pay.test/approve")
+    );
+    payment.provider_ref.expect("the start answered")
+}
+
+async fn webhook(app: &Application, provider_ref: &str) -> TestResponse {
+    app.post("/orderable/webhooks/fake")
+        .header("x-fake-signature", "valid")
+        .body(provider_ref.to_owned())
+        .await
+}
+
+/// Starts and pays session `id` through a webhook.
+async fn paid(app: &Application, id: &str) {
+    let checkout = app.resolve::<Checkout>().await;
+    let provider_ref = start(&checkout, id).await;
+    app.resolve::<FakeState>()
+        .await
+        .set_outcome(ProviderOutcome::Paid);
+    webhook(app, &provider_ref).await.assert_ok();
+}
+
+pub async fn a_webhook_pays_the_session(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+    assert_eq!(provider_ref, "pay_checkout-17-1");
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::AcquireHolds { .. })),
+        1
+    );
+
+    app.post("/orderable/webhooks/fake")
+        .body(provider_ref.clone())
+        .await
+        .assert_bad_request();
+    assert_eq!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paying
+    );
+
+    app.resolve::<FakeState>()
+        .await
+        .set_outcome(ProviderOutcome::Paid);
+    webhook(&app, &provider_ref).await.assert_ok();
+
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.stage,
+        SessionStage::Paid { .. }
+    ));
+    assert_eq!(hooks.count(finalized), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ConvertHolds { .. })),
+        1
+    );
+    app.get("/orderable/return/fake?session=checkout-17")
+        .await
+        .assert_redirect_to("/checkout/checkout-17");
+}
+
+pub async fn a_duplicate_webhook_changes_nothing(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let before = session(&checkout, "checkout-17").await;
+
+    webhook(&app, "pay_checkout-17-1").await.assert_ok();
+
+    assert_eq!(session(&checkout, "checkout-17").await, before);
+    assert_eq!(app.resolve::<Recorder>().await.count(finalized), 1);
+    assert_eq!(
+        app.resolve::<FakeState>()
+            .await
+            .starts
+            .load(Ordering::SeqCst),
+        1
+    );
+    app.assert_database_count("orderable_operations", 1).await;
+}
+
+pub async fn an_ambiguous_refund_reconciles(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ProviderError::Ambiguous));
+
+    let lines = BTreeMap::from([("tour".to_owned(), 1)]);
+    checkout
+        .cancel_lines("checkout-17", "cancel-1", lines)
+        .await
+        .unwrap();
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "refund", "state": "unknown" }),
+    )
+    .await;
+
+    *fake.operation_lookup.lock().unwrap() = Some(OperationOutcome::Succeeded);
+    app.job(Reconcile).await.assert_succeeded();
+
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "refund", "state": "succeeded" }),
+    )
+    .await;
+    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+        panic!("the session stays paid");
+    };
+    assert!(matches!(
+        cancellations["cancel-1"].state,
+        CancellationState::Settled { .. }
+    ));
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 1);
+}
+
+pub async fn a_late_payment_is_refunded_once(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+    fake.set_outcome(ProviderOutcome::Failed);
+    webhook(&app, &provider_ref).await.assert_ok();
+
+    fake.set_outcome(ProviderOutcome::Paid);
+    webhook(&app, &provider_ref).await.assert_ok();
+    webhook(&app, &provider_ref).await.assert_ok();
+
+    app.assert_database_count("orderable_compensations", 1)
+        .await;
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "refund", "state": "succeeded" }),
+    )
+    .await;
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 1);
+    assert_eq!(app.resolve::<Recorder>().await.count(finalized), 0);
+}
+
+pub async fn expiry_waits_for_an_active_attempt(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    start(&checkout, "paying").await;
+    checkout.open("quoted", priced()).await.unwrap();
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(
+        session(&checkout, "paying").await.stage,
+        SessionStage::Paying
+    );
+    assert_eq!(
+        session(&checkout, "quoted").await.stage,
+        SessionStage::Expired
+    );
+}

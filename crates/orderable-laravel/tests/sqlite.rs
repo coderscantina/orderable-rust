@@ -1,0 +1,36 @@
+//! The adapter on SQLite: every scenario on a fresh in-memory database.
+
+mod common;
+
+use laravel::Application;
+
+fn sqlite() -> Application {
+    common::configure()
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .create()
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_webhook_pays_the_session(app: Application) {
+    common::a_webhook_pays_the_session(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_duplicate_webhook_changes_nothing(app: Application) {
+    common::a_duplicate_webhook_changes_nothing(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_ambiguous_refund_reconciles(app: Application) {
+    common::an_ambiguous_refund_reconciles(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_late_payment_is_refunded_once(app: Application) {
+    common::a_late_payment_is_refunded_once(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn expiry_waits_for_an_active_attempt(app: Application) {
+    common::expiry_waits_for_an_active_attempt(app).await;
+}
