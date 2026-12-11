@@ -23,11 +23,10 @@ None.
 ## Waiting on Mike
 
 - mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path.
-- Go to push `main` to `origin`, then approval to tag `v0.1.0` and publish the six crates in dependency order.
+- Go for the crates.io publish and the `v0.1.0` tag, after ticketing's staging rehearsal (milestone 14 step 6). The push itself is pre-approved for milestone 14.
 
 ## Next
 
-1. Run mPAY24 live once credentials arrive. Stripe and PayPal passed their full live runs on 2026-12-11.
-2. Rerun the MySQL suite on MariaDB 11 and MySQL 8.4 after decision 0012.
-3. Follow-ups: after a partial capture, a lowering requote or `CancelLines` still refunds the full difference; partial invoice cancellation before full payment now goes through `Requote`; PostgreSQL has no suite.
-4. Rerun the gate, publish on Mike's go.
+1. [Milestone 14](milestones/14-finish-and-release.md), ready to pick up with the next-milestone workflow: partial-capture fix (decision 0013), GitHub Actions CI, MySQL and MariaDB rerun, full checks, push `main` (pre-approved) and tell ticketing's thread, then the gated crates.io runbook.
+2. Run mPAY24 live once credentials arrive. Stripe and PayPal passed their full live runs on 2026-12-11. Blocks nothing.
+3. Follow-ups: `docs/development-workflow.md` still shows pre-workspace check commands and `src/` paths; PostgreSQL has no suite.

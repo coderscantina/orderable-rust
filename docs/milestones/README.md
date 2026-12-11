@@ -19,6 +19,7 @@ Mark a milestone complete only after its acceptance criteria pass and an evidenc
 | 11 | [Mpay24 adapter](11-mpay24-adapter.md) | 08 | Provider engineer | Complete ([evidence](../evidence/m11-mpay24-adapter.md)) |
 | 12 | [Laravel Rust adapter](12-laravel-rust-adapter.md) | 07 to 11 | Laravel engineer | Complete ([evidence](../evidence/m12-laravel-rust-adapter.md)) |
 | 13 | [Joint publish gate](13-joint-publish-gate.md) | 07 to 12 | Release integrator | Gate passed, open items before publish ([evidence](../evidence/m13-joint-publish-gate.md)) |
+| 14 | [Finish and release](14-finish-and-release.md) | 13, [decision 0012](../decisions/0012-payment-form-and-requote.md) | Session engineer, Laravel engineer, release integrator | Ready to pick up. Steps 1 to 5 run without Mike; step 6 (crates.io) waits for ticketing's staging rehearsal and his go |
 
 Milestone 01 starts first. Once 01 lands, milestones 02 (pricing engine) and 04 (lifecycle state machines) run in parallel in separate worktrees. Once 02 lands, milestone 03 runs (still parallel with 04 if 04 is in progress). Milestone 05 is the integrated `0.1.0` publish gate.
 
@@ -34,8 +35,8 @@ Raised during implementation and settled by Mike on 2026-12-11: [decision 0007](
 
 Settled by Mike on 2026-12-11 after the review: [decision 0008](../decisions/0008-headless-checkout-workspace.md) widens 0.1.0 to a headless checkout workspace and [decision 0009](../decisions/0009-lifecycle-replay-and-claim-fixes.md) fixes lifecycle replays and claims. The 0.1.0 publish now waits for milestone 13.
 
+Settled by Mike on 2026-12-11 for [milestone 14](14-finish-and-release.md): the library goes public on GitHub before crates.io, the first consumer pins a git rev there, and crates.io follows its staging rehearsal; the mPAY24 live run blocks nothing; a partial capture's uncollected money is never refunded (decision 0013, written in milestone 14); CI runs the check set, MSRV and the MySQL suite on MySQL 8.4 and MariaDB 11.
+
 ## Known gaps
 
-- MSRV 1.99 is unverified: only rustc 1.100 is installed. The newest feature used is let chains (1.88).
-- `Cargo.toml` has no `repository` until the git remote exists.
 - A refund step's derived net can in theory be one minor unit below zero when taxes come close to the whole portion gross (extract rates near or above 100%). The pricing contract states it; no realistic rate reaches it.
