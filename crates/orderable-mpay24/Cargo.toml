@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "mPAY24 card payments for orderable over the SOAP ETP interface v1.5"
 documentation = "https://docs.rs/orderable-mpay24"
 readme = "README.md"

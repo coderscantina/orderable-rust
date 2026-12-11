@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Laravel Rust integration for orderable: checkout sessions on the database, provider webhook and return routes, an effect outbox, reconciliation and expiry jobs"
 documentation = "https://docs.rs/orderable-laravel"
 readme = "README.md"

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Stripe PaymentIntents adapter for orderable: start, confirm, capture, void, refund, lookup and signed webhooks"
 documentation = "https://docs.rs/orderable-stripe"
 readme = "README.md"

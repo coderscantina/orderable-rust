@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Exact integer order pricing with tax policies, discounts and refunds, plus pure payment lifecycle state machines"
 documentation = "https://docs.rs/orderable"
 readme = "README.md"
