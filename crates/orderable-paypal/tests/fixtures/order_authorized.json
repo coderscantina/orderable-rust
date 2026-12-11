@@ -1,0 +1,24 @@
+{
+  "id": "8AA831015G517922L",
+  "intent": "AUTHORIZE",
+  "status": "COMPLETED",
+  "purchase_units": [
+    {
+      "reference_id": "default",
+      "amount": { "currency_code": "EUR", "value": "100.00" },
+      "payee": { "email_address": "merchant@example.com", "merchant_id": "MERCHANT1" },
+      "custom_id": "order-17",
+      "payments": {
+        "authorizations": [
+          {
+            "id": "0AW2184448108334S",
+            "status": "CREATED",
+            "amount": { "currency_code": "EUR", "value": "100.00" },
+            "custom_id": "order-17",
+            "expiration_time": "2027-01-09T06:01:00Z"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "RESOURCE_NOT_FOUND",
+  "details": [ { "issue": "INVALID_RESOURCE_ID", "description": "Specified resource ID does not exist." } ],
+  "message": "The specified resource does not exist.",
+  "debug_id": "a1b2c3d4e5f6"
+}

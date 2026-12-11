@@ -1,0 +1,8 @@
+{
+  "id": "2GG279541U471931P",
+  "status": "COMPLETED",
+  "amount": { "currency_code": "EUR", "value": "100.00" },
+  "final_capture": true,
+  "supplementary_data": { "related_ids": { "order_id": "8AA831015G517922L", "authorization_id": "0AW2184448108334S" } },
+  "create_time": "2026-12-12T06:00:00Z"
+}

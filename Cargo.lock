@@ -778,6 +778,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orderable-paypal"
+version = "0.1.0"
+dependencies = [
+ "orderable",
+ "orderable-provider",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "orderable-provider"
 version = "0.1.0"
 dependencies = [
