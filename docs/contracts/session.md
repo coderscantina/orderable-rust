@@ -62,7 +62,7 @@ Effects run in the order the transition returns them.
 - `ConvertHolds { session_id }`: the session is paid; the holds become the order's.
 - `RequestQuoteAcceptance { revision }`: show the customer the offered re-quote (`SessionStage::Quoted.offered`) and ask them to accept it.
 - `Attempt { number, effect: AttemptEffect }`: an effect of attempt `number`, as the lifecycle contract describes it. `StartProviderOperation` and `StartConfirmOperation` read the attempt's `expected`.
-- `StartCancellationVoid { number, operation_id, provider_tx_id }`: void the authorization `provider_tx_id` of attempt `number` under the `Cancellation` claim `Cancel` took. The consumer queues the void with `operation_id` as its id and idempotency key, and reports its result as `Attempt { number, VoidSucceeded | FoundCaptured | ClaimedOperationFailed }` with that id.
+- `StartCancellationVoid { number, operation_id, provider_tx_id }`: void the authorization `provider_tx_id` of attempt `number` under the `Cancellation` claim `Cancel` took. The consumer queues the void and reports its result as `Attempt { number, VoidSucceeded | FoundCaptured | ClaimedOperationFailed }` with that id.
 - `Cancellation { cancellation_id, effect: CancellationEffect }`: an effect of the named cancellation. `QueueObligationOperations` asks for refunds of `state.obligations_total` against the paid attempt's `provider_tx_id`, or manual refunds for invoices.
 
 ## Holds
@@ -118,7 +118,7 @@ Readings of the table:
 
 ### Cancelling an authorization
 
-`Cancel` on a `Paying` session whose last attempt `n` is `Authorized` with no claim cancels in one step. It takes a `Cancellation` claim with the operation id `{id}-{n}-cancel`, for example `checkout-17-1-cancel`, and emits `StartCancellationVoid`. The id is derived from the session, so the consumer can rebuild it from the state, and it never collides with another session's: the attempt number is the decimal before `-cancel` and the session id is everything before that. The session stays `Paying` until the void settles:
+`Cancel` on a `Paying` session whose last attempt `n` is `Authorized` with no claim cancels in one step. It takes a `Cancellation` claim with the operation id `{id}-{n}-cancel`, for example `checkout-17-1-cancel`, and emits `StartCancellationVoid`. The claim id keys the void's result, not the consumer's operation row: `orderable-laravel` stores voids under their own short ids and idempotency keys, so a retried void gets a fresh key, and names the claim id in every follow-up. The id is derived from the session, so the consumer can rebuild it from the state, and it never collides with another session's: the attempt number is the decimal before `-cancel` and the session id is everything before that. The session stays `Paying` until the void settles:
 
 - `VoidSucceeded` under that claim: the attempt ends `Cancelled`, the session ends `Cancelled` with `[Attempt { n, UnwindProvisionalOrder }, ReleaseHolds]`. The lifecycle emits nothing for a void under a `Cancellation` claim, so the session unwinds the provisional order itself.
 - `FoundCaptured { captured }` under that claim: the provider captured after all. The attempt ends `Cancelled` with `StartCompensationRefund { amount: captured, provider_tx_id }` ([decision 0009](../decisions/0009-lifecycle-replay-and-claim-fixes.md)), and the session ends `Cancelled` with `UnwindProvisionalOrder` and `ReleaseHolds` after it.

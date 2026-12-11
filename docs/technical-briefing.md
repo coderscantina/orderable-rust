@@ -11,7 +11,7 @@ Revision 2, 2026-12-11. Revision 1 (2026-12-10) described the pure core only; [d
 | `orderable` | Pure core: pricing, quotes, refunds, lifecycle machines and the checkout session (`orderable::session`). Zero runtime dependencies. | None |
 | `orderable-provider` | `Provider` trait, shared types and the `HttpClient` seam that separates `NotSent` from `Ambiguous`. | Optional `reqwest` |
 | `orderable-stripe`, `orderable-paypal`, `orderable-mpay24` | Provider adapters: PaymentIntents, Orders v2, mPAY24 cards over SOAP. Evidence only from provider API responses. | HTTPS |
-| `orderable-laravel` | Laravel Rust 0.2 integration: migrations, `Checkout` service, outbox runner, webhook and return routes, reconciliation and expiry jobs. | Database, queue |
+| `orderable-laravel` | Laravel Rust 0.3 integration: migrations, `Checkout` service, outbox runner, webhook and return routes, reconciliation and expiry jobs. | Database, queue |
 
 The rest of this document describes the core crate. The adapters' contracts are [providers.md](contracts/providers.md), [session.md](contracts/session.md) and [laravel.md](contracts/laravel.md).
 
@@ -61,7 +61,7 @@ Revision 2 moves checkout sessions into the core and provider SDK work, webhook 
 ### Module layout
 
 ```text
-src/
+crates/orderable/src/
   lib.rs             crate docs, public re-exports for pricing core
   error.rs           Error enum (std::error::Error + Display)
   money.rs           Currency, Money (checked ops, same-currency checks)
@@ -75,6 +75,8 @@ src/
     attempt.rs       AttemptMode, AttemptState, AttemptEvent, transition()
     operation.rs     OperationKind, OperationState, OperationEvent, transition()
     cancellation.rs  CancellationState, CancellationEvent, transition()
+  session/
+    mod.rs           SessionState, SessionStage, SessionEvent, SessionEffect, transition_session()
 ```
 
 ### Core types and invariants

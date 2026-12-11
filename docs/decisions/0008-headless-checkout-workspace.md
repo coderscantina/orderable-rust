@@ -1,6 +1,6 @@
 # 0008: Headless checkout workspace with adapter crates
 
-Status: Adopted by Mike on 2026-12-11. Supersedes the scope parts of [decision 0001](0001-pure-pricing-and-lifecycle-core.md) listed below; 0001's purity rule still holds for the `orderable` core crate.
+Status: Adopted by Mike on 2026-12-11. [Decision 0010](0010-final-hardening-round.md) moves `orderable-laravel` from Laravel Rust 0.2 to 0.3. Supersedes the scope parts of [decision 0001](0001-pure-pricing-and-lifecycle-core.md) listed below; 0001's purity rule still holds for the `orderable` core crate.
 
 ## Problem
 

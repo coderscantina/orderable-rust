@@ -1,6 +1,6 @@
 # Orderable agent guide
 
-`orderable` is a small, framework-agnostic Rust crate (MIT, crates.io) for exact order pricing and pure payment lifecycle state transitions. It modernizes Mike's PHP library neon-orderable without turning into a payments platform. Its first consumer is a tour ticketing platform on Laravel Rust.
+`orderable` is a headless checkout workspace (MIT, crates.io): a pure core crate for exact order pricing, payment lifecycle state machines and checkout sessions, plus adapter crates for Stripe, PayPal, mPAY24 and Laravel Rust. It modernizes Mike's PHP library neon-orderable. Its first consumer is a tour ticketing platform moving to Laravel Rust.
 
 ## Start here
 
