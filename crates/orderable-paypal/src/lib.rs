@@ -305,7 +305,9 @@ impl<C: HttpClient> PayPal<C> {
             .ok_or(ProviderError::Ambiguous)?;
         let [unit] =
             <[_; 1]>::try_from(order.purchase_units).map_err(|_| ProviderError::Mismatch)?;
-        let mut captures = unit.payments.captures.into_iter();
+        let mut captures = unit.payments.captures.into_iter().filter(|capture| {
+            !matches!(capture.status.as_str(), "DECLINED" | "FAILED" | "CANCELLED")
+        });
         match (captures.next(), captures.next()) {
             (capture, None) => Ok(capture),
             _ => Err(ProviderError::InvalidRequest),

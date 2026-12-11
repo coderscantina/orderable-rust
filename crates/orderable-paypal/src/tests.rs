@@ -872,6 +872,41 @@ async fn a_refund_of_an_authorization_refunds_its_capture() {
 }
 
 #[tokio::test]
+async fn refund_by_authorization_ignores_earlier_declined_captures() {
+    let mut declined = fixture_json("capture.json");
+    declined["id"] = json!("DECLINED_CAP_1");
+    declined["status"] = json!("DECLINED");
+    let mut order = fixture_json("order_authorized.json");
+    order["purchase_units"][0]["payments"]["captures"] =
+        json!([declined, fixture_json("capture.json")]);
+    let paypal = paypal(vec![
+        token(),
+        answer(404, fixture("not_found.json")),
+        ok("authorization.json"),
+        ok_json(&order),
+        ok("refund.json"),
+    ]);
+
+    let refunded = paypal
+        .refund(&RefundRequest {
+            provider_tx_id: "0AW2184448108334S".into(),
+            amount: eur(2_550),
+            idempotency_key: "op-refund".into(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        refunded.provider_op_ref.as_deref(),
+        Some("1JU08902781691411")
+    );
+    assert_eq!(
+        path(&paypal.calls()[3]),
+        "/v2/payments/captures/2GG279541U471931P/refund"
+    );
+}
+
+#[tokio::test]
 async fn operations_already_done_elsewhere_are_ambiguous() {
     let paypal = paypal(vec![
         token(),
