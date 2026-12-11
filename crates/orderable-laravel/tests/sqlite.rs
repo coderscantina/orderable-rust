@@ -127,6 +127,16 @@ async fn a_failed_cancellation_void_is_retried(app: Application) {
     common::a_failed_cancellation_void_is_retried(app).await;
 }
 
+#[laravel::test(app = sqlite)]
+async fn a_cancellation_void_that_finds_a_capture_refunds_it(app: Application) {
+    common::a_cancellation_void_that_finds_a_capture_refunds_it(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_the_provider_released_expires(app: Application) {
+    common::an_old_authorization_the_provider_released_expires(app).await;
+}
+
 /// SQLite only: a trigger that drops every versioned session write stands
 /// in for other writers winning each version check.
 #[laravel::test(app = sqlite)]

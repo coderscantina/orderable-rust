@@ -218,3 +218,21 @@ async fn an_authorized_session_is_cancelled_in_one_step(app: Application) {
 async fn a_failed_cancellation_void_is_retried(app: Application) {
     common::a_failed_cancellation_void_is_retried(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_cancellation_void_that_finds_a_capture_refunds_it(app: Application) {
+    common::a_cancellation_void_that_finds_a_capture_refunds_it(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_old_authorization_the_provider_released_expires(app: Application) {
+    common::an_old_authorization_the_provider_released_expires(app).await;
+}

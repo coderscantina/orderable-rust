@@ -1170,3 +1170,57 @@ pub async fn a_failed_cancellation_void_is_retried(app: Application) {
     assert_eq!(again.expect_err("the session is cancelled").status(), 409);
     assert_eq!(app.resolve::<Recorder>().await.count(released), 1);
 }
+
+pub async fn a_cancellation_void_that_finds_a_capture_refunds_it(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    fake.set_outcome(ProviderOutcome::Paid);
+
+    checkout.cancel("checkout-17").await.unwrap();
+
+    let cancelled = session(&checkout, "checkout-17").await;
+    assert_eq!(cancelled.stage, SessionStage::Cancelled);
+    assert!(matches!(
+        cancelled.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 1);
+    app.assert_database_has(
+        "orderable_compensations",
+        json!({ "kind": "refund", "provider_tx_id": "pay_checkout-17-1" }),
+    )
+    .await;
+    let hooks = app.resolve::<Recorder>().await;
+    assert_eq!(hooks.count(unwound), 1);
+    assert_eq!(hooks.count(released), 1);
+}
+
+pub async fn an_old_authorization_the_provider_released_expires(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.set_outcome(ProviderOutcome::Cancelled);
+    fake.void_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    let expired = session(&checkout, "checkout-17").await;
+    assert_eq!(expired.stage, SessionStage::Expired);
+    assert!(matches!(
+        expired.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    assert_eq!(app.resolve::<Recorder>().await.count(released), 1);
+}

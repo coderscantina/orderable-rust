@@ -5,8 +5,8 @@ use laravel::db::{self, Transaction};
 use laravel::time::ToSpan;
 use orderable::Money;
 use orderable::lifecycle::{
-    AttemptEvent, AttemptMode, AttemptState, ClaimKind, OperationEvent, OperationKind,
-    OperationState, ProviderOutcome, TransitionError, transition_operation,
+    AttemptEvent, AttemptMode, AttemptState, ClaimKind, ExpectedPayment, OperationEvent,
+    OperationKind, OperationState, ProviderOutcome, TransitionError, transition_operation,
 };
 use orderable::session::{SessionEvent, SessionStage};
 use orderable_provider::{
@@ -16,8 +16,8 @@ use orderable_provider::{
 };
 
 use crate::checkout::{
-    Checkout, CheckoutError, attempt_number, confirming, evidence_event, provider_failed, refused,
-    resolve_operations,
+    Checkout, CheckoutError, attempt, attempt_number, confirming, evidence_event, provider_failed,
+    refused, resolve_operations,
 };
 use crate::hooks::AppEffect;
 use crate::store::{self, NewOperation, OperationRequest, OperationRow};
@@ -142,7 +142,7 @@ impl Checkout {
             Dispatched::Settled => return Ok(true),
         };
         let answer = self.send(&row).await?;
-        let recording = recording(&row, answer);
+        let recording = self.check_failed_void(&row, recording(&row, answer)).await;
         self.record(Some(effect_id), &row, OperationState::Sending, recording)
             .await
             .map(|_| true)
@@ -550,7 +550,106 @@ impl Checkout {
             provider_op_ref: result.provider_op_ref,
             redirect_url: None,
         };
+        let recording = self.check_failed_void(row, recording).await;
         self.record(None, row, state, recording).await
+    }
+
+    /// A claimed void that failed: looks the payment up before its claim
+    /// hears of it, since a void fails too when the provider already
+    /// released the authorization (Stripe after seven days) or someone
+    /// captured it. The operation keeps the provider's answer; only the
+    /// follow-up changes, see `void_lookup`. A failed lookup is
+    /// reported and the failure goes through.
+    async fn check_failed_void(&self, row: &OperationRow, recording: Recording) -> Recording {
+        let Recording::Apply {
+            event,
+            provider_op_ref,
+            redirect_url,
+            follow_up,
+        } = recording
+        else {
+            return recording;
+        };
+        let follow_up = match follow_up {
+            Some(SessionEvent::Attempt {
+                number,
+                event: AttemptEvent::ClaimedOperationFailed { operation_id },
+            }) if matches!(row.request, OperationRequest::Void { .. }) => {
+                let event = match self
+                    .void_lookup(&row.session_id, number, &operation_id)
+                    .await
+                {
+                    Ok(Some(found)) => found,
+                    Ok(None) => AttemptEvent::ClaimedOperationFailed { operation_id },
+                    Err(error) => {
+                        laravel::report(error.context(format!(
+                            "void {} failed and the payment lookup after it too",
+                            row.id
+                        )));
+                        AttemptEvent::ClaimedOperationFailed { operation_id }
+                    }
+                };
+                Some(SessionEvent::Attempt { number, event })
+            }
+            follow_up => follow_up,
+        };
+        Recording::Apply {
+            event,
+            provider_op_ref,
+            redirect_url,
+            follow_up,
+        }
+    }
+
+    /// What a failed void under claim `claim_id` means once attempt
+    /// `number`'s payment is looked up: `VoidSucceeded` when the provider
+    /// reports it cancelled, `FoundCaptured` when it reports it captured
+    /// under a `Cancellation` or `Expiry` claim (a `Void` claim is released
+    /// and the next lookup pays the session), `None` for a plain failure.
+    /// A failed cancellation void is reported, since the session keeps its
+    /// holds until [`Checkout::retry_cancel`].
+    async fn void_lookup(
+        &self,
+        session_id: &str,
+        number: u32,
+        claim_id: &str,
+    ) -> laravel::Result<Option<AttemptEvent>> {
+        let (state, found) = self.look_up(session_id, number, None).await?;
+        let Ok(AttemptState::Authorized {
+            expected,
+            claim: Some(claim),
+            ..
+        }) = attempt(&state, number)
+        else {
+            return Ok(None);
+        };
+        if claim.operation_id != claim_id {
+            return Ok(None);
+        }
+        let event = match found.map(|(evidence, _)| evidence) {
+            Some(evidence) if evidence.outcome == ProviderOutcome::Cancelled => {
+                same_payment(&evidence, expected)?;
+                Some(AttemptEvent::VoidSucceeded {
+                    operation_id: claim_id.to_owned(),
+                })
+            }
+            Some(evidence)
+                if evidence.outcome == ProviderOutcome::Paid && claim.kind != ClaimKind::Void =>
+            {
+                same_payment(&evidence, expected)?;
+                Some(AttemptEvent::FoundCaptured {
+                    captured: evidence.amount,
+                })
+            }
+            _ => None,
+        };
+        if event.is_none() && claim.kind == ClaimKind::Cancellation {
+            laravel::report(laravel::Error::msg(format!(
+                "the void of cancelled checkout session {session_id} failed; \
+                 it stays paying with its holds until Checkout::retry_cancel voids it"
+            )));
+        }
+        Ok(event)
     }
 
     async fn after_reconcile(&self, session_id: &str, recorded: laravel::Result<usize>) {
@@ -631,7 +730,9 @@ impl Checkout {
     /// `Expiry` claim and a claimed `void` go through the outbox like
     /// [`Checkout::void`]: `VoidSucceeded` cancels the attempt and the
     /// session is quoted again for `Expire`, and `ClaimedOperationFailed`
-    /// releases the claim for the next pass. An attempt under another claim
+    /// releases the claim for the next pass. A void that fails because the
+    /// provider already released the authorization still cancels it, see
+    /// `check_failed_void`. An attempt under another claim
     /// waits and moves to the back of the queue.
     async fn expire_authorization(&self, session_id: &str) -> laravel::Result<()> {
         let state = self
@@ -664,14 +765,7 @@ impl Checkout {
             .await?;
             return Ok(());
         };
-        if evidence.reference != expected.reference
-            || evidence.account != expected.account
-            || evidence.amount.currency() != expected.amount.currency()
-        {
-            return Err(laravel::Error::msg(
-                "the provider reports a capture that does not match the authorization",
-            ));
-        }
+        same_payment(&evidence, expected)?;
         let claim = AttemptEvent::AcquireClaim {
             operation_id: store::new_operation_id(),
             kind: ClaimKind::Expiry,
@@ -821,6 +915,21 @@ impl Checkout {
         store::update_operation(tx, &id, sending, None, None).await?;
         Ok(CancelQueue::Queued(number, Box::new(row)))
     }
+}
+
+/// Checks that a lookup's evidence is about the authorization `expected`
+/// describes: its reference, account and currency. A mismatch is a `500`,
+/// so it reaches the reporters.
+fn same_payment(evidence: &VerifiedEvidence, expected: &ExpectedPayment) -> laravel::Result<()> {
+    if evidence.reference != expected.reference
+        || evidence.account != expected.account
+        || evidence.amount.currency() != expected.amount.currency()
+    {
+        return Err(laravel::Error::msg(
+            "the provider reports a payment that does not match the authorization",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `queue_cancel` queued a provider cancel for an abandoned attempt.
