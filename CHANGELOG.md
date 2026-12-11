@@ -14,5 +14,5 @@ First release.
 - `Quote`: an immutable, validated result with lines, portions, line discounts, tax components and `tax_totals()` grouped by tax id. Every amount accessor returns `Money` in the quote currency.
 - `diff()`: structured `QuoteChange`s between a stored and a recomputed quote.
 - `allocate_refund()`: exact refund and partial-capture amounts by line quantity against a frozen quote, per line and per tax id (`RefundTaxTotal`). Even splits refund even gross amounts.
-- `lifecycle`: pure state machines for payment attempts (`transition_attempt`), outbound provider operations (`transition_operation`) and cancellations (`transition_cancellation`), with verified evidence matching, claims on authorized attempts and late-payment compensation.
+- `lifecycle`: pure state machines for payment attempts (`transition_attempt`), outbound provider operations (`transition_operation`) and cancellations (`transition_cancellation`), with verified evidence matching, claims on authorized attempts, late-payment compensation, a refund for an authorization found captured under a cancellation, and idempotent settlements, refunds and obligations keyed by id.
 - `serde` feature, off by default: float-free JSON for money, rates, quotes (`schema_version` 1, invariants re-checked on load), quote changes and lifecycle states, events and effects.

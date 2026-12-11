@@ -15,13 +15,16 @@
 //! let (applied, _) = transition_cancellation(&recorded, CancellationEvent::Apply)?;
 //! let (settled, _) = transition_cancellation(
 //!     &applied,
-//!     CancellationEvent::ObligationSucceeded { amount: Money::new(1_000, eur) },
+//!     CancellationEvent::ObligationSucceeded {
+//!         amount: Money::new(1_000, eur),
+//!         operation_id: "refund_1".into(),
+//!     },
 //! )?;
 //! assert!(matches!(settled, CancellationState::Settled { .. }));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use super::{TransitionError, add_within};
+use super::{Keyed, TransitionError, record, replayed, sum};
 use crate::Money;
 
 /// The state of a cancellation.
@@ -50,13 +53,19 @@ pub enum CancellationState {
     Applied {
         /// Money to void or refund.
         obligations_total: Money,
-        /// Money voided or refunded so far, never above `obligations_total`.
-        obligations_settled: Money,
+        /// Succeeded voids or refunds by operation id. Their sum,
+        /// [`CancellationState::obligations_settled`], never exceeds
+        /// `obligations_total`.
+        settled_obligations: Keyed,
     },
-    /// Every financial obligation succeeded. Terminal.
+    /// Every financial obligation succeeded. Terminal apart from replays.
     Settled {
         /// Money voided or refunded.
         obligations_total: Money,
+        /// Succeeded voids or refunds by operation id, carried over from
+        /// `Applied` so a replayed obligation stays a no-op. Empty when the
+        /// total was zero.
+        settled_obligations: Keyed,
     },
 }
 
@@ -66,7 +75,10 @@ pub enum CancellationState {
 /// use orderable::lifecycle::CancellationEvent;
 /// use orderable::{Currency, Money};
 ///
-/// let event = CancellationEvent::ObligationSucceeded { amount: Money::new(500, Currency::new("EUR", 2)?) };
+/// let event = CancellationEvent::ObligationSucceeded {
+///     amount: Money::new(500, Currency::new("EUR", 2)?),
+///     operation_id: "refund_1".into(),
+/// };
 /// assert_ne!(event, CancellationEvent::Apply);
 /// # Ok::<(), orderable::Error>(())
 /// ```
@@ -85,7 +97,48 @@ pub enum CancellationEvent {
     ObligationSucceeded {
         /// Amount voided or refunded.
         amount: Money,
+        /// The void or refund operation, the idempotency key.
+        operation_id: String,
     },
+}
+
+impl CancellationState {
+    /// Money voided or refunded so far, the sum of `settled_obligations` on
+    /// `Applied` or `Settled`. `None` on `Recorded` or when a
+    /// stored entry is not positive, is in another currency, or the sum does
+    /// not fit `i64`.
+    ///
+    /// ```
+    /// use orderable::lifecycle::{CancellationEvent, CancellationState, transition_cancellation};
+    /// use orderable::{Currency, Money};
+    ///
+    /// let eur = Currency::new("EUR", 2)?;
+    /// let recorded = CancellationState::Recorded { obligations_total: Money::new(1_000, eur) };
+    /// let (applied, _) = transition_cancellation(&recorded, CancellationEvent::Apply)?;
+    /// let refund = CancellationEvent::ObligationSucceeded {
+    ///     amount: Money::new(400, eur),
+    ///     operation_id: "refund_1".into(),
+    /// };
+    /// let (applied, _) = transition_cancellation(&applied, refund.clone())?;
+    /// // A replayed obligation is not counted twice.
+    /// let (applied, effects) = transition_cancellation(&applied, refund)?;
+    /// assert!(effects.is_empty());
+    /// assert_eq!(applied.obligations_settled(), Some(Money::new(400, eur)));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn obligations_settled(&self) -> Option<Money> {
+        match self {
+            Self::Applied {
+                obligations_total,
+                settled_obligations,
+            }
+            | Self::Settled {
+                obligations_total,
+                settled_obligations,
+            } => sum(settled_obligations, obligations_total.currency()).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// Work the consumer runs after persisting a transition.
@@ -113,7 +166,10 @@ pub enum CancellationEffect {
 /// Applies `event` to a cancellation and returns the next state and the
 /// effects to run. Pairs outside the table return
 /// [`TransitionError::InvalidTransition`]; an obligation above what remains
-/// returns [`TransitionError::OverSettlement`].
+/// returns [`TransitionError::OverSettlement`]. Obligations are keyed by
+/// operation id: a replay with the same amount changes nothing, also after
+/// the cancellation settled; with another amount it returns
+/// [`TransitionError::InvalidTransition`].
 ///
 /// ```
 /// use orderable::lifecycle::{CancellationEffect, CancellationEvent, CancellationState, transition_cancellation};
@@ -140,14 +196,17 @@ pub fn transition_cancellation(
                 Err(TransitionError::InvalidTransition)
             } else if obligations_total.is_zero() {
                 Ok((
-                    S::Settled { obligations_total },
+                    S::Settled {
+                        obligations_total,
+                        settled_obligations: Keyed::new(),
+                    },
                     vec![Fx::ApplyOrderCancellation],
                 ))
             } else {
                 Ok((
                     S::Applied {
                         obligations_total,
-                        obligations_settled: Money::new(0, obligations_total.currency()),
+                        settled_obligations: Keyed::new(),
                     },
                     vec![Fx::ApplyOrderCancellation, Fx::QueueObligationOperations],
                 ))
@@ -156,26 +215,54 @@ pub fn transition_cancellation(
         (
             S::Applied {
                 obligations_total,
-                obligations_settled,
+                settled_obligations,
             },
-            E::ObligationSucceeded { amount },
+            E::ObligationSucceeded {
+                amount,
+                operation_id,
+            },
         ) => {
             let obligations_total = *obligations_total;
-            let obligations_settled = add_within(*obligations_settled, amount, obligations_total)?;
+            let Some((settled_obligations, obligations_settled)) =
+                record(settled_obligations, operation_id, amount, obligations_total)?
+            else {
+                return Ok((state.clone(), vec![]));
+            };
             if obligations_settled == obligations_total {
                 Ok((
-                    S::Settled { obligations_total },
+                    S::Settled {
+                        obligations_total,
+                        settled_obligations,
+                    },
                     vec![Fx::MarkCancellationSettled],
                 ))
             } else {
                 Ok((
                     S::Applied {
                         obligations_total,
-                        obligations_settled,
+                        settled_obligations,
                     },
                     vec![],
                 ))
             }
+        }
+        (
+            S::Settled {
+                obligations_total,
+                settled_obligations,
+            },
+            E::ObligationSucceeded {
+                amount,
+                operation_id,
+            },
+        ) => {
+            replayed(
+                settled_obligations,
+                &operation_id,
+                amount,
+                obligations_total.currency(),
+            )?;
+            Ok((state.clone(), vec![]))
         }
         _ => Err(TransitionError::InvalidTransition),
     }
