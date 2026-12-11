@@ -38,6 +38,18 @@ fn sending_follows_the_provider_answer() {
 }
 
 #[test]
+fn a_request_that_never_left_queues_again() {
+    assert_eq!(step(S::Sending, E::NotSent), Ok((S::Queued, vec![])));
+    for state in [S::Queued, S::Pending, S::Succeeded, S::Failed, S::Unknown] {
+        assert_eq!(
+            step(state, E::NotSent),
+            Err(TransitionError::InvalidTransition),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
 fn timeout_or_ambiguous_send_becomes_unknown() {
     assert_eq!(
         step(S::Sending, E::TimeoutOrAmbiguous),

@@ -398,7 +398,7 @@ proptest! {
     }
 
     #[test]
-    fn operation_safety_invariants_hold(events in prop::collection::vec((0u8..8, any::<bool>()), 0..30)) {
+    fn operation_safety_invariants_hold(events in prop::collection::vec((0u8..9, any::<bool>()), 0..30)) {
         let mut state = OperationState::Queued;
         let mut dispatched = false;
         for (kind, succeeded) in events {
@@ -410,11 +410,16 @@ proptest! {
                 4 => OperationEvent::TimeoutOrAmbiguous,
                 5 => OperationEvent::ReconcileSucceeded,
                 6 => OperationEvent::ReconcileFailed,
+                7 => OperationEvent::NotSent,
                 _ => OperationEvent::OperatorResolved { succeeded },
             };
             let result = transition_operation(&state, event);
 
-            // 3. Only Queued accepts Dispatch, so an operation is sent once.
+            // 3. Only Queued accepts Dispatch, so an operation is sent once,
+            // unless the transport proved the send never left.
+            if event == OperationEvent::NotSent && result.is_ok() {
+                dispatched = false;
+            }
             if event == OperationEvent::Dispatch {
                 if state == OperationState::Queued {
                     prop_assert!(!dispatched);

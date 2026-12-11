@@ -2,7 +2,8 @@
 //! audited offline entry.
 //!
 //! An operation is dispatched at most once. A timed-out or ambiguous send
-//! becomes `Unknown` and is reconciled, never resent.
+//! becomes `Unknown` and is reconciled, never resent. The one way back to
+//! `Queued` is `NotSent`, for a request the transport proves never left.
 //!
 //! ```
 //! use orderable::lifecycle::{OperationEvent, OperationState, TransitionError, transition_operation};
@@ -97,6 +98,9 @@ pub enum OperationState {
 pub enum OperationEvent {
     /// The consumer is about to send the call.
     Dispatch,
+    /// The transport proves the request never left (connect failure, DNS,
+    /// local validation), so the operation may be sent again.
+    NotSent,
     /// The provider accepted the call for asynchronous processing.
     ProviderAccepted,
     /// The provider reported success.
@@ -162,6 +166,7 @@ pub fn transition_operation(
             return Ok((S::Sending, vec![OperationEffect::PersistBeforeSend]));
         }
         (_, E::Dispatch) => return Err(TransitionError::AlreadyDispatched),
+        (S::Sending, E::NotSent) => S::Queued,
         (S::Sending, E::TimeoutOrAmbiguous) => {
             return Ok((S::Unknown, vec![OperationEffect::ScheduleReconciliation]));
         }

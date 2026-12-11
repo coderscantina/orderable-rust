@@ -41,8 +41,8 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 
 | Variant | Meaning | Consumer action |
 | --- | --- | --- |
-| `NotSent` | The request never left (connect failure, DNS, local validation). | Safe to retry with the same key. |
-| `Ambiguous` | Sent, outcome unknown (timeout, connection reset, 5xx after send, Stripe 409 because a concurrent request holds the idempotency key). | `SendAmbiguous` / `TimeoutOrAmbiguous`, then reconcile with a lookup. Never treat as failure. |
+| `NotSent` | The request never left (connect failure, DNS, local validation). | `OperationEvent::NotSent` back to `Queued`; safe to send again with the same key. |
+| `Ambiguous` | Sent, outcome unknown (timeout, connection reset, 5xx after send, Stripe 409 because a concurrent request holds the idempotency key). | `TimeoutOrAmbiguous`, then reconcile: a lookup, or for `start` the same `start` again (see [adapter rules](#adapter-rules)). Never treat as failure. |
 | `Declined { code: String }` | The provider definitely refused. | `ProviderFailed`, or a `Failed` outcome. |
 | `InvalidRequest` | The request breaks the adapter's or provider's rules. | Bug; do not retry unchanged. |
 | `Unauthorized` | Credentials rejected. | Configuration problem. |
@@ -62,5 +62,6 @@ Methods return boxed futures, so `dyn Provider` works and no `async-trait` depen
 - Configuration structs take secrets as values the caller loads; adapters read no environment variables outside `#[ignore]` sandbox tests.
 - Every network call has a timeout. A timeout after the request was written is `Ambiguous`.
 - Idempotency keys go to the provider wherever it supports them (Stripe `Idempotency-Key`, PayPal `PayPal-Request-Id`). Providers without them (mPAY24) rely on the `Operation` machine never resending an operation in `Sending` or `Unknown`, and on a lookup before any retry. mPAY24 allows one credit per transaction.
+- `start` never moves money and must be idempotent by `idempotency_key`, so the consumer reconciles an ambiguous start by calling `start` again with the same key until it answers. Stripe creates an unconfirmed PaymentIntent under `Idempotency-Key`, PayPal creates an order under `PayPal-Request-Id`, and both replay the first answer. mPAY24's `SelectPayment` only opens a payment page; its `provider_ref` is the reference (`Tid`) itself, so a repeated start names the same payment.
 - `ExpectedPayment.reference` must be unique per attempt. The session gives `{session_id}-{n}`; mPAY24 uses it as `Tid` and PayPal as `custom_id`.
 - Unit tests run against recorded fixtures through a fake HTTP transport. Live sandbox tests are `#[ignore]`.

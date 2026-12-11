@@ -1,0 +1,40 @@
+[package]
+name = "orderable-laravel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Laravel Rust integration for orderable: checkout sessions on the database, provider webhook and return routes, an effect outbox, reconciliation and expiry jobs"
+documentation = "https://docs.rs/orderable-laravel"
+readme = "README.md"
+keywords = ["payments", "checkout", "laravel", "orderable"]
+categories = ["finance", "web-programming"]
+include = [
+    "/src/**",
+    "/database/migrations/**",
+    "/build.rs",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/Cargo.toml",
+]
+
+[dependencies]
+orderable = { workspace = true, features = ["serde"] }
+orderable-provider.workspace = true
+laravel-rust = { version = "0.2", default-features = false, features = ["database"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+# Laravel Rust 0.2 compiles its database layer only with a driver. An app
+# turns its driver on through its own `laravel-rust` dependency; these
+# features are for building this crate alone, such as for docs.
+mysql = ["laravel-rust/database-mysql"]
+sqlite = ["laravel-rust/database-sqlite"]
+
+[dev-dependencies]
+laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite", "database-mysql"] }
+tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

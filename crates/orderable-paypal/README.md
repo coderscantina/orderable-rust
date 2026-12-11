@@ -22,7 +22,7 @@ let paypal = PayPal::new(
 | `lookup_operation` | `GET` of the refund, capture or authorization |
 | `verify_webhook` | `POST /v1/notifications/verify-webhook-signature` |
 
-Every POST sends the idempotency key as `PayPal-Request-Id` and asks for `Prefer: return=representation`.
+Every POST sends the idempotency key as `PayPal-Request-Id` and asks for `Prefer: return=representation`. Creating an order moves no money, and PayPal answers a resend of `start` with the same `PayPal-Request-Id` with the same order.
 
 ## Behavior worth knowing
 

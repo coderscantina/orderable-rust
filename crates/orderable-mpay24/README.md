@@ -85,10 +85,10 @@ Other operation kinds are `InvalidRequest`.
 
 mPAY24 takes no idempotency keys, so the adapter can't pass the operation id along. Double sends are avoided on the consumer side:
 
-- The `Operation` machine never dispatches an operation twice. One in `Sending` or `Unknown` is reconciled with `lookup_operation`, never resent.
+- The `Operation` machine never dispatches an operation twice. One in `Sending` or `Unknown` is reconciled with `lookup_operation`, never resent. `start` is the exception, see below.
 - After `Ambiguous`, look up before queuing a new operation. A capture is done once `STATUS` is `BILLED`, a void once it is `REVERSED`, a refund once it is `CREDITED`.
 - mPAY24 allows one credit per transaction. A second partial refund can't be told apart from the first by `TransactionStatus`, so treat refunds as one per payment.
-- `SelectPayment` only opens a payment page and moves no money, so a repeated start is harmless.
+- `SelectPayment` only opens a payment page and moves no money, and `provider_ref` is the `Tid`, the attempt reference itself. A repeated start is harmless and names the same payment, so the consumer resends an ambiguous start.
 
 ## Errors
 

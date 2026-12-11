@@ -15,7 +15,9 @@
 //!
 //! mPAY24 takes no idempotency keys. The consumer's `Operation` machine
 //! never resends an operation in `Sending` or `Unknown`; it reconciles with
-//! `lookup_operation` instead. See the crate README for the full mapping.
+//! `lookup_operation` instead. `start` is the exception: `SelectPayment`
+//! moves no money and `provider_ref` is the `Tid` itself, so an ambiguous
+//! start is sent again. See the crate README for the full mapping.
 //!
 //! ```
 //! use std::time::Duration;
