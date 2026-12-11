@@ -250,6 +250,23 @@ pub(crate) async fn save_session(
     Ok(())
 }
 
+/// Dates when the session's last attempt became `Authorized`, which the
+/// authorization expiry counts from; `None` clears it once the attempt left
+/// `Authorized`.
+pub(crate) async fn set_authorized_at(
+    tx: &mut Transaction<'_>,
+    id: &str,
+    at: Option<ZonedDateTime>,
+) -> laravel::Result<()> {
+    db::query!(
+        tx,
+        "UPDATE orderable_sessions SET authorized_at = {at} WHERE id = {id}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
 /// A new operation id, a ULID. It is also the provider idempotency key.
 pub(crate) fn new_operation_id() -> String {
     laravel::str::ulid().to_string()

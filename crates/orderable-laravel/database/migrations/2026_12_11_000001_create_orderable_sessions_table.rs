@@ -7,6 +7,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.json("state");
             table.string("stage").length(16).index();
             table.big_integer("version");
+            table.timestamp("authorized_at").nullable();
             table.timestamps();
         })
         .await

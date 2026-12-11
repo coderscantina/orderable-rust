@@ -107,6 +107,16 @@ async fn unsettled_confirms_and_cancels_are_reported(app: Application) {
     common::unsettled_confirms_and_cancels_are_reported(app).await;
 }
 
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_is_voided(app: Application) {
+    common::an_old_authorization_is_voided(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_old_authorization_already_captured_is_paid(app: Application) {
+    common::an_old_authorization_already_captured_is_paid(app).await;
+}
+
 /// SQLite only: a trigger that drops every versioned session write stands
 /// in for other writers winning each version check.
 #[laravel::test(app = sqlite)]

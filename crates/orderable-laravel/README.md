@@ -28,11 +28,11 @@ Enable your database driver on your app's own `laravel-rust` dependency (`databa
 
 `OrderableServiceProvider` registers:
 
-- the config section `OrderableConfig`: `ORDERABLE_RETURN_REDIRECT` (required, `{session}` becomes the session id), `ORDERABLE_SESSION_TTL` (minutes, default 60) and `ORDERABLE_SENDING_TIMEOUT` (minutes, default 10);
+- the config section `OrderableConfig`: `ORDERABLE_RETURN_REDIRECT` (required, `{session}` becomes the session id), `ORDERABLE_SESSION_TTL` (minutes, default 60), `ORDERABLE_SENDING_TIMEOUT` (minutes, default 10) and `ORDERABLE_AUTH_TTL` (minutes, default 4320, three days);
 - four migrations: `orderable_sessions`, `orderable_operations`, `orderable_compensations` and `orderable_effects`;
 - the routes, outside the `web` and `api` groups;
 - the `Checkout` singleton;
-- the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` cancels attempts the customer abandoned with their provider before it expires the session.
+- the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` voids authorizations nobody captured within `ORDERABLE_AUTH_TTL` (or marks them paid when the provider reports a capture) and cancels attempts the customer abandoned with their provider before it expires the session.
 
 ## Routes
 

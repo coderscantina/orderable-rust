@@ -67,10 +67,12 @@ impl Reconcile {
 }
 
 /// Sends `Expire` to sessions older than `ORDERABLE_SESSION_TTL` that are
-/// not paid or ended. An attempt the customer left `Pending` or
-/// `RequiresAction` is cancelled with its provider first. A session whose
-/// attempt is still active after that (`Unknown`, `Authorized`, a confirm in
-/// flight) refuses, which is reported. The service provider schedules it
+/// not paid or ended. An authorization older than `ORDERABLE_AUTH_TTL` is
+/// voided first, or paid when the provider reports it captured, and an
+/// attempt the customer left `Pending` or `RequiresAction` is cancelled with
+/// its provider. A session whose attempt is still active after that
+/// (`Unknown`, a younger `Authorized`, a confirm in flight) refuses, which is
+/// reported. The service provider schedules it
 /// every minute, with the same limits and lock as [`Reconcile`].
 ///
 /// ```no_run

@@ -33,6 +33,7 @@ The jobs' locks and the return route's rate limit live in the app's default cach
 | `ORDERABLE_RETURN_REDIRECT` | `return_redirect`: where the return route sends the customer, with `{session}` replaced by the URL-encoded session id | required |
 | `ORDERABLE_SESSION_TTL` | `session_ttl`: minutes after `open` before the expiry job sends `Expire` | 60 |
 | `ORDERABLE_SENDING_TIMEOUT` | `sending_timeout`: minutes an operation may stay `Sending` before reconciliation treats it as ambiguous | 10 |
+| `ORDERABLE_AUTH_TTL` | `auth_ttl`: minutes after the last attempt became `Authorized` before the expiry job voids it | 4320 (3 days) |
 
 ## Tables
 
@@ -46,6 +47,7 @@ Four package migrations, one table each, because MySQL commits every DDL stateme
 | `state` | JSON | `SessionState` with the core's serde shape |
 | `stage` | string(16), indexed | `quoted`, `paying`, `paid`, `expired` or `cancelled`, written with every state so the jobs can select without parsing JSON |
 | `version` | big integer | starts at 1, +1 on every write |
+| `authorized_at` | timestamp, nullable | when the last attempt became `Authorized`, null while it isn't; the authorization expiry counts from it |
 | `created_at`, `updated_at` | timestamps | `created_at` is the expiry clock; `updated_at` is the last write or reconciliation lookup, which orders the job passes |
 
 ### `orderable_operations`
@@ -110,7 +112,7 @@ Every `Checkout` call runs one database transaction:
 1. Lock the session row. A transaction that also locks an operation always locks the session first, so a webhook and a runner never deadlock. MySQL, MariaDB and PostgreSQL use `SELECT ... FOR UPDATE`. SQLite has no row locks, so the transaction opens with `UPDATE orderable_sessions SET version = version WHERE id = ?`, which takes SQLite's write lock before the read and serializes writers without the read-then-upgrade deadlock.
 2. `transition_session(state, event)`. A refusal returns the `TransitionError` as a `409` `laravel::Error` and rolls back. Nothing changes.
 3. A transition that returns the same state and no effects (a replay) writes nothing.
-4. Otherwise write `state`, `stage` and `version + 1` with `WHERE id = ? AND version = ?`. No row means another writer won: `VersionConflict`. The whole transaction reruns up to three times, then the `409` `VersionConflict` reaches the caller.
+4. Otherwise write `state`, `stage` and `version + 1` with `WHERE id = ? AND version = ?`, and set `authorized_at` to now when the last attempt became `Authorized` or to null when it left `Authorized`. No row means another writer won: `VersionConflict`. The whole transaction reruns up to three times, then the `409` `VersionConflict` reaches the caller.
 5. Record the effects in order, see [effect routing](#effect-routing).
 6. Commit, then dispatch `RunEffects { session_id }`. A failed dispatch is reported, not returned: the outbox still holds the work and reconciliation picks it up.
 
@@ -251,8 +253,9 @@ Errors are reported per item and do not stop the job.
 
 ### `ExpireSessions` (`orderable.expire_sessions`)
 
-1. Sessions in `paying` whose `created_at` is older than `session_ttl` and whose last attempt the customer abandoned: `Pending` or `RequiresAction` in `Immediate` or `Authorize` mode, with a provider payment (`provider_op_ref`) and no `confirm` in `queued`, `sending`, `pending` or `unknown`. Under the session lock, a `cancel_attempt` operation is inserted and dispatched to `Sending` in one transaction (an earlier one left `Queued` by `NotSent` is dispatched instead; one in flight makes the session wait). Then `cancel_start` with the operation id as idempotency key, recorded like any send (`Ok` is `Succeeded`, a refusal `Failed`, `Ambiguous` `Unknown`, `NotSent` back to `Queued`). Then a `lookup` of the payment, applied under the session lock: `Paid`, `Authorized`, `Failed` or `Cancelled` evidence becomes the usual evidence event (a cancelled payment cancels the attempt), and when `cancel_start` answered `Ok` and the lookup finds the payment still open or nothing, `VerifiedCancel`, since the provider then guarantees no money moves without the adapter's own confirm, or a late payment is possible and compensated. A confirm that started meanwhile blocks the `VerifiedCancel`. Otherwise the attempt waits for the next pass.
-2. Sends `Expire` to every session in `quoted` or `paying` whose `created_at` is older than `session_ttl`, which releases the holds of a session step 1 returned to `quoted`. A session still paying refuses, which is reported with the session id: an `Unknown` or `Authorized` attempt, or one with a confirm in flight, needs attention.
+1. Sessions in `paying` whose `authorized_at` is older than `auth_ttl` and whose last attempt is `Authorized` without a claim: a `lookup` of the payment first. When the provider reports it `Paid` (someone captured it outside the adapter) with the attempt's reference, account and currency, one transaction takes an `Expiry` claim and sends `FoundCaptured { captured }` with the reported amount: the attempt is `Paid` with `FinalizeOrder` and the session `Paid` with `ConvertHolds`. The claim's operation id names no operation, since nothing is sent. Otherwise `AcquireClaim { kind: Expiry }` and a claimed `void` operation, recorded like `Checkout::void`: `VoidSucceeded` cancels the attempt with `UnwindProvisionalOrder` and returns the session to `quoted`, so step 3 of this or a later pass expires it, and `ClaimedOperationFailed` releases the claim for the next pass. An attempt under another claim waits and its session moves to the back of the queue.
+2. Sessions in `paying` whose `created_at` is older than `session_ttl` and whose last attempt the customer abandoned: `Pending` or `RequiresAction` in `Immediate` or `Authorize` mode, with a provider payment (`provider_op_ref`) and no `confirm` in `queued`, `sending`, `pending` or `unknown`. Under the session lock, a `cancel_attempt` operation is inserted and dispatched to `Sending` in one transaction (an earlier one left `Queued` by `NotSent` is dispatched instead; one in flight makes the session wait). Then `cancel_start` with the operation id as idempotency key, recorded like any send (`Ok` is `Succeeded`, a refusal `Failed`, `Ambiguous` `Unknown`, `NotSent` back to `Queued`). Then a `lookup` of the payment, applied under the session lock: `Paid`, `Authorized`, `Failed` or `Cancelled` evidence becomes the usual evidence event (a cancelled payment cancels the attempt), and when `cancel_start` answered `Ok` and the lookup finds the payment still open or nothing, `VerifiedCancel`, since the provider then guarantees no money moves without the adapter's own confirm, or a late payment is possible and compensated. A confirm that started meanwhile blocks the `VerifiedCancel`. Otherwise the attempt waits for the next pass.
+3. Sends `Expire` to every session in `quoted` or `paying` whose `created_at` is older than `session_ttl`, which releases the holds of a session step 1 or 2 returned to `quoted`. A session still paying refuses, which is reported with the session id: an `Unknown` attempt, an `Authorized` one within `auth_ttl`, or one with a confirm in flight, needs attention.
 
 A payment that arrives after its attempt was cancelled reaches the webhook, whose lookup finds `Paid` or `Authorized` on a `Cancelled` attempt and sends `VerifiedLatePayment`; the compensation refunds or voids it once.
 
@@ -284,5 +287,4 @@ Integration tests run on in-memory SQLite through `#[laravel::test]` and `refres
 ## Out of scope
 
 - Cancelling an authorized session in one step. The session refuses a `Cancellation` claim through `Attempt` and refuses `Cancel` while paying, so a full cancellation is `void`, then `cancel` once the session is quoted again. Partial cancellation of an authorized attempt (a smaller capture) is `capture` with the kept amount.
-- Expiring an authorization (`Expiry` claim). An authorized session that nobody captures or voids is reported by `ExpireSessions`.
 - Resending an `Unknown` capture, refund, void, confirm or cancel_attempt. Only starts are sent again, since starting never moves money; the others end through a lookup or `resolve_operation`.

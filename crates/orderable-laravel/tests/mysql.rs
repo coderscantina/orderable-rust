@@ -182,3 +182,21 @@ async fn unexpirable_paying_sessions_do_not_starve_expiry(app: Application) {
 async fn unsettled_confirms_and_cancels_are_reported(app: Application) {
     common::unsettled_confirms_and_cancels_are_reported(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_old_authorization_is_voided(app: Application) {
+    common::an_old_authorization_is_voided(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_old_authorization_already_captured_is_paid(app: Application) {
+    common::an_old_authorization_already_captured_is_paid(app).await;
+}

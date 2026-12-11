@@ -1036,3 +1036,63 @@ pub async fn a_webhook_that_keeps_losing_the_version_check_asks_for_a_retry(
         SessionStage::Paid { .. }
     ));
 }
+
+pub async fn an_old_authorization_is_voided(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 0);
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
+    let expired = session(&checkout, "checkout-17").await;
+    assert_eq!(expired.stage, SessionStage::Expired);
+    assert!(matches!(
+        expired.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    let unwound = |effect: &SessionEffect| {
+        matches!(
+            effect,
+            SessionEffect::Attempt {
+                effect: AttemptEffect::UnwindProvisionalOrder,
+                ..
+            }
+        )
+    };
+    assert_eq!(hooks.count(unwound), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ReleaseHolds { .. })),
+        1
+    );
+}
+
+pub async fn an_old_authorization_already_captured_is_paid(app: Application) {
+    authorized(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    fake.set_outcome(ProviderOutcome::Paid);
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 0);
+    let paid = session(&checkout, "checkout-17").await;
+    assert!(matches!(paid.stage, SessionStage::Paid { .. }));
+    assert!(matches!(
+        paid.attempts[0],
+        AttemptState::Paid { captured, .. } if captured == priced().total()
+    ));
+    assert_eq!(hooks.count(finalized), 1);
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ConvertHolds { .. })),
+        1
+    );
+}

@@ -517,7 +517,7 @@ impl Checkout {
 
     /// Takes a claim of `kind` on the authorized last attempt and queues the
     /// operation `request` builds from its transaction and currency.
-    async fn claim(
+    pub(crate) async fn claim(
         &self,
         session_id: &str,
         kind: ClaimKind,
@@ -680,6 +680,11 @@ impl Checkout {
             });
         }
         store::save_session(tx, row.version, &next).await?;
+        match (authorized(&row.state), authorized(&next)) {
+            (false, true) => store::set_authorized_at(tx, session_id, Some(laravel::now())).await?,
+            (true, false) => store::set_authorized_at(tx, session_id, None).await?,
+            _ => {}
+        }
         let recorded = self.record_effects(tx, &next, effects, start).await?;
         Ok(Applied {
             state: next,
@@ -1221,6 +1226,11 @@ pub(crate) fn attempt(state: &SessionState, number: u32) -> laravel::Result<&Att
         .and_then(|number| number.checked_sub(1))
         .and_then(|index| state.attempts.get(index))
         .ok_or_else(|| refused(TransitionError::InvalidTransition))
+}
+
+/// Whether the session's last attempt is `Authorized`.
+fn authorized(state: &SessionState) -> bool {
+    matches!(state.attempts.last(), Some(AttemptState::Authorized { .. }))
 }
 
 pub(crate) fn attempt_number(count: usize) -> laravel::Result<u32> {
