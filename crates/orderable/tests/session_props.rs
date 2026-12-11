@@ -6,12 +6,14 @@ use orderable::lifecycle::{
     ProviderOutcome, VerifiedEvidence,
 };
 use orderable::session::{
-    SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
+    OrderCancellation, SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
 };
 use orderable::{
-    Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule, quote,
+    Currency, Line, Money, Quote, Rate, RefundLine, Rounding, TaxMethod, TaxPolicy, TaxRule,
+    allocate_refund, quote,
 };
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 
 const MODES: [AttemptMode; 4] = [
     AttemptMode::Immediate,
@@ -42,28 +44,46 @@ fn money(minor: i64) -> Money {
     Money::new(minor, eur())
 }
 
-fn priced(tour: i64, lunch: i64) -> Quote {
+/// A quote of `(key, quantity, unit price)` lines.
+fn quoted(lines: &[(&str, u32, i64)]) -> Quote {
     let vat = TaxRule {
         id: "vat_20".into(),
         rate: Rate::percent("20").unwrap(),
         method: TaxMethod::Extract,
         label: "20% VAT".into(),
     };
-    let line = |key: &str, quantity, unit| Line {
-        key: key.into(),
-        quantity,
-        unit_gross: money(unit),
-        tax: TaxPolicy::Inclusive(vat.clone()),
-        discount_base_cap: None,
-    };
-    let lines = [line("tour", 2, tour), line("lunch", 1, lunch)];
+    let lines: Vec<_> = lines
+        .iter()
+        .map(|&(key, quantity, unit)| Line {
+            key: key.into(),
+            quantity,
+            unit_gross: money(unit),
+            tax: TaxPolicy::Inclusive(vat.clone()),
+            discount_base_cap: None,
+        })
+        .collect();
     quote(eur(), Rounding::PerUnit, &lines, &[]).unwrap()
+}
+
+fn priced(tour: i64, lunch: i64) -> Quote {
+    quoted(&[("tour", 2, tour), ("lunch", 1, lunch)])
 }
 
 /// Quotes a re-quote may return: the opening price, a higher price, and a
 /// free order.
 fn quotes() -> [Quote; 3] {
     [priced(5_000, 1_500), priced(5_500, 1_500), priced(0, 0)]
+}
+
+/// Quotes a requote may put in force: the prices a re-quote returns, a
+/// cheaper order, and orders that lost a line or a seat. The last one is
+/// cheap enough to fall below what a part-settled invoice already holds.
+fn requotes() -> [Quote; 6] {
+    let [opening, higher, free] = quotes();
+    let cheaper = priced(4_333, 1_000);
+    let without_lunch = quoted(&[("tour", 2, 5_200)]);
+    let one_seat = quoted(&[("tour", 1, 2_000), ("lunch", 1, 500)]);
+    [opening, higher, cheaper, without_lunch, one_seat, free]
 }
 
 /// Random inputs for one session event. `kind` picks the event; the other
@@ -76,7 +96,9 @@ fn quotes() -> [Quote; 3] {
 /// Most payments re-quote the accepted quote, most outcomes say `Paid` (or
 /// `Authorized` for an authorization), and
 /// late payments go to any attempt, so runs reach paid sessions, refunds and
-/// compensation often.
+/// compensation often. Requotes use a few ids, so they replay, collide with
+/// cancellation ids now and then, and their refunds settle like a
+/// cancellation's.
 #[derive(Debug, Clone)]
 struct Seed {
     kind: u8,
@@ -91,7 +113,7 @@ struct Seed {
 
 fn seed() -> impl Strategy<Value = Seed> {
     (
-        (0u8..35, any::<u8>(), 0u8..8, 0..OUTCOMES.len() + 3),
+        (0u8..41, any::<u8>(), 0u8..8, 0..OUTCOMES.len() + 3),
         (0u8..3, 0u8..4, -100i64..12_000, 0u8..10),
     )
         .prop_map(
@@ -188,8 +210,22 @@ fn event(state: &SessionState, seed: &Seed) -> SessionEvent {
                 .map(|(key, quantity)| (key.to_owned(), u32::from(quantity)))
                 .collect(),
         },
+        35..=40 => SessionEvent::Requote {
+            requote_id: id(if seed.perturb { "c" } else { "q" }),
+            quote: requotes()[usize::from(seed.pick) % requotes().len()].clone(),
+        },
         7..=10 => {
-            let cancellation_id = id("c");
+            // Mostly a cancellation or requote the session knows, so their
+            // refunds settle; now and then an id it may not know.
+            let cancellation_id = match &state.stage {
+                SessionStage::Paid { cancellations, .. }
+                    if !cancellations.is_empty() && !seed.perturb =>
+                {
+                    let known = usize::from(seed.number) % cancellations.len();
+                    cancellations.keys().nth(known).unwrap().clone()
+                }
+                _ => id("c"),
+            };
             let operation_id = format!("op_{}", seed.pick % 4);
             let target = match (&state.stage, state.attempts.last()) {
                 (SessionStage::Paid { .. }, Some(AttemptState::Paid { refunds, .. }))
@@ -199,7 +235,7 @@ fn event(state: &SessionState, seed: &Seed) -> SessionEvent {
                         .get(&operation_id)
                         .map_or(0, |counted| counted.minor())
                 }
-                (SessionStage::Paid { cancellations }, _) => cancellations
+                (SessionStage::Paid { cancellations, .. }, _) => cancellations
                     .get(&cancellation_id)
                     .map_or(0, |cancellation| remaining(&cancellation.state)),
                 _ => 0,
@@ -308,11 +344,52 @@ fn attempt_event(state: &SessionState, seed: &Seed) -> SessionEvent {
     SessionEvent::Attempt { number, event }
 }
 
-/// What the run has seen: every quote the customer accepted and whether the
-/// session holds inventory, both read from transitions and effects only.
+/// What the run has seen: every quote the customer accepted or a requote
+/// put in force, whether the session holds inventory, and the paid
+/// session's balance when it was first paid. All read from transitions and
+/// effects only.
 struct Model {
     accepted: Vec<Quote>,
     holding: bool,
+    balance: Option<i64>,
+}
+
+fn obligations(cancellations: &BTreeMap<String, OrderCancellation>) -> i64 {
+    cancellations
+        .values()
+        .map(|cancellation| match &cancellation.state {
+            CancellationState::Recorded { obligations_total }
+            | CancellationState::Applied {
+                obligations_total, ..
+            }
+            | CancellationState::Settled {
+                obligations_total, ..
+            } => obligations_total.minor(),
+        })
+        .sum()
+}
+
+/// The gross of the lines cancelled against the quote in force.
+fn cancelled(state: &SessionState, cancellations: &BTreeMap<String, OrderCancellation>) -> i64 {
+    let mut lines = BTreeMap::<&str, u32>::new();
+    for cancellation in cancellations.values() {
+        if cancellation.revision == state.revision {
+            for (line_key, quantity) in &cancellation.lines {
+                *lines.entry(line_key).or_default() += quantity;
+            }
+        }
+    }
+    let request: Vec<_> = lines
+        .into_iter()
+        .map(|(line_key, quantity)| RefundLine {
+            line_key: line_key.to_owned(),
+            quantity,
+        })
+        .collect();
+    allocate_refund(&state.quote, &[], &request)
+        .unwrap()
+        .gross()
+        .minor()
 }
 
 fn check(
@@ -353,7 +430,8 @@ fn check(
         }
     }
 
-    // The accepted quote changes only through `AcceptQuote` of the offered one.
+    // The quote changes only through `AcceptQuote` of the offered one, or
+    // through a requote, which is a no-op when replayed.
     if let (
         SessionEvent::AcceptQuote { .. },
         SessionStage::Quoted {
@@ -363,9 +441,21 @@ fn check(
     {
         model.accepted.push(offered.clone());
     }
+    if let SessionEvent::Requote { quote, .. } = event {
+        if after != before {
+            assert_eq!(&after.quote, quote);
+            assert_eq!(after.revision, before.revision + 1);
+            model.accepted.push(quote.clone());
+        }
+        assert_eq!(
+            transition_session(after, event.clone()),
+            Ok((after.clone(), vec![])),
+            "a replayed requote moved"
+        );
+    }
     assert!(
         model.accepted.contains(&after.quote),
-        "quote the customer never accepted"
+        "quote nobody accepted or requoted"
     );
 
     // Holds end exactly once.
@@ -409,37 +499,72 @@ fn check(
         assert_eq!(reference(attempt), format!("{}-{}", after.id, index + 1));
     }
 
-    // Paid only on the accepted quote's total; refunds within what was paid.
-    if let SessionStage::Paid { cancellations } = &after.stage {
+    // While paying, the attempt collects the total of the quote in force.
+    if after.stage == SessionStage::Paying {
+        let last = after.attempts.last().unwrap();
+        assert_eq!(expected_amount(last), after.quote.total());
+    }
+
+    // Paid on the total of the quote in force, or requoted since; refunds
+    // within what was paid.
+    if let SessionStage::Paid { cancellations, due } = &after.stage {
         let Some(AttemptState::Paid {
             expected, captured, ..
         }) = after.attempts.last()
         else {
             panic!("paid session without a paid attempt");
         };
-        assert_eq!(expected.amount, after.quote.total());
+        let requoted = after
+            .requotes
+            .values()
+            .find(|requote| requote.revision == after.revision);
+        assert_eq!(
+            requoted.map_or(expected.amount, |requote| requote.total),
+            after.quote.total()
+        );
         let refunded = after.attempts.last().unwrap().refunded().unwrap();
         assert!(refunded.minor() <= captured.minor());
-        let mut obligations = 0;
-        let mut settled = 0;
-        for cancellation in cancellations.values() {
-            let state = &cancellation.state;
-            obligations += match state {
-                CancellationState::Recorded { obligations_total }
-                | CancellationState::Applied {
-                    obligations_total, ..
-                }
-                | CancellationState::Settled {
-                    obligations_total, ..
-                } => obligations_total.minor(),
-            };
-            settled += state.obligations_settled().unwrap().minor();
-        }
+        let obligations = obligations(cancellations);
+        let settled: i64 = cancellations
+            .values()
+            .map(|cancellation| cancellation.state.obligations_settled().unwrap().minor())
+            .sum();
         assert!(
             obligations <= captured.minor(),
-            "cancellations exceed what was paid"
+            "cancellations and requotes exceed what was paid"
         );
         assert_eq!(settled, refunded.minor(), "refund ledgers out of step");
+
+        // The books balance: what is left of the quote in force is what
+        // was captured, minus what is owed back, plus what is due by hand.
+        // A partial capture shifts that by what it left uncollected, fixed
+        // when paid; money settled beyond an invoice's amount is owed back
+        // from the start.
+        assert!(!due.is_negative());
+        let balance =
+            after.quote.total().minor() - cancelled(after, cancellations) - captured.minor()
+                + obligations
+                - due.minor();
+        if model.balance.is_none() {
+            let uncollected = (expected.amount.minor() - captured.minor()).max(0);
+            assert_eq!(balance, uncollected, "paid with money unaccounted for");
+        }
+        assert_eq!(
+            *model.balance.get_or_insert(balance),
+            balance,
+            "money appeared or vanished"
+        );
+
+        // Money that was never collected is never refunded: a step that
+        // owes a new refund leaves nothing due by hand.
+        if let SessionStage::Paid {
+            cancellations: earlier,
+            ..
+        } = &before.stage
+            && obligations > self::obligations(earlier)
+        {
+            assert!(due.is_zero(), "refunded while money was due by hand");
+        }
     } else {
         assert!(
             after
@@ -456,7 +581,7 @@ proptest! {
     #[test]
     fn session_invariants_hold(seeds in prop::collection::vec(seed(), 1..60)) {
         let (mut state, effects) = SessionState::open("s-1".into(), quotes()[0].clone()).unwrap();
-        let mut model = Model { accepted: vec![state.quote.clone()], holding: false };
+        let mut model = Model { accepted: vec![state.quote.clone()], holding: false, balance: None };
         assert_eq!(effects, [SessionEffect::AcquireHolds { session_id: "s-1".into() }]);
         model.holding = true;
 

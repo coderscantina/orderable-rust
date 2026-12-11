@@ -37,7 +37,7 @@ fn eur() -> Currency {
     Currency::new("EUR", 2).unwrap()
 }
 
-/// Random inputs for one attempt event. A `kind` from 14 up picks one of the
+/// Random inputs for one attempt event. A `kind` from 15 up picks one of the
 /// events the current state accepts, so runs reach deep states such as a
 /// claimed authorization. `fill` 1 picks the amount that hits an equality
 /// guard and 2 half of it, instead of `raw`; `perturb` above 4 breaks one evidence field. `key`
@@ -59,7 +59,7 @@ struct Seed {
 
 fn seed() -> impl Strategy<Value = Seed> {
     (
-        (0u8..28, 0..OUTCOMES.len(), 0u8..3, -100i64..12_000),
+        (0u8..30, 0..OUTCOMES.len(), 0u8..3, -100i64..12_000),
         (0u8..3, 0u8..9, 0..CLAIMS.len(), 0u8..2),
         (0u8..4, any::<bool>()),
     )
@@ -161,11 +161,11 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
     let reference = key_id("bank", s.key);
     let refund_id = key_id("refund", s.key);
     let operation_id = format!("op_{}", s.op);
-    let kind = if s.kind < 14 {
+    let kind = if s.kind < 15 {
         s.kind
     } else {
         let accepted = accepted_kinds(state);
-        accepted[usize::from(s.kind - 14) % accepted.len()]
+        accepted[usize::from(s.kind - 15) % accepted.len()]
     };
     let counted = match (state, kind) {
         (AttemptState::Pending { settlements, .. } | AttemptState::Paid { settlements, .. }, 0) => {
@@ -207,7 +207,8 @@ fn event(state: &AttemptState, s: &Seed) -> AttemptEvent {
             amount,
             operation_id: refund_id,
         },
-        _ => AttemptEvent::VerifiedLatePayment(evidence(state, s)),
+        13 => AttemptEvent::VerifiedLatePayment(evidence(state, s)),
+        _ => AttemptEvent::RepriceInvoice { amount },
     }
 }
 
@@ -217,7 +218,7 @@ fn accepted_kinds(state: &AttemptState) -> &'static [u8] {
         AttemptState::Pending {
             mode: AttemptMode::Invoice,
             ..
-        } => &[0, 1],
+        } => &[0, 1, 14],
         AttemptState::Pending { .. }
         | AttemptState::RequiresAction { .. }
         | AttemptState::Unknown { .. } => &[2, 3, 4, 5, 6],

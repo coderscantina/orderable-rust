@@ -511,7 +511,8 @@ pub async fn an_ambiguous_refund_reconciles(app: Application) {
         json!({ "kind": "refund", "state": "succeeded" }),
     )
     .await;
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(
@@ -677,7 +678,8 @@ pub async fn a_failed_refund_is_retried(app: Application) {
         .await
         .unwrap();
 
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(
@@ -750,7 +752,8 @@ pub async fn an_unknown_operation_is_resolved_by_an_operator(app: Application) {
     let refund = operation_id("refund").await;
     checkout.resolve_operation(&refund, true).await.unwrap();
 
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(

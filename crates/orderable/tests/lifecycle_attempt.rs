@@ -370,6 +370,53 @@ fn invoice_cancel_rejects_amounts_outside_zero_to_expected_and_empty_ids() {
 }
 
 #[test]
+fn repricing_an_invoice_sets_the_amount_due_and_keeps_settlements() {
+    let reprice = |amount: i64| E::RepriceInvoice { amount: m(amount) };
+    let open_at = |amount: i64| S::Pending {
+        mode: AttemptMode::Invoice,
+        expected: expected(amount),
+        settlements: keyed(&[("bank-0", 6_000)]),
+    };
+    let settled = invoice(&[("bank-0", 6_000)]);
+    // Higher, or lower but above what is settled: still open.
+    for amount in [12_000, 10_000, 6_001] {
+        assert_eq!(step(&settled, reprice(amount)), (open_at(amount), vec![]));
+    }
+    // At or below what is settled: paid with everything settled captured,
+    // and nothing counted as refunded yet.
+    for amount in [6_000, 4_000] {
+        let paid = S::Paid {
+            mode: AttemptMode::Invoice,
+            expected: expected(amount),
+            captured: m(6_000),
+            settlements: keyed(&[("bank-0", 6_000)]),
+            refunds: keyed(&[]),
+            provider_tx_id: None,
+        };
+        assert_eq!(
+            step(&settled, reprice(amount)),
+            (paid, vec![Fx::MarkOrderPaid])
+        );
+    }
+
+    let usd = E::RepriceInvoice {
+        amount: Money::new(4_000, Currency::new("USD", 2).unwrap()),
+    };
+    for event in [reprice(0), reprice(-1), usd] {
+        assert_eq!(
+            transition_attempt(&settled, event),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+    for state in [pending(AttemptMode::Immediate), paid_invoice()] {
+        assert_eq!(
+            transition_attempt(&state, reprice(4_000)),
+            Err(TransitionError::InvalidTransition)
+        );
+    }
+}
+
+#[test]
 fn verified_outcome_maps_each_provider_outcome() {
     for mode in PROVIDER_MODES {
         for state in open_states(mode) {

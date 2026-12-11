@@ -510,7 +510,7 @@ impl Checkout {
         let state = self
             .transact(async |tx| {
                 let state = store::lock_session(tx, session_id).await?.state;
-                let SessionStage::Paid { cancellations } = &state.stage else {
+                let SessionStage::Paid { cancellations, .. } = &state.stage else {
                     return Err(refused(TransitionError::InvalidTransition));
                 };
                 let (rest, settled) = cancellations
@@ -1301,7 +1301,7 @@ async fn obligation_route(
     state: &SessionState,
     cancellation_id: &str,
 ) -> laravel::Result<Route> {
-    let SessionStage::Paid { cancellations } = &state.stage else {
+    let SessionStage::Paid { cancellations, .. } = &state.stage else {
         return Err(refused(TransitionError::InvalidTransition));
     };
     let amount = cancellations

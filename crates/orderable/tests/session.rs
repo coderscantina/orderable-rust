@@ -7,7 +7,8 @@ use orderable::lifecycle::{
     ClaimKind, ProviderOutcome, TransitionError, VerifiedEvidence,
 };
 use orderable::session::{
-    OrderCancellation, SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
+    OrderCancellation, RequoteRecord, SessionEffect, SessionEvent, SessionStage, SessionState,
+    transition_session,
 };
 use orderable::{
     Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule, quote,
@@ -129,6 +130,49 @@ fn refunded(cancellation_id: &str, operation_id: &str, amount: i64) -> SessionEv
     }
 }
 
+fn requote(id: &str, quote: Quote) -> SessionEvent {
+    SessionEvent::Requote {
+        requote_id: id.into(),
+        quote,
+    }
+}
+
+fn applied(id: &str) -> SessionEffect {
+    SessionEffect::ApplyRequote {
+        requote_id: id.into(),
+    }
+}
+
+fn queued(id: &str) -> SessionEffect {
+    SessionEffect::Cancellation {
+        cancellation_id: id.into(),
+        effect: CancellationEffect::QueueObligationOperations,
+    }
+}
+
+/// What a paid session owes back per id, and what is due by hand.
+fn ledger(state: &SessionState) -> (Vec<(&str, i64)>, i64) {
+    let SessionStage::Paid { cancellations, due } = &state.stage else {
+        panic!("expected a paid session");
+    };
+    let owed = cancellations
+        .iter()
+        .map(|(id, cancellation)| {
+            let total = match &cancellation.state {
+                CancellationState::Recorded { obligations_total }
+                | CancellationState::Applied {
+                    obligations_total, ..
+                }
+                | CancellationState::Settled {
+                    obligations_total, ..
+                } => obligations_total.minor(),
+            };
+            (id.as_str(), total)
+        })
+        .collect();
+    (owed, due.minor())
+}
+
 fn holds(kind: fn(String) -> SessionEffect) -> SessionEffect {
     kind(ID.into())
 }
@@ -212,7 +256,8 @@ fn a_free_quote_pays_at_once_and_converts_the_holds() {
     assert_eq!(
         state.stage,
         SessionStage::Paid {
-            cancellations: BTreeMap::new()
+            cancellations: BTreeMap::new(),
+            due: money(0)
         }
     );
     assert_eq!(
@@ -621,13 +666,14 @@ fn cancel_lines_applies_a_cancellation_against_the_frozen_quote() {
             }
         ]
     );
-    let SessionStage::Paid { cancellations } = &state.stage else {
+    let SessionStage::Paid { cancellations, .. } = &state.stage else {
         panic!("expected a paid session");
     };
     assert_eq!(
         cancellations["c1"],
         OrderCancellation {
             lines: lines(&[("tour", 1)]),
+            revision: 1,
             state: CancellationState::Applied {
                 obligations_total: money(5_000),
                 settled_obligations: BTreeMap::new()
@@ -687,7 +733,7 @@ fn a_refund_settles_the_cancellation_and_counts_on_the_paid_attempt() {
         }]
     );
     assert_eq!(done.attempts[0].refunded(), Some(money(5_000)));
-    let SessionStage::Paid { cancellations } = &done.stage else {
+    let SessionStage::Paid { cancellations, .. } = &done.stage else {
         panic!("expected a paid session");
     };
     assert!(matches!(
@@ -765,6 +811,280 @@ fn a_partial_capture_caps_every_cancellation() {
 }
 
 #[test]
+fn a_lower_requote_refunds_the_difference_under_its_id() {
+    // 115.00 paid, the order now costs 105.00.
+    let (state, effects) = step(&paid(), requote("q1", priced(4_500)));
+    assert_eq!(effects, [applied("q1"), queued("q1")]);
+    assert_eq!(state.quote, priced(4_500));
+    assert_eq!(state.revision, 2);
+    assert_eq!(
+        state.requotes["q1"],
+        RequoteRecord {
+            revision: 2,
+            total: money(10_500)
+        }
+    );
+    let SessionStage::Paid { cancellations, due } = &state.stage else {
+        panic!("expected a paid session");
+    };
+    assert_eq!(*due, money(0));
+    assert_eq!(
+        cancellations["q1"],
+        OrderCancellation {
+            lines: BTreeMap::new(),
+            revision: 2,
+            state: CancellationState::Applied {
+                obligations_total: money(1_000),
+                settled_obligations: BTreeMap::new()
+            }
+        }
+    );
+
+    // The refund settles like a cancellation's, and the attempt keeps the
+    // amount it was paid with.
+    let (done, effects) = step(&state, refunded("q1", "op_1", 1_000));
+    assert_eq!(
+        effects,
+        [SessionEffect::Cancellation {
+            cancellation_id: "q1".into(),
+            effect: CancellationEffect::MarkCancellationSettled
+        }]
+    );
+    assert_eq!(done.attempts[0].refunded(), Some(money(1_000)));
+    assert_eq!(
+        step(&done, outcome(1, ProviderOutcome::Paid)),
+        (done.clone(), vec![])
+    );
+}
+
+#[test]
+fn a_higher_requote_is_due_by_hand_and_never_refunded() {
+    // 115.00 paid, the order now costs 135.00: 20.00 due, nothing collected.
+    let (raised, effects) = step(&paid(), requote("q1", priced(6_000)));
+    assert_eq!(effects, [applied("q1")]);
+    assert_eq!(ledger(&raised), (vec![], 2_000));
+
+    // Back to the paid price: the due amount goes, no refund.
+    let (back, effects) = step(&raised, requote("q2", priced(5_000)));
+    assert_eq!(effects, [applied("q2")]);
+    assert_eq!(ledger(&back), (vec![], 0));
+
+    // Below the paid price: only what was collected is refunded.
+    let (lower, effects) = step(&raised, requote("q2", priced(4_500)));
+    assert_eq!(effects, [applied("q2"), queued("q2")]);
+    assert_eq!(ledger(&lower), (vec![("q2", 1_000)], 0));
+
+    // A cancellation takes its money off the due amount first: the 15.00
+    // lunch refunds nothing, a 60.00 tour refunds 40.00.
+    let (state, effects) = step(&raised, cancel("c1", &[("lunch", 1)]));
+    assert_eq!(
+        effects,
+        [SessionEffect::Cancellation {
+            cancellation_id: "c1".into(),
+            effect: CancellationEffect::ApplyOrderCancellation
+        }]
+    );
+    assert_eq!(ledger(&state), (vec![("c1", 0)], 500));
+    let (state, _) = step(&raised, cancel("c1", &[("tour", 1)]));
+    assert_eq!(ledger(&state), (vec![("c1", 4_000)], 0));
+}
+
+#[test]
+fn cancellations_after_a_requote_allocate_against_the_new_quote() {
+    // One tour cancelled and refunded, then the rest moves to a dearer date.
+    let (state, _) = step(&paid(), cancel("c1", &[("tour", 1)]));
+    let (state, _) = step(&state, refunded("c1", "op_1", 5_000));
+    let rest = quote(
+        eur(),
+        Rounding::PerUnit,
+        &[line("tour", 1, 5_200), line("lunch", 1, 1_500)],
+        &[],
+    )
+    .unwrap();
+    // 65.00 was left of the old quote, the new one costs 67.00.
+    let (state, _) = step(&state, requote("q1", rest));
+    assert_eq!(ledger(&state), (vec![("c1", 5_000)], 200));
+
+    // The earlier cancellation is no history against the new quote: its one
+    // tour can be cancelled, at the new price, and no more than that.
+    let (state, _) = step(&state, cancel("c2", &[("tour", 1)]));
+    assert_eq!(ledger(&state), (vec![("c1", 5_000), ("c2", 5_000)], 0));
+    refused(
+        &state,
+        cancel("c3", &[("tour", 1)]),
+        TransitionError::OverSettlement,
+    );
+
+    // A lower requote counts what the new quote's cancellations took off.
+    let lunch = quote(eur(), Rounding::PerUnit, &[line("lunch", 1, 1_200)], &[]).unwrap();
+    let (state, _) = step(&state, requote("q2", lunch));
+    assert_eq!(
+        ledger(&state),
+        (vec![("c1", 5_000), ("c2", 5_000), ("q2", 300)], 0)
+    );
+}
+
+#[test]
+fn a_replayed_requote_changes_nothing() {
+    let (first, _) = step(&paid(), requote("q1", priced(4_500)));
+    assert_eq!(
+        step(&first, requote("q1", priced(4_500))),
+        (first.clone(), vec![])
+    );
+    refused(
+        &first,
+        requote("q1", priced(4_000)),
+        TransitionError::InvalidTransition,
+    );
+
+    // A superseded requote is still a replay, known by its total.
+    let (second, _) = step(&first, requote("q2", priced(5_000)));
+    assert_eq!(
+        step(&second, requote("q1", priced(4_500))),
+        (second.clone(), vec![])
+    );
+    refused(
+        &second,
+        requote("q1", priced(5_000)),
+        TransitionError::InvalidTransition,
+    );
+
+    // Requotes and cancellations share their ids.
+    let (state, _) = step(&second, cancel("c1", &[("lunch", 1)]));
+    for taken in [
+        requote("c1", priced(4_500)),
+        requote("", priced(4_500)),
+        cancel("q1", &[("lunch", 1)]),
+        cancel("q2", &[("lunch", 1)]),
+    ] {
+        refused(&state, taken, TransitionError::InvalidTransition);
+    }
+}
+
+#[test]
+fn a_requote_never_refunds_more_than_was_captured() {
+    let authorized = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0;
+    let claim = AttemptEvent::AcquireClaim {
+        operation_id: "cap_1".into(),
+        kind: ClaimKind::Capture,
+    };
+    let capture = AttemptEvent::CaptureSucceeded {
+        operation_id: "cap_1".into(),
+        captured: money(1_000),
+    };
+    let (state, _) = step(&step(&authorized, attempt(1, claim)).0, attempt(1, capture));
+
+    // 10.00 of 115.00 captured: a requote 20.00 lower would refund 20.00.
+    refused(
+        &state,
+        requote("q1", priced(4_000)),
+        TransitionError::OverSettlement,
+    );
+    let (state, _) = step(&state, requote("q1", priced(4_500)));
+    assert_eq!(ledger(&state), (vec![("q1", 1_000)], 0));
+}
+
+#[test]
+fn only_a_paid_session_or_a_pending_invoice_takes_a_requote() {
+    let authorized = step(
+        &paying(AttemptMode::Authorize),
+        outcome(1, ProviderOutcome::Authorized),
+    )
+    .0;
+    for state in [
+        open(),
+        paying(AttemptMode::Immediate),
+        authorized,
+        step(&open(), SessionEvent::Expire).0,
+        step(&open(), SessionEvent::Cancel).0,
+    ] {
+        refused(
+            &state,
+            requote("q1", priced(4_500)),
+            TransitionError::InvalidTransition,
+        );
+    }
+    // A quote in another currency never replaces this one.
+    let usd = Currency::new("USD", 2).unwrap();
+    let mut dollars = line("tour", 1, 5_000);
+    dollars.unit_gross = Money::new(5_000, usd);
+    let dollars = quote(usd, Rounding::PerUnit, &[dollars], &[]).unwrap();
+    refused(
+        &paid(),
+        requote("q1", dollars),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
+fn a_requote_changes_what_a_pending_invoice_is_due_for() {
+    let settle = |amount, reference: &str| {
+        attempt(
+            1,
+            AttemptEvent::RecordSettlement {
+                amount: money(amount),
+                reference: reference.into(),
+            },
+        )
+    };
+    let (part, _) = step(&paying(AttemptMode::Invoice), settle(10_000, "bank_1"));
+
+    // Raised to 125.00: the invoice stays open for the new amount, and the
+    // settlement stays counted.
+    let (raised, effects) = step(&part, requote("q1", priced(5_500)));
+    assert_eq!(effects, [holds(acquire), applied("q1")]);
+    assert_eq!(raised.stage, SessionStage::Paying);
+    assert_eq!(raised.quote, priced(5_500));
+    assert_eq!(raised.attempts[0].settled(), Some(money(10_000)));
+    assert_eq!(
+        step(&raised, requote("q1", priced(5_500))),
+        (raised.clone(), vec![])
+    );
+    let (state, _) = step(&raised, settle(2_500, "bank_2"));
+    assert_eq!(ledger(&state), (vec![], 0));
+
+    // Lowered to 105.00, still above what is settled: open for the rest.
+    let (lowered, _) = step(&part, requote("q1", priced(4_500)));
+    assert_eq!(lowered.stage, SessionStage::Paying);
+    refused(
+        &lowered,
+        settle(501, "bank_2"),
+        TransitionError::OverSettlement,
+    );
+
+    // Lowered to 95.00, below what is settled: paid, and the 5.00 settled
+    // beyond it is owed back like any refund.
+    let (state, effects) = step(&part, requote("q1", priced(4_000)));
+    assert_eq!(
+        effects,
+        [
+            holds(acquire),
+            applied("q1"),
+            SessionEffect::Attempt {
+                number: 1,
+                effect: AttemptEffect::MarkOrderPaid
+            },
+            holds(convert),
+            queued("q1")
+        ]
+    );
+    assert_eq!(ledger(&state), (vec![("q1", 500)], 0));
+    let (state, _) = step(&state, refunded("q1", "transfer_1", 500));
+    assert_eq!(state.attempts[0].refunded(), Some(money(500)));
+
+    // An invoice needs an amount: cancel it in full instead.
+    refused(
+        &part,
+        requote("q1", free()),
+        TransitionError::InvalidTransition,
+    );
+}
+
+#[test]
 fn forwarding_refuses_events_the_session_owns_or_cannot_model() {
     let paid = paid();
     refused(
@@ -785,6 +1105,16 @@ fn forwarding_refuses_events_the_session_owns_or_cannot_model() {
             AttemptEvent::CancelInvoice {
                 new_amount_due: money(5_000),
                 refund_id: "r1".into(),
+            },
+        ),
+        TransitionError::InvalidTransition,
+    );
+    refused(
+        &paying(AttemptMode::Invoice),
+        attempt(
+            1,
+            AttemptEvent::RepriceInvoice {
+                amount: money(9_000),
             },
         ),
         TransitionError::InvalidTransition,
@@ -884,6 +1214,13 @@ fn a_stored_state_that_breaks_an_invariant_fails_its_next_transition() {
         expected.reference = format!("{ID}-2");
     }
     two_active.attempts.push(second);
+    let requoted = step(&paid, requote("q1", priced(4_500))).0;
+    let mut requoted_on_another_quote = requoted.clone();
+    requoted_on_another_quote.quote = priced(5_000);
+    let mut negative_due = requoted;
+    if let SessionStage::Paid { due, .. } = &mut negative_due.stage {
+        *due = money(-1);
+    }
 
     for state in [
         wrong_reference,
@@ -893,6 +1230,8 @@ fn a_stored_state_that_breaks_an_invariant_fails_its_next_transition() {
         quoted_with_active,
         paid_on_another_quote,
         two_active,
+        requoted_on_another_quote,
+        negative_due,
     ] {
         refused(
             &state,
@@ -931,6 +1270,32 @@ mod serde {
         );
         let back: SessionState = serde_json::from_value(json).unwrap();
         assert_eq!(back, state);
+    }
+
+    #[test]
+    fn a_requoted_session_round_trips_with_its_records() {
+        let (state, effects) = step(&paid(), requote("q1", priced(5_500)));
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["revision"], 2);
+        assert_eq!(
+            json["requotes"],
+            json!({"q1": {"revision": 2, "total": serde_json::to_value(money(12_500)).unwrap()}})
+        );
+        assert_eq!(
+            json["stage"]["due"],
+            serde_json::to_value(money(1_000)).unwrap()
+        );
+        let back: SessionState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, state);
+
+        assert_eq!(
+            serde_json::to_value(&effects).unwrap(),
+            json!([{"type": "apply_requote", "requote_id": "q1"}])
+        );
+        let event = serde_json::to_value(requote("q1", priced(5_500))).unwrap();
+        assert_eq!(event["type"], "requote");
+        assert_eq!(event["requote_id"], "q1");
+        assert_eq!(event["quote"]["schema_version"], 1);
     }
 
     #[test]
