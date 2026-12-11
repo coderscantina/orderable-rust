@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 description = "Payment provider trait for orderable adapters: start, confirm, capture, void, refund, lookup and webhook verification"
 documentation = "https://docs.rs/orderable-provider"
+readme = "README.md"
 keywords = ["payments", "checkout", "provider", "orderable"]
 categories = ["finance"]
 

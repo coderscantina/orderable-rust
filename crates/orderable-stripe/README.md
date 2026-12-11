@@ -85,4 +85,4 @@ Every request pins `Stripe-Version: 2026-11-18.endive` (`STRIPE_VERSION`), the c
 STRIPE_SECRET_KEY=sk_test_... cargo test -p orderable-stripe --test live -- --ignored
 ```
 
-It starts an `Authorize` PaymentIntent, reads its client secret, looks it up and voids it.
+One test starts an `Authorize` PaymentIntent, reads its client secret, looks it up and voids it. The other pays it with Stripe's test card the way Stripe.js does, then confirms, captures part of it, refunds part of that and checks the capture and refund lookups.

@@ -15,6 +15,7 @@ include = [
     "/database/migrations/**",
     "/build.rs",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE-MIT",
     "/Cargo.toml",
 ]
