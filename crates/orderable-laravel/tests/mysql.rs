@@ -96,6 +96,15 @@ async fn a_failed_refund_is_retried(app: Application) {
     not(orderable_database_url),
     ignore = "set DATABASE_URL to a MySQL database"
 )]
+async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Application) {
+    common::a_requote_refunds_a_lower_total_and_records_a_higher_one(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
 async fn a_requeued_start_keeps_its_outbox_row(app: Application) {
     common::a_requeued_start_keeps_its_outbox_row(app).await;
 }

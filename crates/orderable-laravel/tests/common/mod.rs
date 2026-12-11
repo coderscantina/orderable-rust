@@ -355,6 +355,11 @@ fn finalized(effect: &SessionEffect) -> bool {
 
 /// Two tours at 50.00 and one lunch at 15.00, VAT included.
 fn priced() -> Quote {
+    priced_at(5_000)
+}
+
+/// Two tours at `tour` each and one lunch at 15.00, VAT included.
+fn priced_at(tour: i64) -> Quote {
     let eur = Currency::new("EUR", 2).unwrap();
     let vat = TaxRule {
         id: "vat_20".into(),
@@ -372,7 +377,7 @@ fn priced() -> Quote {
     orderable::quote(
         eur,
         Rounding::PerUnit,
-        &[line("tour", 2, 5_000), line("lunch", 1, 1_500)],
+        &[line("tour", 2, tour), line("lunch", 1, 1_500)],
         &[],
     )
     .unwrap()
@@ -532,7 +537,8 @@ pub async fn an_ambiguous_refund_reconciles(app: Application) {
         json!({ "kind": "refund", "state": "succeeded" }),
     )
     .await;
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(
@@ -698,7 +704,8 @@ pub async fn a_failed_refund_is_retried(app: Application) {
         .await
         .unwrap();
 
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(
@@ -708,6 +715,65 @@ pub async fn a_failed_refund_is_retried(app: Application) {
     assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
     let settled = checkout.retry_refund("checkout-17", "cancel-1").await;
     assert_eq!(settled.expect_err("nothing is left").status(), 409);
+}
+
+pub async fn a_requote_refunds_a_lower_total_and_records_a_higher_one(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    let applied = |effect: &SessionEffect| matches!(effect, SessionEffect::ApplyRequote { .. });
+
+    // 115.00 paid and the order now costs 105.00: the provider refunds
+    // 10.00 under the requote's id, and a failed refund is retried.
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(OperationOutcome::Failed));
+    checkout
+        .requote("checkout-17", "change-1", priced_at(4_500))
+        .await
+        .unwrap();
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "refund", "state": "failed", "cancellation_id": "change-1" }),
+    )
+    .await;
+    checkout
+        .retry_refund("checkout-17", "change-1")
+        .await
+        .unwrap();
+    // A replay changes nothing.
+    checkout
+        .requote("checkout-17", "change-1", priced_at(4_500))
+        .await
+        .unwrap();
+
+    let state = session(&checkout, "checkout-17").await;
+    assert_eq!(state.quote, priced_at(4_500));
+    let SessionStage::Paid { cancellations, .. } = state.stage else {
+        panic!("the session stays paid");
+    };
+    assert!(matches!(
+        cancellations["change-1"].state,
+        CancellationState::Settled { .. }
+    ));
+    let refund = Money::new(1_000, state.quote.total().currency());
+    assert_eq!(*fake.refunded.lock().unwrap(), [refund, refund]);
+    assert_eq!(hooks.count(applied), 1);
+
+    // Now it costs 125.00, 20.00 more than the quote in force: due by
+    // hand, nothing goes to the provider.
+    let state = checkout
+        .requote("checkout-17", "change-2", priced_at(5_500))
+        .await
+        .unwrap();
+    assert!(matches!(
+        state.stage,
+        SessionStage::Paid { due, .. } if due.minor() == 2_000
+    ));
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+    assert_eq!(hooks.count(applied), 2);
 }
 
 /// The id of the only operation of `kind`.
@@ -771,7 +837,8 @@ pub async fn an_unknown_operation_is_resolved_by_an_operator(app: Application) {
     let refund = operation_id("refund").await;
     checkout.resolve_operation(&refund, true).await.unwrap();
 
-    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+    let SessionStage::Paid { cancellations, .. } = session(&checkout, "checkout-17").await.stage
+    else {
         panic!("the session stays paid");
     };
     assert!(matches!(

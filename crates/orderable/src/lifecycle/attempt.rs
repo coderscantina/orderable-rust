@@ -230,6 +230,13 @@ pub enum AttemptEvent {
         /// Required even when nothing is refunded.
         refund_id: String,
     },
+    /// The invoice order was repriced: `amount` replaces `expected.amount`,
+    /// lower or higher. Settlements stay counted, and an invoice already
+    /// settled up to `amount` is paid with everything settled as `captured`.
+    RepriceInvoice {
+        /// What the whole order costs now, above zero.
+        amount: Money,
+    },
     /// Verified provider evidence arrived. Capture confirmations go through
     /// [`AttemptEvent::CaptureSucceeded`] instead: a capture with its own
     /// transaction id would read as a second charge here.
@@ -597,6 +604,14 @@ pub fn transition_attempt(state: &AttemptState, event: AttemptEvent) -> Transiti
                 refund_id,
             },
         ) => cancel_invoice(*mode, expected, settlements, due, refund_id),
+        (
+            S::Pending {
+                mode: mode @ AttemptMode::Invoice,
+                expected,
+                settlements,
+            },
+            E::RepriceInvoice { amount },
+        ) => reprice_invoice(*mode, expected, settlements, amount),
 
         (
             S::Pending { mode, expected, .. }
@@ -955,6 +970,47 @@ fn cancel_invoice(
             provider_tx_id: None,
         },
         effects,
+    ))
+}
+
+/// Sets a pending invoice's amount to `amount`. Money settled beyond it stays
+/// in `captured` for the consumer to refund.
+fn reprice_invoice(
+    mode: AttemptMode,
+    expected: &ExpectedPayment,
+    settlements: &Keyed,
+    amount: Money,
+) -> Transition {
+    let currency = expected.amount.currency();
+    if amount.currency() != currency || amount.minor() <= 0 {
+        return Err(TransitionError::InvalidTransition);
+    }
+    let settled = sum(settlements, currency)?;
+    let expected = ExpectedPayment {
+        amount,
+        ..expected.clone()
+    };
+    let settlements = settlements.clone();
+    if settled.minor() < amount.minor() {
+        return Ok((
+            AttemptState::Pending {
+                mode,
+                expected,
+                settlements,
+            },
+            vec![],
+        ));
+    }
+    Ok((
+        AttemptState::Paid {
+            mode,
+            expected,
+            captured: settled,
+            settlements,
+            refunds: Keyed::new(),
+            provider_tx_id: None,
+        },
+        vec![AttemptEffect::MarkOrderPaid],
     ))
 }
 

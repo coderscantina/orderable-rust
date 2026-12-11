@@ -3,8 +3,8 @@
 //! A session holds the frozen [`Quote`] the customer accepted, runs payment
 //! attempts one after another with at most one active, asks the customer to
 //! accept a server re-quote that differs, emits hold effects, expires only
-//! when the consumer says so, and owns cancellations and refunds after
-//! payment. It composes the [`lifecycle`](crate::lifecycle) machines: every
+//! when the consumer says so, and owns cancellations, requotes and refunds
+//! after payment. It composes the [`lifecycle`](crate::lifecycle) machines: every
 //! attempt is an [`AttemptState`] driven by [`transition_attempt`] and every
 //! cancellation a [`CancellationState`] driven by [`transition_cancellation`].
 //!
@@ -51,9 +51,9 @@ use crate::lifecycle::{
     CancellationEvent, CancellationState, ClaimKind, ExpectedPayment, TransitionError,
     transition_attempt, transition_cancellation,
 };
-use crate::{Error, Money, Quote, RefundLine, allocate_refund, diff};
+use crate::{Currency, Error, Money, Quote, RefundLine, allocate_refund, diff};
 
-/// A checkout session: the accepted quote, every payment attempt and the
+/// A checkout session: the quote in force, every payment attempt and the
 /// current stage.
 ///
 /// States are plain data. Every transition first checks the stored state, so
@@ -80,16 +80,40 @@ pub struct SessionState {
     /// The consumer's session id, never empty. Attempt `n` expects the
     /// payment reference `{id}-{n}`.
     pub id: String,
-    /// The frozen quote the customer accepted.
+    /// The quote in force: the one the customer accepted, or the one the
+    /// newest [`SessionEvent::Requote`] replaced it with.
     pub quote: Quote,
     /// Revision of the newest quote, starting at 1. Every re-quote offered
-    /// to the customer adds 1.
+    /// to the customer and every requote adds 1.
     pub revision: u32,
     /// Every payment attempt in start order; attempt `n` is `attempts[n - 1]`.
     /// Only the last one can be active.
     pub attempts: Vec<AttemptState>,
+    /// Every applied requote by requote id, so a replayed
+    /// [`SessionEvent::Requote`] changes nothing.
+    pub requotes: BTreeMap<String, RequoteRecord>,
     /// Where the checkout stands.
     pub stage: SessionStage,
+}
+
+/// One applied requote: the revision it put in force and that quote's
+/// total.
+///
+/// ```
+/// use orderable::session::RequoteRecord;
+/// use orderable::{Currency, Money};
+///
+/// let record = RequoteRecord { revision: 2, total: Money::new(9_000, Currency::new("EUR", 2)?) };
+/// assert_eq!(record.revision, 2);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RequoteRecord {
+    /// The session revision of the quote this requote put in force.
+    pub revision: u32,
+    /// Total of that quote.
+    pub total: Money,
 }
 
 /// Where a checkout session stands.
@@ -118,10 +142,17 @@ pub enum SessionStage {
     /// The last attempt is active: pending, waiting for the customer,
     /// unknown or authorized.
     Paying,
-    /// The last attempt is paid. Cancellations and refunds happen here.
+    /// The last attempt is paid. Cancellations, requotes and refunds happen
+    /// here.
     Paid {
-        /// Cancellations after payment by cancellation id.
+        /// Cancellations after payment by cancellation id, and the refund
+        /// of every requote that owes one by requote id.
         cancellations: BTreeMap<String, OrderCancellation>,
+        /// What the customer owes on top of what was captured, after
+        /// requotes raised the total. The session never collects it: the
+        /// consumer does, by hand. Later cancellations and lower requotes
+        /// take their money off it before they refund anything.
+        due: Money,
     },
     /// The consumer expired the session. Terminal.
     Expired,
@@ -131,7 +162,8 @@ pub enum SessionStage {
 }
 
 /// One cancellation of a paid session: the line quantities it cancelled and
-/// the lifecycle cancellation tracking the money owed back.
+/// the lifecycle cancellation tracking the money owed back. The refund of a
+/// requote is stored the same way under the requote id, with no lines.
 ///
 /// ```
 /// use std::collections::BTreeMap;
@@ -141,6 +173,7 @@ pub enum SessionStage {
 ///
 /// let cancellation = OrderCancellation {
 ///     lines: BTreeMap::from([("tour".to_owned(), 1)]),
+///     revision: 1,
 ///     state: CancellationState::Recorded { obligations_total: Money::new(5_000, Currency::new("EUR", 2)?) },
 /// };
 /// assert_eq!(cancellation.lines["tour"], 1);
@@ -149,8 +182,12 @@ pub enum SessionStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderCancellation {
-    /// Cancelled quantity by line key.
+    /// Cancelled quantity by line key. Empty for the refund of a requote.
     pub lines: BTreeMap<String, u32>,
+    /// Revision of the quote the lines were cancelled against, or the
+    /// revision the requote put in force. Only cancellations of the
+    /// session's current revision count as history for the next one.
+    pub revision: u32,
     /// The refunds this cancellation owes, settled by
     /// [`SessionEvent::RefundSucceeded`].
     pub state: CancellationState,
@@ -213,9 +250,54 @@ pub enum SessionEvent {
         /// Quantity to cancel by line key.
         lines: BTreeMap<String, u32>,
     },
-    /// A refund operation for a cancellation succeeded.
+    /// Replace the quote in force with `quote`, the price of the whole order
+    /// as it stands now, without the lines cancelled earlier. Accepted on a
+    /// paid session and on a pending invoice.
+    ///
+    /// On a paid session a lower price refunds the difference like a
+    /// cancellation under `requote_id`, and a higher one adds to
+    /// [`SessionStage::Paid::due`]. On a pending invoice the new total is
+    /// what the invoice is due for.
+    ///
+    /// ```
+    /// use orderable::lifecycle::{AttemptEvent, AttemptMode, CancellationEffect, ProviderOutcome, VerifiedEvidence};
+    /// use orderable::session::{SessionEffect, SessionEvent, SessionState, transition_session};
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let price = |unit: i64| quote(eur, Rounding::PerUnit, &[Line { key: "tour".into(), quantity: 2, unit_gross: Money::new(unit, eur), tax: TaxPolicy::Inclusive(vat.clone()), discount_base_cap: None }], &[]);
+    /// # let (session, _) = SessionState::open("checkout-17".into(), price(5_000)?)?;
+    /// # let pay = SessionEvent::StartPayment { mode: AttemptMode::Immediate, account: "acct_1".into(), quote: price(5_000)? };
+    /// # let (session, _) = transition_session(&session, pay)?;
+    /// # let evidence = VerifiedEvidence { amount: Money::new(10_000, eur), account: "acct_1".into(), reference: "checkout-17-1".into(), provider_tx_id: "tx_1".into(), outcome: ProviderOutcome::Paid };
+    /// # let (paid, _) = transition_session(&session, SessionEvent::Attempt { number: 1, event: AttemptEvent::VerifiedOutcome(evidence) })?;
+    ///
+    /// // Office moved the paid order to a cheaper date: 90.00 instead of 100.00.
+    /// let requote = SessionEvent::Requote { requote_id: "change-1".into(), quote: price(4_500)? };
+    /// let (session, effects) = transition_session(&paid, requote)?;
+    /// assert_eq!(session.quote.total(), Money::new(9_000, eur));
+    /// assert_eq!(
+    ///     effects,
+    ///     [
+    ///         SessionEffect::ApplyRequote { requote_id: "change-1".into() },
+    ///         SessionEffect::Cancellation {
+    ///             cancellation_id: "change-1".into(),
+    ///             effect: CancellationEffect::QueueObligationOperations,
+    ///         },
+    ///     ]
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    Requote {
+        /// The requote's idempotency key. It shares one namespace with
+        /// cancellation ids.
+        requote_id: String,
+        /// The new price of the whole order.
+        quote: Quote,
+    },
+    /// A refund operation for a cancellation or a requote succeeded.
     RefundSucceeded {
-        /// The cancellation the refund belongs to.
+        /// The cancellation or requote the refund belongs to.
         cancellation_id: String,
         /// The refund operation, the idempotency key.
         operation_id: String,
@@ -296,9 +378,23 @@ pub enum SessionEffect {
         /// The authorization to void.
         provider_tx_id: String,
     },
-    /// An effect of a cancellation after payment.
+    /// The quote of requote `requote_id` is in force: make the order follow
+    /// the session's quote.
+    ///
+    /// ```
+    /// use orderable::session::SessionEffect;
+    ///
+    /// let effect = SessionEffect::ApplyRequote { requote_id: "change-1".into() };
+    /// assert!(matches!(effect, SessionEffect::ApplyRequote { .. }));
+    /// ```
+    ApplyRequote {
+        /// The requote that replaced the quote.
+        requote_id: String,
+    },
+    /// An effect of a cancellation after payment, or of a requote's refund
+    /// under the requote id.
     Cancellation {
-        /// The cancellation the effect belongs to.
+        /// The cancellation or requote the effect belongs to.
         cancellation_id: String,
         /// The cancellation effect.
         effect: CancellationEffect,
@@ -337,6 +433,7 @@ impl SessionState {
             quote,
             revision: 1,
             attempts: Vec::new(),
+            requotes: BTreeMap::new(),
             stage: SessionStage::Quoted { offered: None },
         };
         Ok((state, effects))
@@ -413,21 +510,32 @@ pub fn transition_session(state: &SessionState, event: SessionEvent) -> Transiti
         (S::Quoted { .. }, E::Expire) => end(state, S::Expired),
         (S::Quoted { .. }, E::Cancel) => end(state, S::Cancelled),
         (S::Paying, E::Cancel) => cancel_authorized(state),
+        (S::Paying, E::Requote { requote_id, quote }) => requote_invoice(state, requote_id, quote),
+        (S::Paid { cancellations, due }, E::Requote { requote_id, quote }) => {
+            requote_paid(state, cancellations, *due, requote_id, quote)
+        }
         (
-            S::Paid { cancellations },
+            S::Paid { cancellations, due },
             E::CancelLines {
                 cancellation_id,
                 lines,
             },
-        ) => cancel_lines(state, cancellations, cancellation_id, lines),
+        ) => cancel_lines(state, cancellations, *due, cancellation_id, lines),
         (
-            S::Paid { cancellations },
+            S::Paid { cancellations, due },
             E::RefundSucceeded {
                 cancellation_id,
                 operation_id,
                 amount,
             },
-        ) => refund(state, cancellations, cancellation_id, operation_id, amount),
+        ) => refund(
+            state,
+            cancellations,
+            *due,
+            cancellation_id,
+            operation_id,
+            amount,
+        ),
         _ => Err(TransitionError::InvalidTransition),
     }
 }
@@ -505,17 +613,26 @@ fn check(state: &SessionState) -> Result<(), TransitionError> {
         None => (None, &[][..]),
     };
     let earlier_ended = earlier.iter().all(|attempt| phase(attempt) == Phase::Ended);
-    let last_is = |wanted: Phase| {
-        last.is_some_and(|attempt| {
-            phase(attempt) == wanted && expected(attempt).amount == state.quote.total()
-        })
-    };
-    let stage = match state.stage {
+    let total = state.quote.total();
+    let stage = match &state.stage {
         SessionStage::Quoted { .. } | SessionStage::Expired | SessionStage::Cancelled => {
             last.is_none_or(|attempt| phase(attempt) == Phase::Ended)
         }
-        SessionStage::Paying => last_is(Phase::Active),
-        SessionStage::Paid { .. } => last_is(Phase::Paid),
+        SessionStage::Paying => last.is_some_and(|attempt| {
+            phase(attempt) == Phase::Active && expected(attempt).amount == total
+        }),
+        // A requote after payment leaves the attempt's amount as it was
+        // paid, so the quote answers to the requote's record instead.
+        SessionStage::Paid { due, .. } => last.is_some_and(|attempt| {
+            let requoted = state
+                .requotes
+                .values()
+                .find(|requote| requote.revision == state.revision);
+            phase(attempt) == Phase::Paid
+                && requoted.map_or(expected(attempt).amount, |requote| requote.total) == total
+                && due.currency() == total.currency()
+                && !due.is_negative()
+        }),
     };
     if state.id.is_empty() || state.revision == 0 || !references || !earlier_ended || !stage {
         return Err(TransitionError::InvalidTransition);
@@ -571,7 +688,7 @@ fn start_payment(
             .map(|effect| SessionEffect::Attempt { number, effect }),
     );
     if paid {
-        next.stage = paid_stage();
+        next.stage = paid_stage(state.quote.total().currency());
         effects.push(SessionEffect::ConvertHolds {
             session_id: state.id.clone(),
         });
@@ -581,9 +698,11 @@ fn start_payment(
     Ok((next, effects))
 }
 
-fn paid_stage() -> SessionStage {
+/// A session that just got paid: nothing cancelled, nothing due.
+fn paid_stage(currency: Currency) -> SessionStage {
     SessionStage::Paid {
         cancellations: BTreeMap::new(),
+        due: Money::new(0, currency),
     }
 }
 
@@ -596,6 +715,7 @@ fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition
     let refused = match &event {
         AttemptEvent::RecordRefund { .. } => true,
         AttemptEvent::CancelInvoice { new_amount_due, .. } => !new_amount_due.is_zero(),
+        AttemptEvent::RepriceInvoice { .. } => true,
         AttemptEvent::AcquireClaim { kind, .. } => *kind == ClaimKind::Cancellation,
         _ => false,
     };
@@ -615,7 +735,7 @@ fn forward(state: &SessionState, number: u32, event: AttemptEvent) -> Transition
         match phase(&attempt) {
             Phase::Active => {}
             Phase::Paid => {
-                next.stage = paid_stage();
+                next.stage = paid_stage(state.quote.total().currency());
                 effects.push(SessionEffect::ConvertHolds {
                     session_id: state.id.clone(),
                 });
@@ -710,9 +830,75 @@ fn refund_lines(lines: &BTreeMap<String, u32>) -> impl Iterator<Item = RefundLin
     })
 }
 
+/// The cancellations made against the quote in force. Earlier ones are
+/// already part of that quote.
+fn current<'a>(
+    state: &'a SessionState,
+    cancellations: &'a BTreeMap<String, OrderCancellation>,
+) -> impl Iterator<Item = &'a OrderCancellation> {
+    cancellations
+        .values()
+        .filter(|cancellation| cancellation.revision == state.revision)
+}
+
+/// `minor` as money, refusing a value that does not fit `i64`.
+fn money(minor: i128, currency: Currency) -> Result<Money, TransitionError> {
+    i64::try_from(minor)
+        .map(|minor| Money::new(minor, currency))
+        .map_err(|_| TransitionError::OverSettlement)
+}
+
+/// Takes `owed`, money the customer gets back, off what is due by hand
+/// first. Returns the new due and the rest, which is the refund to make:
+/// money that was never collected is never refunded.
+fn offset_due(due: Money, owed: Money) -> (Money, Money) {
+    let currency = owed.currency();
+    let covered = due.minor().min(owed.minor()).max(0);
+    (
+        Money::new(due.minor() - covered, currency),
+        Money::new(owed.minor() - covered, currency),
+    )
+}
+
+/// Refuses a new refund of `amount` that would push the session's refund
+/// obligations past what the paid attempt captured.
+fn within_captured(
+    state: &SessionState,
+    cancellations: &BTreeMap<String, OrderCancellation>,
+    amount: Money,
+) -> Result<(), TransitionError> {
+    let AttemptState::Paid { captured, .. } = paid_attempt(state)? else {
+        return Err(TransitionError::InvalidTransition);
+    };
+    let mut committed = i128::from(amount.minor());
+    for cancellation in cancellations.values() {
+        let total = obligations_total(&cancellation.state);
+        if total.currency() != captured.currency() || total.is_negative() {
+            return Err(TransitionError::InvalidTransition);
+        }
+        committed += i128::from(total.minor());
+    }
+    if amount.currency() != captured.currency() {
+        return Err(TransitionError::InvalidTransition);
+    }
+    if committed > i128::from(captured.minor()) {
+        return Err(TransitionError::OverSettlement);
+    }
+    Ok(())
+}
+
+/// A recorded and applied obligation to refund `amount`, with its effects.
+fn owe(amount: Money) -> Result<(CancellationState, Vec<CancellationEffect>), TransitionError> {
+    let recorded = CancellationState::Recorded {
+        obligations_total: amount,
+    };
+    transition_cancellation(&recorded, CancellationEvent::Apply)
+}
+
 fn cancel_lines(
     state: &SessionState,
     cancellations: &BTreeMap<String, OrderCancellation>,
+    due: Money,
     cancellation_id: String,
     lines: BTreeMap<String, u32>,
 ) -> Transition {
@@ -726,9 +912,11 @@ fn cancel_lines(
             Err(TransitionError::InvalidTransition)
         };
     }
+    if state.requotes.contains_key(&cancellation_id) {
+        return Err(TransitionError::InvalidTransition);
+    }
 
-    let history: Vec<_> = cancellations
-        .values()
+    let history: Vec<_> = current(state, cancellations)
         .flat_map(|cancellation| refund_lines(&cancellation.lines))
         .collect();
     let request: Vec<_> = refund_lines(&lines).collect();
@@ -736,31 +924,10 @@ fn cancel_lines(
         Error::OverRefund => TransitionError::OverSettlement,
         _ => TransitionError::InvalidTransition,
     })?;
-    let gross = plan.gross();
+    let (due, refund) = offset_due(due, plan.gross());
+    within_captured(state, cancellations, refund)?;
 
-    let AttemptState::Paid { captured, .. } = paid_attempt(state)? else {
-        return Err(TransitionError::InvalidTransition);
-    };
-    let mut committed = i128::from(gross.minor());
-    for cancellation in cancellations.values() {
-        let total = obligations_total(&cancellation.state);
-        if total.currency() != captured.currency() || total.is_negative() {
-            return Err(TransitionError::InvalidTransition);
-        }
-        committed += i128::from(total.minor());
-    }
-    if gross.currency() != captured.currency() {
-        return Err(TransitionError::InvalidTransition);
-    }
-    if committed > i128::from(captured.minor()) {
-        return Err(TransitionError::OverSettlement);
-    }
-
-    let recorded = CancellationState::Recorded {
-        obligations_total: gross,
-    };
-    let (cancellation, cancellation_effects) =
-        transition_cancellation(&recorded, CancellationEvent::Apply)?;
+    let (cancellation, cancellation_effects) = owe(refund)?;
     let effects = cancellation_effects
         .into_iter()
         .map(|effect| SessionEffect::Cancellation {
@@ -773,19 +940,222 @@ fn cancel_lines(
         cancellation_id,
         OrderCancellation {
             lines,
+            revision: state.revision,
             state: cancellation,
         },
     );
     let next = SessionState {
-        stage: SessionStage::Paid { cancellations },
+        stage: SessionStage::Paid { cancellations, due },
         ..state.clone()
     };
+    Ok((next, effects))
+}
+
+/// The revision a new requote puts in force, or `None` for a replay, which
+/// changes nothing. A superseded requote can only be compared by its total,
+/// since the session keeps one quote.
+fn requote_revision(
+    state: &SessionState,
+    requote_id: &str,
+    quote: &Quote,
+) -> Result<Option<u32>, TransitionError> {
+    if requote_id.is_empty() || quote.total().currency() != state.quote.total().currency() {
+        return Err(TransitionError::InvalidTransition);
+    }
+    let Some(record) = state.requotes.get(requote_id) else {
+        return state
+            .revision
+            .checked_add(1)
+            .map(Some)
+            .ok_or(TransitionError::InvalidTransition);
+    };
+    let replay = if record.revision == state.revision {
+        *quote == state.quote
+    } else {
+        quote.total() == record.total
+    };
+    if replay {
+        Ok(None)
+    } else {
+        Err(TransitionError::InvalidTransition)
+    }
+}
+
+/// The session with `quote` in force as requote `requote_id`.
+fn requoted(state: &SessionState, requote_id: String, quote: Quote, revision: u32) -> SessionState {
+    let mut next = state.clone();
+    next.requotes.insert(
+        requote_id,
+        RequoteRecord {
+            revision,
+            total: quote.total(),
+        },
+    );
+    next.quote = quote;
+    next.revision = revision;
+    next
+}
+
+/// Records the refund a requote owes as a cancellation without lines under
+/// the requote id, and adds the effect that queues it. The order change
+/// itself is `ApplyRequote`, so `ApplyOrderCancellation` is left out.
+fn owe_requote_refund(
+    cancellations: &mut BTreeMap<String, OrderCancellation>,
+    effects: &mut Vec<SessionEffect>,
+    requote_id: &str,
+    revision: u32,
+    refund: Money,
+) -> Result<(), TransitionError> {
+    if refund.is_zero() {
+        return Ok(());
+    }
+    let (cancellation, cancellation_effects) = owe(refund)?;
+    effects.extend(
+        cancellation_effects
+            .into_iter()
+            .filter(|effect| *effect != CancellationEffect::ApplyOrderCancellation)
+            .map(|effect| SessionEffect::Cancellation {
+                cancellation_id: requote_id.to_owned(),
+                effect,
+            }),
+    );
+    cancellations.insert(
+        requote_id.to_owned(),
+        OrderCancellation {
+            lines: BTreeMap::new(),
+            revision,
+            state: cancellation,
+        },
+    );
+    Ok(())
+}
+
+/// `Requote` on a paid session: the change against what is left of the old
+/// quote becomes a refund when it is lower and money due by hand when it
+/// is higher.
+fn requote_paid(
+    state: &SessionState,
+    cancellations: &BTreeMap<String, OrderCancellation>,
+    due: Money,
+    requote_id: String,
+    quote: Quote,
+) -> Transition {
+    let Some(revision) = requote_revision(state, &requote_id, &quote)? else {
+        return Ok((state.clone(), vec![]));
+    };
+    if cancellations.contains_key(&requote_id) {
+        return Err(TransitionError::InvalidTransition);
+    }
+
+    // What is left of the old quote: its total without the lines cancelled
+    // against it. Allocation does not depend on how the quantities were
+    // split, so one plan over their sum gives the same gross.
+    let mut cancelled = BTreeMap::<&str, u32>::new();
+    for (line_key, quantity) in current(state, cancellations).flat_map(|c| &c.lines) {
+        let counted = cancelled.entry(line_key).or_default();
+        *counted = counted.saturating_add(*quantity);
+    }
+    let request: Vec<_> = cancelled
+        .into_iter()
+        .map(|(line_key, quantity)| RefundLine {
+            line_key: line_key.to_owned(),
+            quantity,
+        })
+        .collect();
+    let cancelled = allocate_refund(&state.quote, &[], &request)
+        .map_err(|_| TransitionError::InvalidTransition)?
+        .gross();
+
+    let currency = quote.total().currency();
+    let kept = i128::from(state.quote.total().minor()) - i128::from(cancelled.minor());
+    let change = i128::from(quote.total().minor()) - kept;
+    let (due, refund) = if change >= 0 {
+        let due = money(i128::from(due.minor()) + change, currency)?;
+        (due, Money::new(0, currency))
+    } else {
+        offset_due(due, money(-change, currency)?)
+    };
+    within_captured(state, cancellations, refund)?;
+
+    let mut cancellations = cancellations.clone();
+    let mut effects = vec![SessionEffect::ApplyRequote {
+        requote_id: requote_id.clone(),
+    }];
+    owe_requote_refund(
+        &mut cancellations,
+        &mut effects,
+        &requote_id,
+        revision,
+        refund,
+    )?;
+    let mut next = requoted(state, requote_id, quote, revision);
+    next.stage = SessionStage::Paid { cancellations, due };
+    Ok((next, effects))
+}
+
+/// `Requote` on a paying session: only a pending invoice takes it. The new
+/// total is what the invoice is due for, and an invoice already settled up
+/// to it is paid, with the money settled beyond it owed back.
+fn requote_invoice(state: &SessionState, requote_id: String, quote: Quote) -> Transition {
+    let (Some(last), Ok(number)) = (state.attempts.last(), u32::try_from(state.attempts.len()))
+    else {
+        return Err(TransitionError::InvalidTransition);
+    };
+    let Some(revision) = requote_revision(state, &requote_id, &quote)? else {
+        return Ok((state.clone(), vec![]));
+    };
+    let total = quote.total();
+    let (attempt, attempt_effects) =
+        transition_attempt(last, AttemptEvent::RepriceInvoice { amount: total })?;
+
+    let session_id = || state.id.clone();
+    let mut effects = vec![
+        SessionEffect::AcquireHolds {
+            session_id: session_id(),
+        },
+        SessionEffect::ApplyRequote {
+            requote_id: requote_id.clone(),
+        },
+    ];
+    effects.extend(
+        attempt_effects
+            .into_iter()
+            .map(|effect| SessionEffect::Attempt { number, effect }),
+    );
+    let mut stage = SessionStage::Paying;
+    if let AttemptState::Paid { captured, .. } = &attempt {
+        effects.push(SessionEffect::ConvertHolds {
+            session_id: session_id(),
+        });
+        let excess = money(
+            i128::from(captured.minor()) - i128::from(total.minor()),
+            total.currency(),
+        )?;
+        let mut cancellations = BTreeMap::new();
+        owe_requote_refund(
+            &mut cancellations,
+            &mut effects,
+            &requote_id,
+            revision,
+            excess,
+        )?;
+        stage = SessionStage::Paid {
+            cancellations,
+            due: Money::new(0, total.currency()),
+        };
+    }
+    let mut next = requoted(state, requote_id, quote, revision);
+    next.stage = stage;
+    if let Some(last) = next.attempts.last_mut() {
+        *last = attempt;
+    }
     Ok((next, effects))
 }
 
 fn refund(
     state: &SessionState,
     cancellations: &BTreeMap<String, OrderCancellation>,
+    due: Money,
     cancellation_id: String,
     operation_id: String,
     amount: Money,
@@ -836,14 +1206,14 @@ fn refund(
     cancellations.insert(
         cancellation_id,
         OrderCancellation {
-            lines: cancellation.lines.clone(),
             state: cancellation_state,
+            ..cancellation.clone()
         },
     );
     let mut next = state.clone();
     if let Some(last) = next.attempts.last_mut() {
         *last = attempt;
     }
-    next.stage = SessionStage::Paid { cancellations };
+    next.stage = SessionStage::Paid { cancellations, due };
     Ok((next, effects))
 }
