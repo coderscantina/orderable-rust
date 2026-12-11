@@ -1,7 +1,7 @@
 //! The outbox runner, provider calls through the `Operation` machine, and
 //! the reconciliation and expiry passes the jobs run.
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use laravel::time::ToSpan;
 use orderable::Money;
 use orderable::lifecycle::{
@@ -289,7 +289,7 @@ impl Checkout {
     /// order.
     async fn settle(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         row: &OperationRow,
         answer: Settle<'_>,
     ) -> laravel::Result<usize> {
@@ -657,7 +657,7 @@ impl Checkout {
     /// earlier pass is sent again; one in flight waits.
     async fn queue_cancel(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         session_id: &str,
     ) -> laravel::Result<CancelQueue> {
         let state = store::lock_session(tx, session_id).await?.state;

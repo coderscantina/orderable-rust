@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use laravel::errors::Status;
 use orderable::lifecycle::{
     AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationEffect, CancellationState,
@@ -651,7 +651,7 @@ impl Checkout {
     /// stay `Send`.
     pub(crate) async fn transact<T, F>(&self, work: F) -> laravel::Result<T>
     where
-        F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T> + Clone,
+        F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
     {
         retry_conflicts(|| db::transaction(work.clone())).await
     }
@@ -660,7 +660,7 @@ impl Checkout {
     /// state, and records the effects. `None` from `decide` changes nothing.
     pub(crate) async fn apply_with(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         session_id: &str,
         decide: impl FnOnce(&SessionState) -> Option<SessionEvent>,
         start: Option<&StartContext<'_>>,
@@ -691,7 +691,7 @@ impl Checkout {
     /// operations they start.
     async fn record_effects(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         state: &SessionState,
         effects: Vec<SessionEffect>,
         start: Option<&StartContext<'_>>,
@@ -722,7 +722,7 @@ impl Checkout {
 
     async fn attempt_route(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         state: &SessionState,
         number: u32,
         effect: &AttemptEffect,
@@ -1046,7 +1046,7 @@ pub(crate) fn evidence_event(
 /// Whether attempt `number` has a confirm that is not final. Call it with the
 /// session locked, since confirms are only created under that lock.
 pub(crate) async fn confirming(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     number: u32,
 ) -> laravel::Result<bool> {
@@ -1058,7 +1058,7 @@ pub(crate) async fn confirming(
 /// the payment exists, a confirm finished when the outcome is final, and a
 /// cancel took effect when the payment is cancelled.
 pub(crate) async fn resolve_operations(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     number: u32,
     outcome: ProviderOutcome,
@@ -1096,7 +1096,7 @@ pub(crate) async fn resolve_operations(
 /// A provider compensation: the unique compensation row first, then the
 /// operation. An existing compensation records nothing.
 async fn compensate(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     state: &SessionState,
     number: u32,
     kind: OperationKind,
@@ -1133,7 +1133,7 @@ async fn compensate(
 /// A cancellation's refund against the paid attempt's provider, or the
 /// hooks when the session was paid without one.
 async fn obligation_route(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     state: &SessionState,
     cancellation_id: &str,
 ) -> laravel::Result<Route> {
@@ -1163,7 +1163,7 @@ async fn obligation_route(
 /// A retried cancellation refund with its outbox row. Sessions paid without
 /// a provider refuse, since their hooks refund by hand.
 async fn queue_refund(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     state: &SessionState,
     cancellation_id: &str,
     amount: Money,
@@ -1178,7 +1178,7 @@ async fn queue_refund(
 /// attempt's provider transaction. `None` when the session was paid without
 /// a provider.
 async fn insert_refund(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     state: &SessionState,
     cancellation_id: &str,
     amount: Money,

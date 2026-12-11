@@ -1,8 +1,8 @@
 # Laravel Rust contract
 
-Owns `orderable-laravel`, the Laravel Rust 0.2 integration: tables, the `Checkout` service apps call from their own endpoints, the effect outbox and its runner, the provider webhook and return routes, and the reconciliation and expiry jobs. See [decision 0008](../decisions/0008-headless-checkout-workspace.md). The pure machines it drives are in the [session](session.md) and [lifecycle](lifecycle.md) contracts; the providers follow the [provider contract](providers.md).
+Owns `orderable-laravel`, the Laravel Rust 0.3 integration: tables, the `Checkout` service apps call from their own endpoints, the effect outbox and its runner, the provider webhook and return routes, and the reconciliation and expiry jobs. See [decision 0008](../decisions/0008-headless-checkout-workspace.md). The pure machines it drives are in the [session](session.md) and [lifecycle](lifecycle.md) contracts; the providers follow the [provider contract](providers.md).
 
-The crate depends on `laravel-rust` 0.2 with `default-features = false` and only the `database` feature, so the app picks its database driver. Laravel Rust 0.2 doesn't compile its database layer without a driver, so the crate has `mysql` and `sqlite` features that forward to `laravel-rust/database-mysql` and `database-sqlite` for building it alone (docs, `cargo package`). An app never needs them. It ships no JSON checkout API: the app writes its own endpoints and calls `Checkout`.
+The crate depends on `laravel-rust` 0.3 with `default-features = false` and only the `database` feature, so the app picks its database driver. Laravel Rust 0.3 doesn't compile its database layer without a driver, so the crate has `mysql` and `sqlite` features that forward to `laravel-rust/database-mysql` and `database-sqlite` for building it alone (docs, `cargo package`). An app never needs them. It ships no JSON checkout API: the app writes its own endpoints and calls `Checkout`.
 
 ## Wiring
 

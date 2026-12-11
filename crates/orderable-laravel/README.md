@@ -1,6 +1,6 @@
 # orderable-laravel
 
-[Laravel Rust](https://crates.io/crates/laravel-rust) 0.2 integration for [`orderable`](https://docs.rs/orderable). It keeps checkout sessions in your database, runs each transition in one transaction with a row lock and a version check, sends provider operations through an outbox so a crash never sends one twice, and receives provider webhooks and customer returns.
+[Laravel Rust](https://crates.io/crates/laravel-rust) 0.3 integration for [`orderable`](https://docs.rs/orderable). It keeps checkout sessions in your database, runs each transition in one transaction with a row lock and a version check, sends provider operations through an outbox so a crash never sends one twice, and receives provider webhooks and customer returns.
 
 It ships no JSON checkout API. Your endpoints call `Checkout`.
 
@@ -24,7 +24,7 @@ Application::configure()
     .create();
 ```
 
-Enable your database driver on your app's own `laravel-rust` dependency (`database-mysql`, `database-postgres` or `database-sqlite`). Laravel Rust 0.2 doesn't compile its database layer without one, so building this crate alone needs its `mysql` or `sqlite` feature.
+Enable your database driver on your app's own `laravel-rust` dependency (`database-mysql`, `database-postgres` or `database-sqlite`). Laravel Rust 0.3 doesn't compile its database layer without one, so building this crate alone needs its `mysql` or `sqlite` feature.
 
 `OrderableServiceProvider` registers:
 

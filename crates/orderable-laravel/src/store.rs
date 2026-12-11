@@ -2,8 +2,7 @@
 
 use std::fmt;
 
-use laravel::db::sqlx::types::Json;
-use laravel::db::{self, AnyTransaction, Driver};
+use laravel::db::{self, Driver, Json, Transaction};
 use laravel::time::ZonedDateTime;
 use orderable::lifecycle::{AttemptMode, ExpectedPayment, OperationKind, OperationState};
 use orderable::session::{SessionEffect, SessionStage, SessionState};
@@ -164,7 +163,7 @@ fn corrupt(what: &str, value: &str) -> laravel::Error {
 /// Inserts a new session row at version 1. An existing id is a unique
 /// violation, which the caller maps.
 pub(crate) async fn insert_session(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     state: &SessionState,
 ) -> laravel::Result<()> {
     let id = &state.id;
@@ -186,7 +185,7 @@ pub(crate) async fn insert_session(
 /// SQLite has no row locks, so a no-op update takes its write lock before
 /// the read; writers then queue instead of deadlocking on a lock upgrade.
 pub(crate) async fn lock_session(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
 ) -> laravel::Result<SessionRow> {
     let row = if tx.driver() == Driver::Sqlite {
@@ -215,7 +214,7 @@ pub(crate) async fn lock_session(
 
 /// Reads a session without locking it.
 pub(crate) async fn find_session(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
 ) -> laravel::Result<Option<SessionState>> {
     let row = db::query!(
@@ -229,7 +228,7 @@ pub(crate) async fn find_session(
 
 /// Writes the next state if the row still has `version`.
 pub(crate) async fn save_session(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     version: i64,
     state: &SessionState,
 ) -> laravel::Result<()> {
@@ -258,7 +257,7 @@ pub(crate) fn new_operation_id() -> String {
 
 /// Inserts a `Queued` operation.
 pub(crate) async fn insert_operation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
     operation: NewOperation<'_>,
 ) -> laravel::Result<()> {
@@ -289,7 +288,7 @@ pub(crate) async fn insert_operation(
 
 /// Locks an operation row for the rest of the transaction and reads it.
 pub(crate) async fn lock_operation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
 ) -> laravel::Result<OperationRow> {
     let row = if tx.driver() == Driver::Sqlite {
@@ -320,7 +319,7 @@ pub(crate) async fn lock_operation(
 
 /// Writes an operation's state and what the provider answered.
 pub(crate) async fn update_operation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
     state: OperationState,
     provider_op_ref: Option<&str>,
@@ -345,7 +344,7 @@ pub(crate) async fn update_operation(
 /// The payment or authorization operation of attempt `number`, which names
 /// the attempt's provider.
 pub(crate) async fn payment_operation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     number: u32,
 ) -> laravel::Result<Option<OperationRow>> {
@@ -362,7 +361,7 @@ pub(crate) async fn payment_operation(
 
 /// The payment operation whose provider payment is `provider_ref`.
 pub(crate) async fn operation_by_ref(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     provider: &str,
     provider_ref: &str,
 ) -> laravel::Result<Option<OperationRow>> {
@@ -378,7 +377,7 @@ pub(crate) async fn operation_by_ref(
 
 /// The refund operations of a cancellation, oldest first.
 pub(crate) async fn cancellation_operations(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     cancellation_id: &str,
 ) -> laravel::Result<Vec<OperationRow>> {
@@ -396,7 +395,7 @@ pub(crate) async fn cancellation_operations(
 /// Operations of `kind` on attempt `number` that are not final (`queued`,
 /// `sending`, `pending` or `unknown`), oldest first.
 pub(crate) async fn open_operations(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     number: u32,
     kind: OperationKind,
@@ -417,7 +416,7 @@ pub(crate) async fn open_operations(
 
 /// Reads an operation without locking it.
 pub(crate) async fn find_operation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: &str,
 ) -> laravel::Result<Option<OperationRow>> {
     db::query!(
@@ -461,7 +460,7 @@ pub(crate) async fn touch_session(id: &str) -> laravel::Result<()> {
 
 /// Operations of attempt `number` in `state`, oldest first.
 pub(crate) async fn attempt_operations(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     number: u32,
     state: OperationState,
@@ -482,7 +481,7 @@ pub(crate) async fn attempt_operations(
 /// Records a compensation. Returns `false` when one already exists for the
 /// transaction and kind, which the unique primary key reports.
 pub(crate) async fn insert_compensation(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     provider: &str,
     provider_tx_id: &str,
     kind: OperationKind,
@@ -515,7 +514,7 @@ pub(crate) async fn insert_compensation(
 /// Inserts a pending outbox row. Operations that no session effect started
 /// (captures, voids, refund retries) have no `effect`.
 pub(crate) async fn insert_effect(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     session_id: &str,
     effect: Option<&SessionEffect>,
     operation_id: Option<&str>,
@@ -552,7 +551,7 @@ pub(crate) async fn next_effect(session_id: &str) -> laravel::Result<Option<Pend
 
 /// Claims a pending outbox row inside `tx`. Returns `false` when another
 /// run already finished it.
-pub(crate) async fn claim_effect(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<bool> {
+pub(crate) async fn claim_effect(tx: &mut Transaction<'_>, id: i64) -> laravel::Result<bool> {
     let now = laravel::now();
     let claimed = db::query!(
         tx,
@@ -567,7 +566,7 @@ pub(crate) async fn claim_effect(tx: &mut AnyTransaction<'_>, id: i64) -> larave
 /// Sets the outbox rows of an operation back to pending, so an operation
 /// that returns to `Queued` always has a row that sends it.
 pub(crate) async fn requeue_effects(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     operation_id: &str,
 ) -> laravel::Result<()> {
     let now = laravel::now();
@@ -588,7 +587,7 @@ pub(crate) struct EffectRow {
     pub effect: SessionEffect,
 }
 
-pub(crate) async fn effect(tx: &mut AnyTransaction<'_>, id: i64) -> laravel::Result<SessionEffect> {
+pub(crate) async fn effect(tx: &mut Transaction<'_>, id: i64) -> laravel::Result<SessionEffect> {
     let row = db::query!(tx, "SELECT effect FROM orderable_effects WHERE id = {id}")
         .select_one_as::<EffectRow>()
         .await?

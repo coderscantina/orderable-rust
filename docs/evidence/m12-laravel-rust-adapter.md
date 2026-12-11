@@ -128,3 +128,15 @@ rustc 1.100.0, default target dir, `TMPDIR=$HOME/.cache/orderable-tmp`, workspac
 - `cargo tree -e normal --no-default-features -p orderable`: lists only `orderable`
 
 Not verified: the MySQL suite (no server here), the job locks and timeouts in a running worker (the scenarios call the jobs directly), and the deadlock fix, which no SQLite test can show.
+
+## Final hardening round
+
+Items 4, 5, 7 and 8 of [decision 0010](../decisions/0010-final-hardening-round.md). Item 6 (`Checkout::cancel` through the session's one-step cancel) waits for the core change.
+
+### Laravel Rust 0.3 (item 8)
+
+- `laravel-rust` 0.3 in `[dependencies]` and `[dev-dependencies]`; the `Cargo.lock` tree drops sqlx and gains rusqlite, mysql_async and tokio-postgres.
+- `AnyTransaction` is `Transaction` in `store.rs`, `checkout.rs`, `runner.rs` and the four migrations. `Json` comes from `laravel::db` instead of `laravel::db::sqlx::types`.
+- Nothing else changed: `#[db(json)]` decoding, `db::is_unique_violation`, `Driver::Sqlite` and the `FOR UPDATE` branch, `query!` parameter binding, `migrations!`, the cache lock, `Throttle` and the test helpers compiled and passed unchanged.
+- 0.3 still doesn't compile its database layer without a driver, so the `mysql` and `sqlite` features stay.
+- README, the Cargo comment and the contract say 0.3.
