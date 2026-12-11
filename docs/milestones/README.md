@@ -11,6 +11,14 @@ Mark a milestone complete only after its acceptance criteria pass and an evidenc
 | 03 | [Serde snapshots, quote diff and refund allocation](03-serde-quote-diff-and-refund-math.md) | 02 | Pricing engineer | Complete ([evidence](../evidence/m03-serde-diff-refund-math.md)) |
 | 04 | [Pure lifecycle state machines](04-pure-lifecycle-state-machines.md) | 01 | Lifecycle engineer | Complete ([evidence](../evidence/m04-pure-lifecycle-state-machines.md)) |
 | 05 | [Docs audit and 0.1.0 publish gate](05-docs-audit-and-publish-gate.md) | 03, 04 | Foundation and release integrator | Gate passed, awaiting publish approval ([evidence](../evidence/m05-publish-gate.md)) |
+| 06 | [Lifecycle replay and claim fixes](06-lifecycle-replay-and-claim-fixes.md) | 05 | Lifecycle engineer | In progress |
+| 07 | [Checkout session state machine](07-checkout-session.md) | 06, 08 | Session engineer | Planned |
+| 08 | [Workspace split and provider trait](08-workspace-and-provider-trait.md) | 06 | Integrator | Planned |
+| 09 | [Stripe adapter](09-stripe-adapter.md) | 08 | Provider engineer | Planned |
+| 10 | [PayPal adapter](10-paypal-adapter.md) | 08 | Provider engineer | Planned |
+| 11 | [Mpay24 adapter](11-mpay24-adapter.md) | 08 | Provider engineer | Planned |
+| 12 | [Laravel Rust adapter](12-laravel-rust-adapter.md) | 07 to 11 | Laravel engineer | Planned |
+| 13 | [Joint publish gate](13-joint-publish-gate.md) | 07 to 12 | Release integrator | Planned |
 
 Milestone 01 starts first. Once 01 lands, milestones 02 (pricing engine) and 04 (lifecycle state machines) run in parallel in separate worktrees. Once 02 lands, milestone 03 runs (still parallel with 04 if 04 is in progress). Milestone 05 is the integrated `0.1.0` publish gate.
 
@@ -23,6 +31,8 @@ None. Kickoff decisions `0001` through `0006` were adopted by Mike on 2026-12-10
 3. **Refunds by amount.** Out of v0.1. Refunds are by line quantity only; amount refunds need a decision record when a consumer asks for them.
 
 Raised during implementation and settled by Mike on 2026-12-11: [decision 0007](../decisions/0007-api-and-wire-details-settled-during-implementation.md) is adopted with amendments (non-exhaustive error enums, `checked_*` money ops, flat `lifecycle` paths, `Money` accessors, `RefundTaxTotal`, gross-and-tax refund steps), and first consumer parity now uses V1's exact seat fraction for split-base tax and V1's half-cent discount rounding ([decision 0004](../decisions/0004-discount-stacking-caps-and-rounding-scope.md)). All 16 parity scenarios pass; 3 are intended differences.
+
+Settled by Mike on 2026-12-11 after the review: [decision 0008](../decisions/0008-headless-checkout-workspace.md) widens 0.1.0 to a headless checkout workspace and [decision 0009](../decisions/0009-lifecycle-replay-and-claim-fixes.md) fixes lifecycle replays and claims. The 0.1.0 publish now waits for milestone 13.
 
 ## Known gaps
 
