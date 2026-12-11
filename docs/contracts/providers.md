@@ -21,7 +21,7 @@ pub trait Provider: Send + Sync {
 }
 ```
 
-Methods return boxed futures, so `dyn Provider` works and no `async-trait` dependency is needed. Every type below is a plain struct or enum with public fields, `Debug`, `Clone`, `PartialEq`, `Eq`. Secrets never appear in `Debug` output: `HttpRequest` and `HttpResponse` redact any header whose name contains `authorization`, `cookie`, `password`, `secret`, `token`, `key` or `signature`, print the request URL without its query string and show the body length, not the body.
+Methods return boxed futures, so `dyn Provider` works and no `async-trait` dependency is needed. Every type below is a plain struct or enum with public fields, `Debug`, `Clone`, `PartialEq`, `Eq`. Secrets never appear in `Debug` output: `HttpRequest` and `HttpResponse` redact any header whose name contains `authorization`, `cookie`, `password`, `secret`, `token`, `key` or `signature`, print the request URL without its query string and show the body length, not the body. `Webhook` redacts its headers by the same rule, prints its body as `body_len` and its query as `query_keys`, the keys without their values.
 
 ## Types
 
