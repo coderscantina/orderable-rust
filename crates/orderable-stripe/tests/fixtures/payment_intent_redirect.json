@@ -1,0 +1,20 @@
+{
+  "id": "pi_3QabcEUR",
+  "object": "payment_intent",
+  "amount": 10000,
+  "amount_received": 0,
+  "capture_method": "automatic",
+  "client_secret": "pi_3QabcEUR_secret_k2Xy",
+  "currency": "eur",
+  "last_payment_error": null,
+  "livemode": false,
+  "metadata": { "orderable_reference": "order-17" },
+  "next_action": {
+    "type": "redirect_to_url",
+    "redirect_to_url": {
+      "return_url": "https://shop.test/return",
+      "url": "https://hooks.stripe.com/3d_secure_2/hosted?merchant=acct_1&payment_intent=pi_3QabcEUR"
+    }
+  },
+  "status": "requires_action"
+}

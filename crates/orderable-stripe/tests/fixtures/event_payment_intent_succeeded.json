@@ -1,0 +1,1 @@
+{"id":"evt_3QabcEvt","object":"event","api_version":"2026-11-18.endive","created":1765440100,"data":{"object":{"id":"pi_3QabcEUR","object":"payment_intent","amount":10000,"currency":"eur","metadata":{"orderable_reference":"order-17"},"status":"succeeded"}},"livemode":false,"pending_webhooks":1,"type":"payment_intent.succeeded"}

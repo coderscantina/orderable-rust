@@ -1,0 +1,30 @@
+[package]
+name = "orderable-stripe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stripe PaymentIntents adapter for orderable: start, confirm, capture, void, refund, lookup and signed webhooks"
+documentation = "https://docs.rs/orderable-stripe"
+readme = "README.md"
+keywords = ["payments", "stripe", "checkout", "orderable"]
+categories = ["finance"]
+
+[features]
+default = ["reqwest"]
+# Enables `orderable_provider::http::ReqwestClient`, the production transport.
+reqwest = ["orderable-provider/reqwest"]
+
+[dependencies]
+orderable.workspace = true
+orderable-provider.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

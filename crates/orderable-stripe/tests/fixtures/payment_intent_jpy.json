@@ -1,0 +1,14 @@
+{
+  "id": "pi_3QabcJPY",
+  "object": "payment_intent",
+  "amount": 5000,
+  "amount_received": 5000,
+  "capture_method": "automatic",
+  "client_secret": "pi_3QabcJPY_secret_x9",
+  "currency": "jpy",
+  "last_payment_error": null,
+  "livemode": false,
+  "metadata": { "orderable_reference": "order-17" },
+  "next_action": null,
+  "status": "succeeded"
+}

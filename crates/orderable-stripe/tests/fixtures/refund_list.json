@@ -1,0 +1,25 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "re_3QabcOther",
+      "object": "refund",
+      "amount": 1000,
+      "currency": "eur",
+      "metadata": { "orderable_operation": "op-refund-0" },
+      "payment_intent": "pi_3QabcEUR",
+      "status": "succeeded"
+    },
+    {
+      "id": "re_3QabcRef",
+      "object": "refund",
+      "amount": 2500,
+      "currency": "eur",
+      "metadata": { "orderable_operation": "op-refund-1" },
+      "payment_intent": "pi_3QabcEUR",
+      "status": "pending"
+    }
+  ],
+  "has_more": false,
+  "url": "/v1/refunds"
+}

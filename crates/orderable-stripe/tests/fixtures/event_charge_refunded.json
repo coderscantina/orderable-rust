@@ -1,0 +1,1 @@
+{"id":"evt_3QabcEvt2","object":"event","api_version":"2026-11-18.endive","created":1765440600,"data":{"object":{"id":"ch_3QabcCh","object":"charge","amount":10000,"amount_refunded":2500,"currency":"eur","payment_intent":"pi_3QabcEUR","refunded":false}},"livemode":false,"pending_webhooks":1,"type":"charge.refunded"}

@@ -1,0 +1,1 @@
+{"id":"evt_3QabcEvt3","object":"event","api_version":"2026-11-18.endive","created":1765440700,"data":{"object":{"id":"cus_QabcCus","object":"customer","email":null}},"livemode":false,"pending_webhooks":1,"type":"customer.created"}

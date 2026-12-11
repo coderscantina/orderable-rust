@@ -1,0 +1,7 @@
+{
+  "error": {
+    "type": "invalid_request_error",
+    "code": "payment_intent_unexpected_state",
+    "message": "This PaymentIntent's amount_to_capture could not be updated because it has a status of succeeded."
+  }
+}
