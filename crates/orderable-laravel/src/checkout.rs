@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use laravel::db::{self, AnyTransaction};
 use laravel::errors::Status;
-use orderable::Quote;
 use orderable::lifecycle::{
     AttemptEffect, AttemptEvent, AttemptMode, AttemptState, CancellationEffect, CancellationState,
-    ExpectedPayment, OperationEvent, OperationKind, OperationState, ProviderOutcome,
+    ClaimKind, ExpectedPayment, OperationEvent, OperationKind, OperationState, ProviderOutcome,
     TransitionError, VerifiedEvidence, transition_operation,
 };
 use orderable::session::{
     SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
 };
+use orderable::{Currency, Money, Quote};
 use orderable_provider::{LookupRequest, Provider, ProviderError};
 
 use crate::OrderableConfig;
@@ -415,6 +415,157 @@ impl Checkout {
         Ok(applied.state)
     }
 
+    /// Captures `amount` of an authorized payment, at most the authorized
+    /// amount. Takes a `Capture` claim on the attempt and queues the capture
+    /// in one transaction; the session is paid once the provider confirms.
+    /// A held claim refuses with `ClaimConflict`.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout, amount: orderable::Money) -> laravel::Result<()> {
+    /// checkout.capture("checkout-17", amount).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn capture(&self, session_id: &str, amount: Money) -> laravel::Result<SessionState> {
+        self.claim(session_id, ClaimKind::Capture, |provider_tx_id, _| {
+            OperationRequest::Capture {
+                provider_tx_id,
+                amount,
+            }
+        })
+        .await
+    }
+
+    /// Voids an authorized payment. Takes a `Void` claim and queues the void
+    /// in one transaction. Once the provider confirms, the attempt is
+    /// cancelled and the session is quoted again; [`cancel`](Self::cancel)
+    /// then ends it.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// checkout.void("checkout-17").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn void(&self, session_id: &str) -> laravel::Result<SessionState> {
+        self.claim(session_id, ClaimKind::Void, |provider_tx_id, currency| {
+            OperationRequest::Void {
+                provider_tx_id,
+                currency,
+                claimed: true,
+            }
+        })
+        .await
+    }
+
+    /// Queues a new refund for the unsettled rest of a cancellation whose
+    /// refund failed. Refused while one of its refunds is still open, when
+    /// none failed, or when the cancellation is settled.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// checkout.retry_refund("checkout-17", "cancel-1").await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn retry_refund(
+        &self,
+        session_id: &str,
+        cancellation_id: &str,
+    ) -> laravel::Result<SessionState> {
+        let state = self
+            .transact(async |tx| {
+                let state = store::lock_session(tx, session_id).await?.state;
+                let SessionStage::Paid { cancellations } = &state.stage else {
+                    return Err(refused(TransitionError::InvalidTransition));
+                };
+                let rest = cancellations
+                    .get(cancellation_id)
+                    .and_then(|cancellation| match &cancellation.state {
+                        CancellationState::Applied {
+                            obligations_total, ..
+                        } => obligations_total
+                            .checked_sub(cancellation.state.obligations_settled()?)
+                            .ok(),
+                        _ => None,
+                    })
+                    .ok_or_else(|| refused(TransitionError::InvalidTransition))?;
+                let refunds =
+                    store::cancellation_operations(tx, session_id, cancellation_id).await?;
+                let mut failed = false;
+                for refund in &refunds {
+                    match refund.state()? {
+                        OperationState::Failed => failed = true,
+                        OperationState::Succeeded => {}
+                        _ => return Err(refused(TransitionError::InvalidTransition)),
+                    }
+                }
+                if !failed {
+                    return Err(refused(TransitionError::InvalidTransition));
+                }
+                queue_refund(tx, &state, cancellation_id, rest).await?;
+                Ok(state)
+            })
+            .await?;
+        self.dispatch(session_id).await;
+        Ok(state)
+    }
+
+    /// Takes a claim of `kind` on the authorized last attempt and queues the
+    /// operation `request` builds from its transaction and currency.
+    async fn claim(
+        &self,
+        session_id: &str,
+        kind: ClaimKind,
+        request: impl Fn(String, Currency) -> OperationRequest + Clone,
+    ) -> laravel::Result<SessionState> {
+        let state = self
+            .transact(async |tx| {
+                let state = store::lock_session(tx, session_id).await?.state;
+                let number = attempt_number(state.attempts.len())?;
+                let Some(AttemptState::Authorized { provider_tx_id, .. }) = state.attempts.last()
+                else {
+                    return Err(refused(TransitionError::InvalidTransition));
+                };
+                let payment = store::payment_operation(tx, session_id, number)
+                    .await?
+                    .ok_or_else(|| laravel::Error::msg("the attempt has no provider payment"))?;
+                let id = store::new_operation_id();
+                let event = SessionEvent::Attempt {
+                    number,
+                    event: AttemptEvent::AcquireClaim {
+                        operation_id: id.clone(),
+                        kind,
+                    },
+                };
+                let applied = self
+                    .apply_with(tx, session_id, |_| Some(event), None)
+                    .await?;
+                let operation_kind = if kind == ClaimKind::Capture {
+                    OperationKind::Capture
+                } else {
+                    OperationKind::Void
+                };
+                let currency = state.quote.total().currency();
+                store::insert_operation(
+                    tx,
+                    &id,
+                    NewOperation {
+                        session_id,
+                        attempt: Some(number),
+                        cancellation_id: None,
+                        kind: operation_kind,
+                        provider: &payment.provider,
+                        provider_tx_id: Some(provider_tx_id),
+                        request: request(provider_tx_id.clone(), currency),
+                    },
+                )
+                .await?;
+                store::insert_effect(tx, session_id, None, Some(&id)).await?;
+                Ok(applied.state)
+            })
+            .await?;
+        self.dispatch(session_id).await;
+        Ok(state)
+    }
+
     /// Looks the last attempt up with its provider and applies what the
     /// provider reports. Use it for a status page; the return route does the
     /// same. Sessions without a provider attempt come back unchanged.
@@ -543,7 +694,7 @@ impl Checkout {
                 Route::Hook => None,
                 Route::Operation(id) => Some(id),
             };
-            store::insert_effect(tx, &state.id, &effect, operation_id.as_deref()).await?;
+            store::insert_effect(tx, &state.id, Some(&effect), operation_id.as_deref()).await?;
             recorded += 1;
         }
         Ok(recorded)
@@ -614,6 +765,7 @@ impl Checkout {
                 let request = OperationRequest::Void {
                     provider_tx_id: provider_tx_id.clone(),
                     currency: state.quote.total().currency(),
+                    claimed: false,
                 };
                 return compensate(
                     tx,
@@ -902,17 +1054,6 @@ async fn obligation_route(
     state: &SessionState,
     cancellation_id: &str,
 ) -> laravel::Result<Route> {
-    let number = attempt_number(state.attempts.len())?;
-    let Some(AttemptState::Paid {
-        provider_tx_id: Some(provider_tx_id),
-        ..
-    }) = state.attempts.last()
-    else {
-        return Ok(Route::Hook);
-    };
-    let Some(payment) = store::payment_operation(tx, &state.id, number).await? else {
-        return Ok(Route::Hook);
-    };
     let SessionStage::Paid { cancellations } = &state.stage else {
         return Err(refused(TransitionError::InvalidTransition));
     };
@@ -928,6 +1069,48 @@ async fn obligation_route(
             } => *obligations_total,
         })
         .ok_or_else(|| refused(TransitionError::InvalidTransition))?;
+    Ok(
+        match insert_refund(tx, state, cancellation_id, amount).await? {
+            Some(id) => Route::Operation(id),
+            None => Route::Hook,
+        },
+    )
+}
+
+/// A retried cancellation refund with its outbox row. Sessions paid without
+/// a provider refuse, since their hooks refund by hand.
+async fn queue_refund(
+    tx: &mut AnyTransaction<'_>,
+    state: &SessionState,
+    cancellation_id: &str,
+    amount: Money,
+) -> laravel::Result<()> {
+    let id = insert_refund(tx, state, cancellation_id, amount)
+        .await?
+        .ok_or_else(|| refused(TransitionError::InvalidTransition))?;
+    store::insert_effect(tx, &state.id, None, Some(&id)).await
+}
+
+/// A refund operation of `amount` for a cancellation, against the paid
+/// attempt's provider transaction. `None` when the session was paid without
+/// a provider.
+async fn insert_refund(
+    tx: &mut AnyTransaction<'_>,
+    state: &SessionState,
+    cancellation_id: &str,
+    amount: Money,
+) -> laravel::Result<Option<String>> {
+    let number = attempt_number(state.attempts.len())?;
+    let Some(AttemptState::Paid {
+        provider_tx_id: Some(provider_tx_id),
+        ..
+    }) = state.attempts.last()
+    else {
+        return Ok(None);
+    };
+    let Some(payment) = store::payment_operation(tx, &state.id, number).await? else {
+        return Ok(None);
+    };
     let id = store::new_operation_id();
     store::insert_operation(
         tx,
@@ -946,7 +1129,7 @@ async fn obligation_route(
         },
     )
     .await?;
-    Ok(Route::Operation(id))
+    Ok(Some(id))
 }
 
 pub(crate) fn attempt(state: &SessionState, number: u32) -> laravel::Result<&AttemptState> {

@@ -5,7 +5,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .create("orderable_effects", |table| {
             table.id();
             table.string("session_id");
-            table.json("effect");
+            table.json("effect").nullable();
             table.string("operation_id").length(26).nullable();
             table.string("status").length(16);
             table.integer("attempts").default(0);

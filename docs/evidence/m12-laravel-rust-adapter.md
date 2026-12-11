@@ -17,11 +17,14 @@ Completed 2026-12-11 by the Laravel engineer on task branch `worktree-agent-a01f
 - `crates/orderable-laravel/src/hooks.rs`: `Providers`, `AppEffect`, `CheckoutHooks`.
 - `crates/orderable-laravel/src/jobs.rs`: `RunEffects`, `Reconcile`, `ExpireSessions`.
 - `crates/orderable-laravel/src/routes.rs`: `webhook`, `customer_return`.
-- `crates/orderable-laravel/tests/common/mod.rs`, `tests/sqlite.rs`, `tests/mysql.rs`: five scenarios on SQLite, the same five on MySQL behind `DATABASE_URL`.
+- `crates/orderable-laravel/tests/common/mod.rs`, `tests/sqlite.rs`, `tests/mysql.rs`: nine scenarios on SQLite, the same nine on MySQL behind `DATABASE_URL`.
 - `crates/orderable-laravel/README.md`, `LICENSE-MIT` (symlink to `../../LICENSE-MIT`).
 - `Cargo.lock`: gains `laravel-rust` 0.2.0 and its tree.
 
-No other crate changed.
+Closing the four gaps of the first pass also touched, with the coordinator's go:
+
+- `crates/orderable/src/lifecycle/operation.rs`, `tests/lifecycle_operation.rs`, `tests/lifecycle_props.rs`, `docs/contracts/lifecycle.md`: `OperationEvent::NotSent`.
+- `docs/contracts/providers.md`, and the docs of `orderable-stripe`, `orderable-paypal` and `orderable-mpay24` (READMEs, mPAY24 module doc): the start rule. No adapter code changed; their existing tests already pin it (Stripe `Idempotency-Key` on an unconfirmed create, PayPal `PayPal-Request-Id` on the order create, mPAY24 `provider_ref` equal to the `Tid`).
 
 ## Public API
 
@@ -29,7 +32,8 @@ All new, each with a doc test (most `no_run`, since they need an application):
 
 - `OrderableServiceProvider` (`ServiceProvider`): config, migrations, routes, `Checkout` singleton, `Reconcile` and `ExpireSessions` every minute. `boot` resolves `Checkout`, so a missing `Providers` or `dyn CheckoutHooks` binding fails at startup.
 - `OrderableConfig { return_redirect, session_ttl, sending_timeout }` (`Section`): `ORDERABLE_RETURN_REDIRECT` (required), `ORDERABLE_SESSION_TTL` (minutes, 60), `ORDERABLE_SENDING_TIMEOUT` (minutes, 10).
-- `Checkout`: `new`, `open`, `start_payment`, `accept_quote`, `cancel`, `cancel_lines`, `apply`, `refresh`, `session`, `payment`.
+- `Checkout`: `new`, `open`, `start_payment`, `accept_quote`, `cancel`, `cancel_lines`, `capture`, `void`, `retry_refund`, `apply`, `refresh`, `session`, `payment`.
+- Core: `OperationEvent::NotSent` (`Sending` to `Queued`, no effects). `OperationEvent` is not `#[non_exhaustive]`, so this is a breaking addition for any released `orderable`; 0.1.0 is unreleased.
 - `CheckoutError { SessionNotFound, VersionConflict, UnknownProvider }`, `#[non_exhaustive]`, with HTTP statuses 404, 409 and 422 through Laravel Rust's `Status` derive.
 - `PaymentRequest { mode, provider, account, quote, description }`, `PaymentStart { QuoteChanged { revision }, Started(Box<Payment>) }`, `Payment { attempt, state, provider, provider_ref, redirect_url }`.
 - `Providers` (`new`, `with`, `add`, `get`), `AppEffect { id, session, effect }`, `trait CheckoutHooks { fn run(&self, &AppEffect) -> BoxFuture<laravel::Result<()>> }`.
@@ -40,7 +44,10 @@ All new, each with a doc test (most `no_run`, since they need an application):
 
 - Every transition is one transaction: lock the session (`FOR UPDATE`; on SQLite a no-op `UPDATE` first, which takes the write lock), run `transition_session`, skip the write when nothing changed, save with `WHERE version = ?`, record the effects as outbox rows and operation rows, commit, then dispatch `RunEffects`. A lost version check reruns the transaction up to three times, then returns `409 VersionConflict`.
 - `start_payment` runs the outbox inline after the commit, so the redirect comes back in the same request. A failed inline run is reported and handed to `RunEffects`.
-- The operation id (a ULID) is the idempotency key. The runner persists `Sending` in its own transaction before the provider call, so a crash after the call can never send again. `NotSent`, `InvalidRequest` and `Unauthorized` return the operation to `Queued`. `Ambiguous` and timeouts become `Unknown`, and the attempt gets `SendAmbiguous`. `Mismatch` and unclassified errors stay `Sending` until reconciliation times them out.
+- The operation id (a ULID) is the idempotency key. The runner persists `Sending` in its own transaction before the provider call, so a crash after the call can never send again. `NotSent` returns the operation to `Queued` through the core's `OperationEvent::NotSent`, and the outbox row stays pending. `Declined`, `InvalidRequest` and `Unauthorized` fail the operation (the last two are reported). `Ambiguous` and timeouts become `Unknown`; a confirm's attempt gets `SendAmbiguous`. `Mismatch` and unclassified errors stay `Sending` until reconciliation times them out.
+- An ambiguous start leaves the attempt `Pending` and the start operation `Unknown`. `Reconcile` calls `start` again with the same request and idempotency key until it answers, then records `ReconcileSucceeded` with the provider payment (or `ReconcileFailed` and `VerifiedCancel` for a refusal). Starting never moves money, so this is safe; the provider contract now says so.
+- `capture` and `void` take the attempt claim and create the operation in one transaction (the outbox row has no session effect). The answer feeds `CaptureSucceeded`, `VoidSucceeded` or `ClaimedOperationFailed`. A second claim refuses with `ClaimConflict`.
+- `retry_refund` locks the session, checks that the cancellation is `Applied`, that every earlier refund of it is final and one `Failed`, and queues a refund for `obligations_total - obligations_settled()`.
 - Compensations insert into `orderable_compensations` (primary key `(provider, provider_tx_id, kind)`) in a savepoint before their operation. A unique violation records nothing more, so a replayed late payment never refunds twice. The test proves it: with the skip removed, the second webhook refunds again.
 - Hooks run in the transaction that claims their outbox row, so their database writes commit exactly once.
 - Webhooks and returns never read evidence from the request. They verify, then look the payment up with the provider.
@@ -58,10 +65,13 @@ All new, each with a doc test (most `no_run`, since they need an application):
 
 ## Core and provider trait gaps
 
-1. An ambiguous start has no `provider_ref`, and `LookupRequest` needs one, so reconciliation can only find such a payment when a webhook names it (or, for mPAY24, through the `{session}-{n}` reference fallback in the webhook route). A lookup by attempt reference, or a `provider_ref: Option<String>` on `LookupRequest`, would close it.
-2. The operation machine has no event for "the send never left" (`Sending` back to `Queued`). The runner writes `queued` directly. A `NotSent` event on `transition_operation` would keep that rule in the core.
-3. No `Checkout` method starts a capture or void for an authorized attempt yet (`AcquireClaim` plus a capture or void operation). `apply` takes the claim events, so this is additive.
-4. A failed refund stays failed; there is no retry path in the core or here.
+The four gaps of the first pass are closed: ambiguous starts are sent again, `NotSent` is a core event, capture and void have `Checkout` methods, and failed refunds have `retry_refund`.
+
+Still open, and outside this crate:
+
+1. The session refuses a `Cancellation` claim through `SessionEvent::Attempt` and refuses `Cancel` while paying, so a full cancellation of an authorized session is `void` and then `cancel` once the session is quoted again. A session event that takes the `Cancellation` claim and cancels in one step would need a core change.
+2. No `Expiry` claim path: an authorization nobody captures or voids stays `Paying`, and `ExpireSessions` reports it.
+3. `ProviderError::send_event` still maps `NotSent` to `None`; the runner applies `OperationEvent::NotSent` itself. Mapping it in `orderable-provider` would be the cleaner home.
 
 ## Laravel Rust 0.2 API notes
 
@@ -70,7 +80,7 @@ All new, each with a doc test (most `no_run`, since they need an application):
 - Doctests that link the framework fill a 15 GB tmpfs `/tmp` and the linker dies with a bus error. The checks below ran with `TMPDIR` on disk.
 - Tests run inside an uncommitted transaction, and `QUEUE_CONNECTION=sync` runs dispatched jobs inline, so the scenarios see the outbox run.
 
-Not verified: the MySQL suite (no MySQL server here) and the scheduled jobs in a running worker. The scenarios call the jobs directly with `app.job(..)`.
+Not verified: the MySQL suite (now nine scenarios) (no MySQL server here) and the scheduled jobs in a running worker. The scenarios call the jobs directly with `app.job(..)`.
 
 ## Checks run
 
@@ -79,7 +89,7 @@ rustc 1.100.0, `CARGO_TARGET_DIR=$HOME/.cache/orderable-m12-target`, `TMPDIR=$CA
 - `cargo fmt --check`: pass
 - `cargo clippy --all-targets --no-default-features -- -D warnings`: pass
 - `cargo clippy --all-targets --all-features -- -D warnings`: pass
-- `cargo test --no-default-features`: pass (laravel: 5 unit, 5 SQLite, 5 MySQL ignored, 28 doc)
+- `cargo test --no-default-features`: pass (laravel: 5 unit, 9 SQLite, 9 MySQL ignored, 31 doc; core operation tests 9)
 - `cargo test --all-features`: pass
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`: pass
 - `cargo tree -e normal --no-default-features -p orderable`: lists only `orderable`

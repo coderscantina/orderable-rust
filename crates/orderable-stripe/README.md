@@ -17,7 +17,7 @@ The default `reqwest` feature turns on `orderable_provider::http::ReqwestClient`
 
 ## Flow
 
-1. `start` creates a PaymentIntent with `automatic_payment_methods[enabled]=true` and the order reference in `metadata[orderable_reference]`. `Immediate` sends `capture_method=automatic`, `Authorize` sends `capture_method=manual`. The request's idempotency key goes out as `Idempotency-Key`. `Started.provider_ref` is the PaymentIntent id.
+1. `start` creates a PaymentIntent with `automatic_payment_methods[enabled]=true` and the order reference in `metadata[orderable_reference]`. `Immediate` sends `capture_method=automatic`, `Authorize` sends `capture_method=manual`. The request's idempotency key goes out as `Idempotency-Key`. `Started.provider_ref` is the PaymentIntent id. The intent is not confirmed, so `start` moves no money, and Stripe replays the first answer to a resend with the same key.
 2. The payment page calls `Stripe::client_secret(provider_ref)` and hands the secret to Stripe.js (Payment Element, `stripe.confirmPayment`). Call it again whenever the page reloads; nothing else stores the secret. Your `return_url` goes into `stripe.confirmPayment` in the browser, because Stripe only accepts it on a confirming request. `StartRequest.return_url` and `cancel_url` are not sent. `ExpectedPayment.reference` should be unique per attempt (the session gives `{session_id}-{n}`).
 3. After the customer returns, or when a webhook names the PaymentIntent, call `lookup`. Evidence comes only from that GET.
 4. `confirm` fetches the PaymentIntent and only posts `/confirm` when it is in `requires_confirmation`, which happens when your integration confirms server side. Otherwise it returns the fetched evidence.

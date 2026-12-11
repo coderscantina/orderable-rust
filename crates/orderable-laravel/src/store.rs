@@ -65,13 +65,20 @@ pub(crate) enum OperationRequest {
         expected: ExpectedPayment,
         provider_ref: String,
     },
+    Capture {
+        provider_tx_id: String,
+        amount: Money,
+    },
     Refund {
         provider_tx_id: String,
         amount: Money,
     },
+    /// `claimed` is true for a void under the attempt's claim, false for a
+    /// compensation.
     Void {
         provider_tx_id: String,
         currency: Currency,
+        claimed: bool,
     },
 }
 
@@ -366,6 +373,23 @@ pub(crate) async fn operation_by_ref(
     .await
 }
 
+/// The refund operations of a cancellation, oldest first.
+pub(crate) async fn cancellation_operations(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    cancellation_id: &str,
+) -> laravel::Result<Vec<OperationRow>> {
+    db::query!(
+        tx,
+        "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+         FROM orderable_operations
+         WHERE session_id = {session_id} AND cancellation_id = {cancellation_id}
+         ORDER BY id"
+    )
+    .select_as::<OperationRow>()
+    .await
+}
+
 /// Operations of attempt `number` in `state`, oldest first.
 pub(crate) async fn attempt_operations(
     tx: &mut AnyTransaction<'_>,
@@ -420,13 +444,15 @@ pub(crate) async fn insert_compensation(
 }
 
 /// Appends an outbox row.
+/// Inserts a pending outbox row. Operations that no session effect started
+/// (captures, voids, refund retries) have no `effect`.
 pub(crate) async fn insert_effect(
     tx: &mut AnyTransaction<'_>,
     session_id: &str,
-    effect: &SessionEffect,
+    effect: Option<&SessionEffect>,
     operation_id: Option<&str>,
 ) -> laravel::Result<()> {
-    let json = Json(effect);
+    let json = effect.map(Json);
     let now = laravel::now();
     db::query!(
         tx,

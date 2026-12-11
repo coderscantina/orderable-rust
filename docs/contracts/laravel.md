@@ -88,7 +88,7 @@ The outbox.
 | --- | --- | --- |
 | `id` | big integer, auto increment | run order, and the idempotency key hooks get |
 | `session_id` | string | indexed with `status` |
-| `effect` | JSON | the `SessionEffect` |
+| `effect` | JSON, nullable | the `SessionEffect`; null for an operation no effect started (capture, void, refund retry) |
 | `operation_id` | string(26), nullable | set when the effect is a provider call |
 | `status` | string(16) | `pending` or `done` |
 | `attempts` | integer | runs that started, successful or not |
@@ -134,8 +134,9 @@ Attempt `n`'s provider is the provider of its `payment` or `authorization` opera
 
 - `start`: `mode`, `expected`, `return_url`, `cancel_url`, `description`. Both URLs are the return route, `{APP_URL}/orderable/return/{provider}?session={id}`; the route looks the payment up either way.
 - `confirm`: `expected`, `provider_ref`.
+- `capture`: `provider_tx_id`, `amount`.
 - `refund`: `provider_tx_id`, `amount`.
-- `void`: `provider_tx_id`, `currency` (for `OperationLookup.currency`).
+- `void`: `provider_tx_id`, `currency` (for `OperationLookup.currency`), `claimed` (true under the attempt's `Void` claim, false for a compensation).
 
 ## Effect runner
 
@@ -164,15 +165,27 @@ For an outbox row with an operation:
 | Kind | Answer | Operation | Follow-up session event |
 | --- | --- | --- | --- |
 | `payment`, `authorization` | `Ok(Started)` | `Succeeded` | `VerifiedOutcome(evidence)` when `Started.evidence` is set, else none |
-| `payment`, `authorization` | `Declined` | `Failed` | `VerifiedCancel`: the provider refused to create the payment, so no charge exists |
+| `payment`, `authorization` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | `VerifiedCancel`: starting never moves money, so no charge exists |
+| `payment`, `authorization` | `Ambiguous` | `Unknown` | none: the attempt stays `Pending` and reconciliation sends the start again |
 | `confirm` | `Ok(evidence)` | `Succeeded` | `VerifiedOutcome(evidence)` |
-| `confirm` | `Declined` | `Failed` | none; reconciliation looks the attempt up |
-| `refund`, `void` | `Ok(result)` | `OperationOutcome::send_event` | for a cancellation refund that `Succeeded`: `RefundSucceeded { cancellation_id, operation_id, amount }`, with the provider's amount when it reports one |
-| any | `Ambiguous` | `Unknown` | `SendAmbiguous` for `payment`, `authorization`, `confirm` |
-| any | `NotSent`, `InvalidRequest`, `Unauthorized` | back to `Queued` | none; the row fails and retries |
+| `confirm` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | none; reconciliation looks the attempt up |
+| `confirm` | `Ambiguous` | `Unknown` | `SendAmbiguous` |
+| `capture`, `refund`, `void` | `Ok(result)` | `OperationOutcome::send_event` | see below |
+| `capture`, `refund`, `void` | `Declined`, `InvalidRequest`, `Unauthorized` | `Failed` | as a `Failed` result, see below |
+| `capture`, `refund`, `void` | `Ambiguous` | `Unknown` | none |
+| any | `NotSent` | `NotSent` back to `Queued` | none; the row fails and retries |
 | any | `Mismatch` or another error | stays `Sending` | none; reported, and reconciliation takes over after `sending_timeout` |
 
-`NotSent`, `InvalidRequest` and `Unauthorized` mean the provider did nothing, so putting the operation back to `Queued` is safe. The lifecycle has no `Sending -> Queued` event; the runner writes it directly.
+`InvalidRequest` and `Unauthorized` are also reported: the provider refused the request without acting, which is a bug or a configuration problem. Only `NotSent` returns an operation to `Queued`, through the core's `OperationEvent::NotSent`.
+
+Follow-ups of a final capture, refund or void answer:
+
+| Operation | `Succeeded` | `Failed` |
+| --- | --- | --- |
+| `capture` (always claimed) | `CaptureSucceeded { operation_id, captured }`, with the provider's amount when it reports one | `ClaimedOperationFailed { operation_id }` |
+| `void` with `claimed` | `VoidSucceeded { operation_id }` | `ClaimedOperationFailed { operation_id }` |
+| cancellation `refund` | `RefundSucceeded { cancellation_id, operation_id, amount }`, with the provider's amount when it reports one | none; `retry_refund` queues a new one |
+| compensation `refund` or `void` | none | none |
 
 ## Routes
 
@@ -221,11 +234,11 @@ Both are scheduled every minute by the service provider.
 
 ### `Reconcile` (`orderable.reconcile`)
 
-1. Operations `Sending` for longer than `sending_timeout` (a crash between the call and its record): `TimeoutOrAmbiguous`, then `SendAmbiguous` to the attempt for `payment`, `authorization` and `confirm`.
-2. `refund` and `void` operations in `Pending` or `Unknown`: `lookup_operation`. A `Succeeded` or `Failed` answer applies `ReconcileSucceeded` or `ReconcileFailed` with the same follow-up as a send. `Ok(None)` and `Pending` change nothing.
-3. Sessions in `paying`: refresh the last attempt through `lookup`, as a webhook does. An attempt whose start ended ambiguous has no `provider_ref` and cannot be looked up; it waits for a webhook or an operator.
-4. Sessions with `pending` outbox rows untouched for a minute: run them.
-
+1. Operations `Sending` for longer than `sending_timeout` (a crash between the call and its record): `TimeoutOrAmbiguous`, then `SendAmbiguous` to the attempt for `confirm`.
+2. `capture`, `refund` and `void` operations in `Pending` or `Unknown`: `lookup_operation`. A `Succeeded` or `Failed` answer applies `ReconcileSucceeded` or `ReconcileFailed` with the same follow-up as a send. `Ok(None)` and `Pending` change nothing.
+3. `payment` and `authorization` operations in `Unknown`: call `start` again with the same request and the operation id as idempotency key, without a new `Dispatch`. Starting never moves money and providers replay a create with the same key (see the [provider contract](providers.md#adapter-rules)), so the answer settles the operation: `ReconcileSucceeded` with the `provider_ref`, redirect and any evidence, or `ReconcileFailed` and `VerifiedCancel` for a refusal. `Ambiguous` and `NotSent` leave it `Unknown` for the next pass. The attempt stays `Pending` throughout, so it never waits in `Unknown` without a provider payment.
+4. Sessions in `paying`: refresh the last attempt through `lookup`, as a webhook does.
+5. Sessions with `pending` outbox rows untouched for a minute: run them.
 Errors are reported per item and do not stop the job.
 
 ### `ExpireSessions` (`orderable.expire_sessions`)
@@ -243,6 +256,9 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `accept_quote(id, revision)` | `AcceptQuote` |
 | `cancel(id)` | `Cancel` |
 | `cancel_lines(id, cancellation_id, lines)` | `CancelLines` |
+| `capture(id, amount)` | `AcquireClaim { kind: Capture }` on the authorized last attempt plus a `capture` operation, in one transaction; the provider's answer sends `CaptureSucceeded` or `ClaimedOperationFailed` |
+| `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again |
+| `retry_refund(id, cancellation_id)` | no event: a new `refund` operation for `obligations_total - obligations_settled()` of an `Applied` cancellation, when every earlier refund of it is final and at least one `Failed` |
 | `apply(id, event)` | any `SessionEvent`, for staff actions such as `RecordSettlement`; evidence events must come from provider lookups |
 | `refresh(id)` | looks the last attempt up, as the return route does without the confirm |
 | `session(id)`, `payment(id)` | read the state and the last attempt's payment |
@@ -255,5 +271,5 @@ Integration tests run on in-memory SQLite through `#[laravel::test]` and `refres
 
 ## Out of scope
 
-- Capturing or voiding an authorized attempt on the app's request (`AcquireClaim` plus a capture or void operation). `apply` takes the claim events, but no `Checkout` method starts those operations yet.
-- Retrying a failed refund. A failed operation stays visible; the app or an operator decides.
+- Cancelling an authorized session in one step. The session refuses a `Cancellation` claim through `Attempt` and refuses `Cancel` while paying, so a full cancellation is `void`, then `cancel` once the session is quoted again. Partial cancellation of an authorized attempt (a smaller capture) is `capture` with the kept amount.
+- Expiring an authorization (`Expiry` claim). An authorized session that nobody captures or voids is reported by `ExpireSessions`.

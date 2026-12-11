@@ -3,13 +3,14 @@
 
 use laravel::db;
 use laravel::time::ToSpan;
+use orderable::Money;
 use orderable::lifecycle::{
     AttemptEvent, OperationEvent, OperationState, TransitionError, transition_operation,
 };
 use orderable::session::SessionEvent;
 use orderable_provider::{
-    ConfirmRequest, NextAction, OperationLookup, OperationOutcome, OperationResult, ProviderError,
-    RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest,
+    CaptureRequest, ConfirmRequest, NextAction, OperationLookup, OperationOutcome, OperationResult,
+    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest,
 };
 
 use crate::checkout::{Checkout, CheckoutError, provider_failed, refused};
@@ -32,7 +33,8 @@ enum Recording {
         redirect_url: Option<String>,
         follow_up: Option<SessionEvent>,
     },
-    /// The provider did nothing: back to `Queued`, and fail the run.
+    /// The request never left: `NotSent` back to `Queued`, and fail the
+    /// run so the outbox row stays pending.
     Requeue(ProviderError),
     /// Unclear what happened: stay `Sending` until reconciliation takes it.
     Leave(ProviderError),
@@ -136,6 +138,17 @@ impl Checkout {
                 };
                 Answer::Confirmed(provider.confirm(&request).await)
             }
+            OperationRequest::Capture {
+                provider_tx_id,
+                amount,
+            } => {
+                let request = CaptureRequest {
+                    provider_tx_id: provider_tx_id.clone(),
+                    amount: *amount,
+                    idempotency_key,
+                };
+                Answer::Operation(provider.capture(&request).await)
+            }
             OperationRequest::Refund {
                 provider_tx_id,
                 amount,
@@ -175,13 +188,14 @@ impl Checkout {
                 follow_up,
             } => (event, provider_op_ref, redirect_url, follow_up),
             Recording::Requeue(error) => {
-                let id = &row.id;
-                let now = laravel::now();
-                db::query!(
-                    "UPDATE orderable_operations SET state = 'queued', updated_at = {now}
-                     WHERE id = {id} AND state = 'sending'"
-                )
-                .update()
+                db::transaction(async |tx| {
+                    if store::lock_operation(tx, &row.id).await?.state()? == from {
+                        let (queued, _) = transition_operation(&from, OperationEvent::NotSent)
+                            .map_err(refused)?;
+                        store::update_operation(tx, &row.id, queued, None, None).await?;
+                    }
+                    Ok(())
+                })
                 .await?;
                 return Err(provider_failed(error));
             }
@@ -252,18 +266,11 @@ impl Checkout {
         .select_as::<OperationRow>()
         .await?;
         for row in stale {
-            let follow_up = attempt_operation(&row)
-                .then(|| row.attempt())
-                .flatten()
-                .map(|number| SessionEvent::Attempt {
-                    number,
-                    event: AttemptEvent::SendAmbiguous,
-                });
             let recording = Recording::Apply {
                 event: OperationEvent::TimeoutOrAmbiguous,
                 provider_op_ref: None,
                 redirect_url: None,
-                follow_up,
+                follow_up: ambiguous_follow_up(&row),
             };
             let recorded = self
                 .record(None, &row, OperationState::Sending, recording)
@@ -274,12 +281,16 @@ impl Checkout {
         let open = db::query!(
             "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
              FROM orderable_operations
-             WHERE state IN ('pending', 'unknown') AND kind IN ('refund', 'void')"
+             WHERE (state IN ('pending', 'unknown') AND kind IN ('capture', 'refund', 'void'))
+                OR (state = 'unknown' AND kind IN ('payment', 'authorization'))"
         )
         .select_as::<OperationRow>()
         .await?;
         for row in open {
-            let recorded = self.reconcile_operation(&row).await;
+            let recorded = match row.request {
+                OperationRequest::Start { .. } => self.restart(&row).await,
+                _ => self.reconcile_operation(&row).await,
+            };
             self.after_reconcile(&row.session_id, recorded).await;
         }
 
@@ -307,17 +318,42 @@ impl Checkout {
         Ok(())
     }
 
-    /// Looks a refund or void up and records a final answer. `Ok(None)` and
-    /// a pending answer change nothing.
+    /// Sends an ambiguous start again with its idempotency key. Starting
+    /// never moves money and providers replay a create with the same key, so
+    /// the answer settles the operation. Another ambiguous answer, or one
+    /// that never left, keeps it `Unknown` for the next pass.
+    async fn restart(&self, row: &OperationRow) -> laravel::Result<usize> {
+        let Answer::Started(answer) = self.send(row).await? else {
+            return Ok(0);
+        };
+        let recording = match answer {
+            Ok(started) => started_recording(row, started, OperationEvent::ReconcileSucceeded),
+            Err(ProviderError::Ambiguous | ProviderError::NotSent) => return Ok(0),
+            Err(error) => match refusal(row, &error, OperationEvent::ReconcileFailed) {
+                Some(recording) => recording,
+                None => return Err(provider_failed(error)),
+            },
+        };
+        self.record(None, row, OperationState::Unknown, recording)
+            .await
+    }
+
+    /// Looks a capture, refund or void up and records a final answer.
+    /// `Ok(None)` and a pending answer change nothing.
     async fn reconcile_operation(&self, row: &OperationRow) -> laravel::Result<usize> {
         let (provider_tx_id, currency) = match &row.request {
-            OperationRequest::Refund {
+            OperationRequest::Capture {
+                provider_tx_id,
+                amount,
+            }
+            | OperationRequest::Refund {
                 provider_tx_id,
                 amount,
             } => (provider_tx_id, amount.currency()),
             OperationRequest::Void {
                 provider_tx_id,
                 currency,
+                ..
             } => (provider_tx_id, *currency),
             OperationRequest::Start { .. } | OperationRequest::Confirm { .. } => return Ok(0),
         };
@@ -341,7 +377,7 @@ impl Checkout {
         };
         let recording = Recording::Apply {
             event,
-            follow_up: refund_follow_up(row, &result),
+            follow_up: operation_follow_up(row, result.outcome, result.amount),
             provider_op_ref: result.provider_op_ref,
             redirect_url: None,
         };
@@ -377,88 +413,137 @@ impl Checkout {
     }
 }
 
-/// Payment, authorization and confirm operations move their attempt.
-fn attempt_operation(row: &OperationRow) -> bool {
-    matches!(
-        row.request,
-        OperationRequest::Start { .. } | OperationRequest::Confirm { .. }
-    )
-}
-
 /// What a send's answer means, per the contract's provider call table.
 fn recording(row: &OperationRow, answer: Answer) -> Recording {
-    let attempt_event = |event: AttemptEvent| {
-        row.attempt()
-            .map(|number| SessionEvent::Attempt { number, event })
-    };
-    let (error, on_decline) = match answer {
+    let error = match answer {
         Answer::Started(Ok(started)) => {
-            let redirect_url = match started.next {
-                NextAction::Redirect { url } => Some(url),
-                NextAction::None => None,
-            };
-            return Recording::Apply {
-                event: OperationEvent::ProviderSucceeded,
-                provider_op_ref: Some(started.provider_ref),
-                redirect_url,
-                follow_up: started
-                    .evidence
-                    .and_then(|evidence| attempt_event(AttemptEvent::VerifiedOutcome(evidence))),
-            };
+            return started_recording(row, started, OperationEvent::ProviderSucceeded);
         }
         Answer::Confirmed(Ok(evidence)) => {
             return Recording::Apply {
                 event: OperationEvent::ProviderSucceeded,
                 provider_op_ref: None,
                 redirect_url: None,
-                follow_up: attempt_event(AttemptEvent::VerifiedOutcome(evidence)),
+                follow_up: attempt_event(row, AttemptEvent::VerifiedOutcome(evidence)),
             };
         }
         Answer::Operation(Ok(result)) => {
             return Recording::Apply {
                 event: result.outcome.send_event(),
-                follow_up: refund_follow_up(row, &result),
+                follow_up: operation_follow_up(row, result.outcome, result.amount),
                 provider_op_ref: result.provider_op_ref,
                 redirect_url: None,
             };
         }
-        Answer::Started(Err(error)) => (error, attempt_event(AttemptEvent::VerifiedCancel)),
-        Answer::Confirmed(Err(error)) | Answer::Operation(Err(error)) => (error, None),
+        Answer::Started(Err(error))
+        | Answer::Confirmed(Err(error))
+        | Answer::Operation(Err(error)) => error,
     };
-    match error.send_event() {
-        Some(OperationEvent::TimeoutOrAmbiguous) => Recording::Apply {
+    match error {
+        ProviderError::NotSent => Recording::Requeue(error),
+        ProviderError::Ambiguous => Recording::Apply {
             event: OperationEvent::TimeoutOrAmbiguous,
             provider_op_ref: None,
             redirect_url: None,
-            follow_up: attempt_operation(row)
-                .then(|| attempt_event(AttemptEvent::SendAmbiguous))
-                .flatten(),
+            follow_up: ambiguous_follow_up(row),
         },
-        Some(event) => Recording::Apply {
-            event,
-            provider_op_ref: None,
-            redirect_url: None,
-            follow_up: on_decline,
-        },
-        None => match error {
-            ProviderError::NotSent
-            | ProviderError::InvalidRequest
-            | ProviderError::Unauthorized => Recording::Requeue(error),
-            _ => Recording::Leave(error),
-        },
+        error => {
+            refusal(row, &error, OperationEvent::ProviderFailed).unwrap_or(Recording::Leave(error))
+        }
     }
 }
 
-/// A cancellation refund that succeeded settles its obligation, with the
-/// provider's amount when it reports one.
-fn refund_follow_up(row: &OperationRow, result: &OperationResult) -> Option<SessionEvent> {
-    let cancellation_id = row.cancellation_id.clone()?;
-    let OperationRequest::Refund { amount, .. } = &row.request else {
-        return None;
+/// A start the provider answered: its payment, redirect and any evidence.
+fn started_recording(row: &OperationRow, started: Started, event: OperationEvent) -> Recording {
+    let redirect_url = match started.next {
+        NextAction::Redirect { url } => Some(url),
+        NextAction::None => None,
     };
-    (result.outcome == OperationOutcome::Succeeded).then(|| SessionEvent::RefundSucceeded {
-        cancellation_id,
-        operation_id: row.id.clone(),
-        amount: result.amount.unwrap_or(*amount),
+    Recording::Apply {
+        event,
+        provider_op_ref: Some(started.provider_ref),
+        redirect_url,
+        follow_up: started
+            .evidence
+            .and_then(|evidence| attempt_event(row, AttemptEvent::VerifiedOutcome(evidence))),
+    }
+}
+
+/// A provider that definitely did nothing: a decline, or a request it
+/// rejected (reported, since it is a bug or a configuration problem). The
+/// operation fails with `event`; a refused start cancels its attempt, since
+/// starting never moves money. `None` for errors that say nothing about the
+/// outcome.
+fn refusal(row: &OperationRow, error: &ProviderError, event: OperationEvent) -> Option<Recording> {
+    match error {
+        ProviderError::Declined { .. } => {}
+        ProviderError::InvalidRequest | ProviderError::Unauthorized => {
+            laravel::report(provider_failed(error.clone()));
+        }
+        _ => return None,
+    }
+    let follow_up = match row.request {
+        OperationRequest::Start { .. } => attempt_event(row, AttemptEvent::VerifiedCancel),
+        OperationRequest::Confirm { .. } => None,
+        _ => operation_follow_up(row, OperationOutcome::Failed, None),
+    };
+    Some(Recording::Apply {
+        event,
+        provider_op_ref: None,
+        redirect_url: None,
+        follow_up,
     })
+}
+
+/// An ambiguous confirm makes its attempt `Unknown` until a lookup settles
+/// it. An ambiguous start leaves the attempt `Pending`: reconciliation
+/// sends the start again.
+fn ambiguous_follow_up(row: &OperationRow) -> Option<SessionEvent> {
+    match row.request {
+        OperationRequest::Confirm { .. } => attempt_event(row, AttemptEvent::SendAmbiguous),
+        _ => None,
+    }
+}
+
+fn attempt_event(row: &OperationRow, event: AttemptEvent) -> Option<SessionEvent> {
+    row.attempt()
+        .map(|number| SessionEvent::Attempt { number, event })
+}
+
+/// What a final capture, refund or void answer means for the session: a
+/// claimed capture or void settles or releases its claim, a cancellation
+/// refund that succeeded settles its obligation, with the provider's amount
+/// when it reports one. Compensations change nothing.
+fn operation_follow_up(
+    row: &OperationRow,
+    outcome: OperationOutcome,
+    amount: Option<Money>,
+) -> Option<SessionEvent> {
+    let operation_id = row.id.clone();
+    match (&row.request, outcome) {
+        (OperationRequest::Refund { amount: asked, .. }, OperationOutcome::Succeeded) => {
+            Some(SessionEvent::RefundSucceeded {
+                cancellation_id: row.cancellation_id.clone()?,
+                operation_id,
+                amount: amount.unwrap_or(*asked),
+            })
+        }
+        (OperationRequest::Capture { amount: asked, .. }, OperationOutcome::Succeeded) => {
+            attempt_event(
+                row,
+                AttemptEvent::CaptureSucceeded {
+                    operation_id,
+                    captured: amount.unwrap_or(*asked),
+                },
+            )
+        }
+        (OperationRequest::Void { claimed: true, .. }, OperationOutcome::Succeeded) => {
+            attempt_event(row, AttemptEvent::VoidSucceeded { operation_id })
+        }
+        (
+            OperationRequest::Capture { .. } | OperationRequest::Void { claimed: true, .. },
+            OperationOutcome::Failed,
+        ) => attempt_event(row, AttemptEvent::ClaimedOperationFailed { operation_id }),
+        _ => None,
+    }
 }

@@ -66,7 +66,7 @@ match checkout.start_payment("checkout-17", request).await? {
 # Ok(()) }
 ```
 
-The other methods are `accept_quote`, `cancel`, `cancel_lines`, `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
+The other methods are `accept_quote`, `cancel`, `cancel_lines`, `capture` and `void` (for `Authorize` payments), `retry_refund` (after a cancellation refund failed), `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
 
 ## Hooks
 

@@ -54,3 +54,39 @@ async fn a_late_payment_is_refunded_once(app: Application) {
 async fn expiry_waits_for_an_active_attempt(app: Application) {
     common::expiry_waits_for_an_active_attempt(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_ambiguous_start_is_sent_again(app: Application) {
+    common::an_ambiguous_start_is_sent_again(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_authorization_is_captured(app: Application) {
+    common::an_authorization_is_captured(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn an_authorization_is_voided(app: Application) {
+    common::an_authorization_is_voided(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn a_failed_refund_is_retried(app: Application) {
+    common::a_failed_refund_is_retried(app).await;
+}

@@ -144,12 +144,13 @@ Models one outbound financial call to a provider or an audited offline entry.
 | `Sending` | `ProviderAccepted` | none | `Pending` | `[]` |
 | `Sending` | `ProviderSucceeded` | none | `Succeeded` | `[]` |
 | `Sending` | `ProviderFailed` | none | `Failed` | `[]` |
+| `Sending` | `NotSent` | the transport proves the request never left (connect failure, DNS, local validation) | `Queued` | `[]` |
 | `Sending` | `TimeoutOrAmbiguous` | none | `Unknown` | `[ScheduleReconciliation]` |
 | `Pending`, `Unknown` | `ReconcileSucceeded` | consumer holds verified provider evidence | `Succeeded` | `[]` |
 | `Pending`, `Unknown` | `ReconcileFailed` | consumer holds verified provider evidence (a lookup finding nothing while the call may still be in flight is not failure evidence) | `Failed` | `[]` |
 | `Unknown` | `OperatorResolved { succeeded }` | audited operator action | `Succeeded` if `succeeded` else `Failed` | `[]` |
 
-`Dispatch` on any state other than `Queued` returns `Err(TransitionError::AlreadyDispatched)`, so a timed-out charge or refund is never blindly resent. Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
+`Dispatch` on any state other than `Queued` returns `Err(TransitionError::AlreadyDispatched)`, so a timed-out charge or refund is never blindly resent. `NotSent` is the one way back to `Queued`, and only for a request that never left; anything that may have reached the provider is `TimeoutOrAmbiguous`. Any other `(state, event)` pair returns `Err(TransitionError::InvalidTransition)`.
 
 ## Cancellation (`orderable::lifecycle`)
 
@@ -178,7 +179,7 @@ Precondition, checked by the consumer in the same transaction before sending `Ap
 
 1. A callback or return with mismatched `amount`, `currency`, `account` or `reference` never transitions an `Attempt`.
 2. A timeout or ambiguous send always produces `Unknown`, never `Failed`.
-3. An `Operation` in `Sending`, `Pending`, `Unknown`, `Succeeded` or `Failed` never accepts `Dispatch`.
+3. An `Operation` in `Sending`, `Pending`, `Unknown`, `Succeeded` or `Failed` never accepts `Dispatch`. Only `NotSent`, for a request that never left, returns `Sending` to `Queued`.
 4. A verified late payment or authorization on `Failed` or `Cancelled` never transitions to `Paid` or `Authorized`; it emits a compensation refund or void effect.
 5. `Paid.refunded()` never exceeds `Paid.captured`, and `obligations_settled()` never exceeds `obligations_total`.
 6. A claim taken by `Cancellation` on `Authorized` is never released on `ClaimedOperationFailed`.
