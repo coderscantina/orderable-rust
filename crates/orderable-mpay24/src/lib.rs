@@ -8,7 +8,9 @@
 //! - `lookup` and `confirm` build [`VerifiedEvidence`] only from a
 //!   `TransactionStatus` answer, never from callback fields.
 //! - `capture`, `void` and `refund` send `ManualClear`, `ManualReverse` and
-//!   `ManualCredit`. `lookup_operation` reads `TransactionStatus`.
+//!   `ManualCredit`. `refund` refuses a payment that already has a credit
+//!   before sending, since mPAY24 allows one credit per transaction.
+//!   `lookup_operation` reads `TransactionStatus`.
 //! - `verify_webhook` only reads the `TID` from the unsigned confirmation
 //!   callback (its query string, or the body of a `POST`); the consumer
 //!   must look it up.
@@ -296,6 +298,20 @@ impl<C: HttpClient> Mpay24<C> {
         Ok((!params.is_empty()).then_some(Params(params)))
     }
 
+    /// The `STATUS` of transaction `mpay_tid`, `None` when mPAY24 has no
+    /// such transaction.
+    async fn status_of(&self, mpay_tid: &str) -> Result<Option<String>, ProviderError> {
+        let Some(params) = self.transaction_status("mpayTID", mpay_tid).await? else {
+            return Ok(None);
+        };
+        if params.require("MPAYTID")? != mpay_tid {
+            return Err(ProviderError::Mismatch);
+        }
+        params
+            .require("STATUS")
+            .map(|status| Some(status.to_owned()))
+    }
+
     /// Builds evidence from a `TransactionStatus` answer for `tid`.
     fn evidence(
         &self,
@@ -510,7 +526,12 @@ impl<C: HttpClient> Provider for Mpay24<C> {
         })
     }
 
-    /// `ManualCredit` for `amount`, at most the billed amount.
+    /// `ManualCredit` for `amount`, at most the billed amount. mPAY24 allows
+    /// one credit per transaction and its status can't tell two apart, so a
+    /// `TransactionStatus` by `mpayTID` runs first: `STATUS` `CREDITED`
+    /// refuses with [`ProviderError::InvalidRequest`] and sends nothing. An
+    /// ambiguous status answer is [`ProviderError::NotSent`], since the
+    /// credit never left.
     fn refund<'a>(
         &'a self,
         request: &'a RefundRequest,
@@ -518,6 +539,14 @@ impl<C: HttpClient> Provider for Mpay24<C> {
         Box::pin(async move {
             let mpay_tid = mpay_tid(&request.provider_tx_id)?;
             let amount = cents(request.amount)?;
+            match self.status_of(mpay_tid).await {
+                Ok(Some(status)) if status == "CREDITED" => {
+                    return Err(ProviderError::InvalidRequest);
+                }
+                Ok(_) => {}
+                Err(ProviderError::Ambiguous) => return Err(ProviderError::NotSent),
+                Err(error) => return Err(error),
+            }
             let children = format!(
                 "{}{}",
                 element("mpayTID", mpay_tid),
@@ -547,7 +576,11 @@ impl<C: HttpClient> Provider for Mpay24<C> {
     }
 
     /// `TransactionStatus` by `mpayTID`, read against the operation kind.
-    /// A state that does not show the operation yet is `Ok(None)`.
+    /// A state that does not show the operation yet is `Ok(None)`. A refund
+    /// is `Succeeded` on `CREDITED` only with a `provider_op_ref`, which only
+    /// an accepted `ManualCredit` of this operation hands out; without one
+    /// the credit can't be tied to this operation and the answer is
+    /// `Ok(None)`.
     fn lookup_operation<'a>(
         &'a self,
         request: &'a OperationLookup,
@@ -560,18 +593,16 @@ impl<C: HttpClient> Provider for Mpay24<C> {
             ) {
                 return Err(ProviderError::InvalidRequest);
             }
-            let Some(params) = self.transaction_status("mpayTID", mpay_tid).await? else {
+            let Some(status) = self.status_of(mpay_tid).await? else {
                 return Ok(None);
             };
-            if params.require("MPAYTID")? != mpay_tid {
-                return Err(ProviderError::Mismatch);
-            }
-            let outcome = match (request.kind, params.require("STATUS")?) {
+            let tied = request.provider_op_ref.is_some();
+            let outcome = match (request.kind, status.as_str()) {
                 (OperationKind::Capture, "BILLED" | "CREDITED")
-                | (OperationKind::Void, "REVERSED")
-                | (OperationKind::Refund, "CREDITED") => OperationOutcome::Succeeded,
+                | (OperationKind::Void, "REVERSED") => OperationOutcome::Succeeded,
+                (OperationKind::Refund, "CREDITED") if tied => OperationOutcome::Succeeded,
                 (OperationKind::Capture | OperationKind::Void, "RESERVED")
-                | (OperationKind::Refund, "BILLED") => return Ok(None),
+                | (OperationKind::Refund, "BILLED" | "CREDITED") => return Ok(None),
                 (_, "ERROR")
                 | (OperationKind::Capture, "REVERSED")
                 | (OperationKind::Void, "BILLED" | "CREDITED")

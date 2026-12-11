@@ -445,17 +445,46 @@ async fn capture_void_and_refund_send_manual_operations() {
         "<etp:ManualReverse><merchantID>91234</merchantID><mpayTID>1234567</mpayTID></etp:ManualReverse>"
     ));
 
-    let fake = Fake::default().reply(ok(fixture("manual_credit_ok.xml")));
-    let refund = RefundRequest {
+    let fake = Fake::default()
+        .reply(ok(status_fixture("BILLED")))
+        .reply(ok(fixture("manual_credit_ok.xml")));
+    let result = adapter(&fake).refund(&refund_request()).await.unwrap();
+    assert_eq!(result.outcome, OperationOutcome::Succeeded);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        String::from_utf8_lossy(&requests[0].body)
+            .contains("<mpayTID>1234567</mpayTID></etp:TransactionStatus>")
+    );
+    assert!(String::from_utf8_lossy(&requests[1].body).contains(
+        "<etp:ManualCredit><merchantID>91234</merchantID><mpayTID>1234567</mpayTID><amount>2550</amount></etp:ManualCredit>"
+    ));
+}
+
+fn refund_request() -> RefundRequest {
+    RefundRequest {
         provider_tx_id: "1234567".into(),
         amount: eur(2_550),
         idempotency_key: "op-refund".into(),
-    };
-    let result = adapter(&fake).refund(&refund).await.unwrap();
-    assert_eq!(result.outcome, OperationOutcome::Succeeded);
-    assert!(fake.sent().contains(
-        "<etp:ManualCredit><merchantID>91234</merchantID><mpayTID>1234567</mpayTID><amount>2550</amount></etp:ManualCredit>"
-    ));
+    }
+}
+
+#[tokio::test]
+async fn refund_on_a_credited_payment_sends_no_credit() {
+    let fake = Fake::default().reply(ok(status_fixture("CREDITED")));
+    assert_eq!(
+        adapter(&fake).refund(&refund_request()).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(!fake.sent().contains("ManualCredit"));
+
+    // The credit never left when the status check is ambiguous.
+    let fake = Fake::default().reply(status(503, ""));
+    assert_eq!(
+        adapter(&fake).refund(&refund_request()).await,
+        Err(ProviderError::NotSent)
+    );
+    assert!(!fake.sent().contains("ManualCredit"));
 }
 
 #[tokio::test]
@@ -519,7 +548,7 @@ async fn lookup_operation_reads_the_status_against_the_kind() {
         (Void, "REVERSED", Some(OperationOutcome::Succeeded)),
         (Void, "RESERVED", None),
         (Void, "BILLED", Some(OperationOutcome::Failed)),
-        (Refund, "CREDITED", Some(OperationOutcome::Succeeded)),
+        (Refund, "CREDITED", None),
         (Refund, "BILLED", None),
         (Refund, "ERROR", Some(OperationOutcome::Failed)),
         (Refund, "SUSPENDED", Some(OperationOutcome::Pending)),
@@ -544,6 +573,34 @@ async fn lookup_operation_reads_the_status_against_the_kind() {
                 .contains("<mpayTID>1234567</mpayTID></etp:TransactionStatus>")
         );
     }
+}
+
+#[tokio::test]
+async fn a_refund_lookup_counts_a_credit_only_when_tied_to_the_operation() {
+    let lookup = |provider_op_ref: Option<&str>| OperationLookup {
+        kind: OperationKind::Refund,
+        provider_tx_id: "1234567".into(),
+        idempotency_key: "op-refund".into(),
+        provider_op_ref: provider_op_ref.map(str::to_owned),
+        currency: Currency::new("EUR", 2).unwrap(),
+    };
+
+    // A credit after an accepted `ManualCredit` of this operation is its own.
+    let fake = Fake::default().reply(ok(status_fixture("CREDITED")));
+    let result = adapter(&fake)
+        .lookup_operation(&lookup(Some("7654322")))
+        .await;
+    assert_eq!(
+        result.unwrap().map(|result| result.outcome),
+        Some(OperationOutcome::Succeeded)
+    );
+
+    // Without one, the credit may belong to another operation.
+    let fake = Fake::default().reply(ok(status_fixture("CREDITED")));
+    assert_eq!(
+        adapter(&fake).lookup_operation(&lookup(None)).await,
+        Ok(None)
+    );
 }
 
 #[tokio::test]

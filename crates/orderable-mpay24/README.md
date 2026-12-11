@@ -36,7 +36,7 @@ let mpay24 = Mpay24::new(
 | `confirm` | `TransactionStatus` by `tid` | mPAY24 never asks for a separate confirm, so this is a lookup. No transaction yet is `InvalidRequest`. |
 | `capture` | `ManualClear` | `clearingDetails` with `mpayTID` and `amount` in cents. |
 | `void` | `ManualReverse` | `mpayTID`. |
-| `refund` | `ManualCredit` | `mpayTID` and `amount` in cents. |
+| `refund` | `TransactionStatus` by `mpayTID`, then `ManualCredit` | `mpayTID` and `amount` in cents. `STATUS` `CREDITED` is `InvalidRequest` and sends no credit, see [one credit per payment](#one-credit-per-payment). |
 | `cancel_start` | none | Returns `Ok`; mPAY24 can't close a payment page. |
 | `lookup_operation` | `TransactionStatus` by `mpayTID` | See the operation table below. |
 | `verify_webhook` | none | Reads `TID` from the callback query. |
@@ -82,9 +82,17 @@ The manual calls read the returned `transaction`: `mpayTID` must match (`Mismatc
 | --- | --- | --- | --- | --- |
 | `Capture` | `BILLED`, `CREDITED` | `RESERVED` | `REVERSED`, `ERROR` | other |
 | `Void` | `REVERSED` | `RESERVED` | `BILLED`, `CREDITED`, `ERROR` | other |
-| `Refund` | `CREDITED` | `BILLED` | `RESERVED`, `REVERSED`, `ERROR` | other |
+| `Refund` | `CREDITED` with a `provider_op_ref` | `BILLED`, `CREDITED` without a `provider_op_ref` | `RESERVED`, `REVERSED`, `ERROR` | other |
 
 Other operation kinds are `InvalidRequest`.
+
+### One credit per payment
+
+mPAY24 allows one credit per transaction, and `TransactionStatus` shows only that a credit exists, not which request made it. `ManualCredit` takes no reference of ours, so the adapter can't send the operation id along.
+
+- `refund` looks the transaction up first and refuses with `InvalidRequest` when `STATUS` is `CREDITED`, before sending `ManualCredit`. That one status check is enough: mPAY24 has no state for "credited twice", and a refund on any other state goes to mPAY24, which decides. An ambiguous status answer is `NotSent`, since the credit never left, so the `Operation` machine queues it again.
+- `lookup_operation` for a refund counts `CREDITED` as `Succeeded` only when the lookup carries a `provider_op_ref`. Only an accepted `ManualCredit` of this operation hands one out (its `stateID`), and since a transaction takes one credit, that credit is this operation's. Without one, the credit may come from another operation or from the mPAY24 merchant interface, so the lookup returns `Ok(None)` and the consumer settles the operation by hand, like a PayPal refund lookup without `provider_op_ref`.
+- Two refunds sent at the same moment can both pass the status check. The consumer runs at most one refund per payment at a time.
 
 ### No idempotency keys
 
@@ -92,7 +100,7 @@ mPAY24 takes no idempotency keys, so the adapter can't pass the operation id alo
 
 - The `Operation` machine never dispatches an operation twice. One in `Sending` or `Unknown` is reconciled with `lookup_operation`, never resent. `start` is the exception, see below.
 - After `Ambiguous`, look up before queuing a new operation. A capture is done once `STATUS` is `BILLED`, a void once it is `REVERSED`, a refund once it is `CREDITED`.
-- mPAY24 allows one credit per transaction. A second partial refund can't be told apart from the first by `TransactionStatus`, so treat refunds as one per payment.
+- mPAY24 allows one credit per transaction, so treat refunds as one per payment. See [one credit per payment](#one-credit-per-payment).
 - `SelectPayment` only opens a payment page and moves no money, and `provider_ref` is the `Tid`, the attempt reference itself. A repeated start is harmless and names the same payment, so the consumer resends an ambiguous start.
 
 ## Errors
