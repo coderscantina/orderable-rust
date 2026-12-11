@@ -678,6 +678,9 @@ impl Checkout {
                 report(error.context(format!(
                     "checkout session {session_id} could not expire its authorization"
                 )));
+                if let Err(touch) = store::touch_session(&session_id).await {
+                    report(touch);
+                }
             }
         }
 

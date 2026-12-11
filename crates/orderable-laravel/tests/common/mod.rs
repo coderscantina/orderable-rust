@@ -62,6 +62,8 @@ pub struct FakeState {
     pub outcome: Mutex<Option<ProviderOutcome>>,
     /// Overrides the amount returned by `lookup` when set.
     pub lookup_amount: Mutex<Option<Money>>,
+    /// Fails lookups whose reference starts with this prefix as `Ambiguous`.
+    pub fail_lookup_prefix: Mutex<Option<String>>,
     /// Errors for the next starts; empty means the start answers.
     pub start_errors: Mutex<VecDeque<ProviderError>>,
     /// Answers for the next refunds; empty means `Succeeded`.
@@ -199,6 +201,15 @@ impl Provider for Fake {
         Box::pin(async move {
             if let Some(during) = during {
                 during.await;
+            }
+            if state
+                .fail_lookup_prefix
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|prefix| request.expected.reference.starts_with(prefix))
+            {
+                return Err(ProviderError::Ambiguous);
             }
             let outcome = *state.outcome.lock().unwrap();
             let amount = state
@@ -1275,4 +1286,51 @@ pub async fn authorization_expiry_does_not_void_a_newer_attempt(app: Application
     // Only the staff void of attempt 1 ran; the fresh attempt 2 was not voided.
     assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
     assert_eq!(reports.mention("checkout-17"), 0);
+}
+
+pub async fn failing_authorization_expiries_do_not_starve_later_ones(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let quote = priced();
+
+    // Fill the paying-expiry batch with older unpaid invoices so step 3 does
+    // not mask an untouched authorization failure in step 1.
+    for index in 0..100 {
+        let id = format!("invoice-{index:03}");
+        checkout.open(&id, quote.clone()).await.unwrap();
+        checkout
+            .start_payment(
+                &id,
+                PaymentRequest {
+                    mode: AttemptMode::Invoice,
+                    provider: None,
+                    account: "acct_1".into(),
+                    quote: quote.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    // Fill the authorization-expiry batch with 100 authorizations whose lookup
+    // fails, then add one healthy authorization right behind them.
+    app.travel(1.second());
+    for index in 0..100 {
+        authorized(&app, &format!("bad-auth-{index:03}")).await;
+    }
+    app.travel(1.second());
+    authorized(&app, "z-good-auth").await;
+    *fake.fail_lookup_prefix.lock().unwrap() = Some("bad-auth-".into());
+
+    app.travel(3.days());
+    app.job(ExpireSessions).await.assert_succeeded();
+    app.travel(1.minute());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(
+        session(&checkout, "z-good-auth").await.stage,
+        SessionStage::Expired
+    );
+    assert_eq!(fake.voids.load(Ordering::SeqCst), 1);
 }

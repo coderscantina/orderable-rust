@@ -142,6 +142,11 @@ async fn authorization_expiry_does_not_void_a_newer_attempt(app: Application) {
     common::authorization_expiry_does_not_void_a_newer_attempt(app).await;
 }
 
+#[laravel::test(app = sqlite)]
+async fn failing_authorization_expiries_do_not_starve_later_ones(app: Application) {
+    common::failing_authorization_expiries_do_not_starve_later_ones(app).await;
+}
+
 /// SQLite only: a trigger that drops every versioned session write stands
 /// in for other writers winning each version check.
 #[laravel::test(app = sqlite)]
