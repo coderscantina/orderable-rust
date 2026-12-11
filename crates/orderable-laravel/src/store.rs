@@ -4,6 +4,7 @@ use std::fmt;
 
 use laravel::db::sqlx::types::Json;
 use laravel::db::{self, AnyTransaction, Driver};
+use laravel::time::ZonedDateTime;
 use orderable::lifecycle::{AttemptMode, ExpectedPayment, OperationKind, OperationState};
 use orderable::session::{SessionEffect, SessionStage, SessionState};
 use orderable::{Currency, Money};
@@ -80,6 +81,8 @@ pub(crate) enum OperationRequest {
         currency: Currency,
         claimed: bool,
     },
+    /// Ends an abandoned attempt's provider payment.
+    CancelStart { provider_ref: String },
 }
 
 /// A new operation row, always `Queued`.
@@ -390,6 +393,72 @@ pub(crate) async fn cancellation_operations(
     .await
 }
 
+/// Operations of `kind` on attempt `number` that are not final (`queued`,
+/// `sending`, `pending` or `unknown`), oldest first.
+pub(crate) async fn open_operations(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    number: u32,
+    kind: OperationKind,
+) -> laravel::Result<Vec<OperationRow>> {
+    let attempt = i64::from(number);
+    let kind = kind_name(kind);
+    db::query!(
+        tx,
+        "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+         FROM orderable_operations
+         WHERE session_id = {session_id} AND attempt = {attempt} AND kind = {kind}
+           AND state IN ('queued', 'sending', 'pending', 'unknown')
+         ORDER BY id"
+    )
+    .select_as::<OperationRow>()
+    .await
+}
+
+/// Reads an operation without locking it.
+pub(crate) async fn find_operation(
+    tx: &mut AnyTransaction<'_>,
+    id: &str,
+) -> laravel::Result<Option<OperationRow>> {
+    db::query!(
+        tx,
+        "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
+         FROM orderable_operations WHERE id = {id}"
+    )
+    .select_one_as::<OperationRow>()
+    .await
+}
+
+/// Whether the operation is unchanged since `cutoff`.
+pub(crate) async fn unchanged_since(id: &str, cutoff: &ZonedDateTime) -> laravel::Result<bool> {
+    let rows =
+        db::query!("SELECT id FROM orderable_operations WHERE id = {id} AND updated_at < {cutoff}")
+            .select_as::<String>()
+            .await?;
+    Ok(!rows.is_empty())
+}
+
+/// Moves an operation to the back of the reconciliation queue, which reads
+/// the oldest `updated_at` first.
+pub(crate) async fn touch_operation(id: &str) -> laravel::Result<()> {
+    let now = laravel::now();
+    db::query!("UPDATE orderable_operations SET updated_at = {now} WHERE id = {id}")
+        .update()
+        .await?;
+    Ok(())
+}
+
+/// Moves a session to the back of the reconciliation and expiry queues,
+/// which read the oldest `updated_at` first. The version stays, since the
+/// state does not change.
+pub(crate) async fn touch_session(id: &str) -> laravel::Result<()> {
+    let now = laravel::now();
+    db::query!("UPDATE orderable_sessions SET updated_at = {now} WHERE id = {id}")
+        .update()
+        .await?;
+    Ok(())
+}
+
 /// Operations of attempt `number` in `state`, oldest first.
 pub(crate) async fn attempt_operations(
     tx: &mut AnyTransaction<'_>,
@@ -443,7 +512,6 @@ pub(crate) async fn insert_compensation(
     }
 }
 
-/// Appends an outbox row.
 /// Inserts a pending outbox row. Operations that no session effect started
 /// (captures, voids, refund retries) have no `effect`.
 pub(crate) async fn insert_effect(
@@ -494,6 +562,23 @@ pub(crate) async fn claim_effect(tx: &mut AnyTransaction<'_>, id: i64) -> larave
     .update()
     .await?;
     Ok(claimed == 1)
+}
+
+/// Sets the outbox rows of an operation back to pending, so an operation
+/// that returns to `Queued` always has a row that sends it.
+pub(crate) async fn requeue_effects(
+    tx: &mut AnyTransaction<'_>,
+    operation_id: &str,
+) -> laravel::Result<()> {
+    let now = laravel::now();
+    db::query!(
+        tx,
+        "UPDATE orderable_effects SET status = 'pending', updated_at = {now}
+         WHERE operation_id = {operation_id}"
+    )
+    .update()
+    .await?;
+    Ok(())
 }
 
 /// An outbox row's effect.

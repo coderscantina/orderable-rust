@@ -94,3 +94,37 @@ rustc 1.100.0, `CARGO_TARGET_DIR=$HOME/.cache/orderable-m12-target`, `TMPDIR=$CA
 - `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`: pass
 - `cargo tree -e normal --no-default-features -p orderable`: lists only `orderable`
 - `cargo package -p orderable-laravel --list`: src, migrations, build.rs, README, LICENSE-MIT, Cargo.toml
+
+## Security review fixes
+
+Fixes for the six findings of the 2026-12-11 security review. Every reproduced finding has a SQLite scenario (also in the MySQL suite, ignored without `DATABASE_URL`). The three race and guard scenarios were checked to fail with their fix reverted.
+
+1. **Requeue lost the outbox row.** A run that finds the operation `Sending` (`AlreadyDispatched` on `Sending`) now leaves the outbox row `pending` and stops its loop, so the effects after it keep their order; the sending run continues. `AlreadyDispatched` on later states still marks the row `done`. The `NotSent` requeue sets the operation's outbox rows back to `pending` in the same transaction, so a `Queued` operation always has a row. Scenario `a_requeued_start_keeps_its_outbox_row`: a second runner starts inside the provider's start call, the start answers `NotSent`, and the payment still starts on the retry.
+2. **Unknown operations with no provider record never resolved.** New `Checkout::resolve_operation(operation_id, succeeded)` applies `OperatorResolved` under the session and operation locks, with the follow-up a provider answer sends, and dispatches the outbox. New `CheckoutError::OperationNotFound` (404). Reconciliation reports an `Unknown` capture, refund or void the provider has no record of on every pass once it has been `Unknown` for `sending_timeout`. Nothing resends them. Scenario `an_unknown_operation_is_resolved_by_an_operator`.
+3. **A stale lookup reverted a confirm and allowed a second one.** Under the session lock, `Pending` and `RequiresAction` evidence is ignored while the attempt has an open `confirm` (`queued`, `sending`, `pending`, `unknown`), and recording `StartConfirmOperation` refuses with `InvalidTransition` while one exists, which covers `apply` too. Scenario `a_stale_lookup_never_confirms_twice`: three returns after an ambiguous confirm send one confirm.
+4. **Unbounded, overlapping passes and no exit for abandoned attempts.** In Laravel Rust 0.2 a scheduled job task's `without_overlapping` lock is released once the job is dispatched, so it can't stop two runs of a queued job. Both jobs now hold a cache lock (`orderable:reconcile`, `orderable:expire-sessions`) for their run and skip when it is taken, and have a 10 minute `timeout`; the lock lasts as long. Each step of a pass takes 100 rows, oldest `updated_at` first, and a row looked at without a change gets a new `updated_at`, so stuck rows don't starve the rest. `Unknown` operations with no provider record keep their `updated_at`, which dates the report. `ExpireSessions` first ends abandoned attempts (`Pending` or `RequiresAction`, provider mode, a provider payment, no confirm open): a `cancel_attempt` operation, `Sending` before the call, `cancel_start`, then a lookup; final evidence applies, and an accepted cancel with the payment still open is `VerifiedCancel`. A confirm that started meanwhile blocks the cancel. `Expire` then releases the holds. The webhook path already sent `VerifiedLatePayment` for `Cancelled` attempts. Lookups now also settle an `Unknown` `cancel_attempt`. Scenario `an_abandoned_attempt_expires`: a Stripe-like attempt is cancelled, the session expires with one `ReleaseHolds`, and a late payment is refunded once. `expiry_waits_for_an_active_attempt` now uses an authorized session, since a pending one is no longer left waiting.
+5. **Lock order.** Every transaction that locks both rows locks the session first: recording a provider answer (`record`) now locks the session before the operation, and the lookup path locks the session before it reads or settles operations. Fixed by reading; SQLite can't show the deadlock.
+6. **Public return route costs provider lookups.** The route uses Laravel Rust's `Throttle`: 30 requests a minute per client address, bucket `orderable-return`, counted in the default cache store. Scenario `the_return_route_is_rate_limited`. The 404 for an unknown session against the redirect for a known one stays and is documented in the contract and on `customer_return`: session ids are the app's to make unguessable.
+
+The contract's `attempt` column note now says the adapter always sets it.
+
+### Choices
+
+- The limits are constants (100 rows a step, 10 minute timeout and lock, 30 returns a minute), not configuration. They can become `OrderableConfig` fields if an app needs to tune them.
+- The jobs need a cache store with atomic locks and the throttle needs compare and swap. Every built-in store has both. The memory store only coordinates within one process.
+- A `cancel_attempt` refused with `InvalidRequest` (Stripe's answer once money moved) is reported like any refusal, then the lookup applies the payment.
+- Resolving an `Unknown` start as succeeded leaves the attempt without a provider payment to look up. Reconciliation sends starts again on its own, so an operator should not need that.
+
+### Checks run
+
+rustc 1.100.0, default target dir, `TMPDIR=$HOME/.cache/orderable-tmp`, workspace-wide:
+
+- `cargo fmt --check`: pass
+- `cargo clippy --all-targets --no-default-features -- -D warnings`: pass
+- `cargo clippy --all-targets --all-features -- -D warnings`: pass
+- `cargo test --no-default-features`: pass (laravel: 5 unit, 14 SQLite, 14 MySQL ignored, 32 doc)
+- `cargo test --all-features`: pass
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`: pass
+- `cargo tree -e normal --no-default-features -p orderable`: lists only `orderable`
+
+Not verified: the MySQL suite (no server here), the job locks and timeouts in a running worker (the scenarios call the jobs directly), and the deadlock fix, which no SQLite test can show.

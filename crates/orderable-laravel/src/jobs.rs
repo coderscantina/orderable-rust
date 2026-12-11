@@ -2,8 +2,18 @@
 
 use laravel::container::Inject;
 use laravel::queue::{Queueable, job};
+use laravel::time::ToSpan;
 
 use crate::Checkout;
+
+/// The lock a pass holds while it runs; a pass that finds it taken skips.
+/// The scheduler's `without_overlapping` only guards dispatching a queued
+/// job, not running it, so the jobs lock themselves. The lock lasts as long
+/// as the jobs' 10 minute timeout, so a worker that dies never blocks the
+/// next pass for longer.
+fn pass_lock(name: &str) -> laravel::Result<laravel::cache::Lock> {
+    laravel::cache::lock(name, 10.minutes())
+}
 
 /// Runs a session's pending outbox rows in order. `Checkout` dispatches it
 /// after every committed transition.
@@ -32,6 +42,10 @@ impl RunEffects {
 /// voids in `Pending` or `Unknown`, sessions still paying, and outbox rows
 /// nobody ran. The service provider schedules it every minute.
 ///
+/// A pass takes at most 100 rows per step, oldest first, and stops after 10
+/// minutes. A pass that finds another one running skips, which needs a cache
+/// store with locks (every built-in store has them).
+///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
 /// orderable_laravel::Reconcile.dispatch().await?;
@@ -40,16 +54,22 @@ impl RunEffects {
 #[derive(Debug, Clone, Copy, Queueable)]
 pub struct Reconcile;
 
-#[job(name = "orderable.reconcile")]
+#[job(name = "orderable.reconcile", timeout = 10.minutes())]
 impl Reconcile {
     async fn handle(self, checkout: Inject<Checkout>) -> laravel::Result<()> {
-        checkout.reconcile().await
+        pass_lock("orderable:reconcile")?
+            .get(|| checkout.reconcile())
+            .await
+            .map(drop)
     }
 }
 
 /// Sends `Expire` to sessions older than `ORDERABLE_SESSION_TTL` that are
-/// not paid or ended. A session with an active attempt refuses, which is
-/// reported. The service provider schedules it every minute.
+/// not paid or ended. An attempt the customer left `Pending` or
+/// `RequiresAction` is cancelled with its provider first. A session whose
+/// attempt is still active after that (`Unknown`, `Authorized`, a confirm in
+/// flight) refuses, which is reported. The service provider schedules it
+/// every minute, with the same limits and lock as [`Reconcile`].
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
@@ -59,9 +79,12 @@ impl Reconcile {
 #[derive(Debug, Clone, Copy, Queueable)]
 pub struct ExpireSessions;
 
-#[job(name = "orderable.expire_sessions")]
+#[job(name = "orderable.expire_sessions", timeout = 10.minutes())]
 impl ExpireSessions {
     async fn handle(self, checkout: Inject<Checkout>) -> laravel::Result<()> {
-        checkout.expire().await
+        pass_lock("orderable:expire-sessions")?
+            .get(|| checkout.expire())
+            .await
+            .map(drop)
     }
 }

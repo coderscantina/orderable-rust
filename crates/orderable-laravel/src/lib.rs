@@ -88,6 +88,9 @@ pub struct OrderableConfig {
 /// Registers the adapter: config, migrations, routes, the [`Checkout`]
 /// service and the scheduled [`Reconcile`] and [`ExpireSessions`] jobs.
 ///
+/// The jobs and the return route's rate limit use the default cache store,
+/// which needs locks and compare and swap, as every built-in store has.
+///
 /// The application registers a [`Providers`] instance and an
 /// `Arc<dyn CheckoutHooks>`; see the [crate docs](crate).
 ///

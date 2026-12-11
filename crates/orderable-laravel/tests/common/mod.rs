@@ -16,7 +16,7 @@ use orderable::session::{SessionEffect, SessionStage, SessionState};
 use orderable::{Currency, Line, Money, Quote, Rate, Rounding, TaxMethod, TaxPolicy, TaxRule};
 use orderable_laravel::{
     AppEffect, Checkout, CheckoutHooks, ExpireSessions, OrderableServiceProvider, Payment,
-    PaymentRequest, PaymentStart, Providers, Reconcile,
+    PaymentRequest, PaymentStart, Providers, Reconcile, RunEffects,
 };
 use orderable_provider::{
     BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
@@ -60,7 +60,13 @@ pub struct FakeState {
     pub refund_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
     /// What an operation lookup finds.
     pub operation_lookup: Mutex<Option<OperationOutcome>>,
+    /// Errors for the next confirms; empty means `InvalidRequest`.
+    pub confirm_errors: Mutex<VecDeque<ProviderError>>,
+    /// Runs inside the next start, before it answers.
+    pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
     pub starts: AtomicUsize,
+    pub confirms: AtomicUsize,
+    pub cancels: AtomicUsize,
     pub captures: AtomicUsize,
     pub voids: AtomicUsize,
     pub refunds: AtomicUsize,
@@ -88,7 +94,11 @@ impl Provider for Fake {
         self.0.starts.fetch_add(1, Ordering::SeqCst);
         let provider_ref = format!("pay_{}", request.expected.reference);
         let error = self.0.start_errors.lock().unwrap().pop_front();
+        let during = self.0.during_start.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(during) = during {
+                during.await;
+            }
             if let Some(error) = error {
                 return Err(error);
             }
@@ -106,7 +116,9 @@ impl Provider for Fake {
         &'a self,
         _: &'a ConfirmRequest,
     ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>> {
-        Box::pin(async { Err(ProviderError::InvalidRequest) })
+        self.0.confirms.fetch_add(1, Ordering::SeqCst);
+        let error = self.0.confirm_errors.lock().unwrap().pop_front();
+        Box::pin(async { Err(error.unwrap_or(ProviderError::InvalidRequest)) })
     }
 
     fn capture<'a>(
@@ -156,10 +168,13 @@ impl Provider for Fake {
         })
     }
 
+    /// Cancels like Stripe: a lookup reports the payment cancelled after.
     fn cancel_start<'a>(
         &'a self,
         _: &'a CancelStartRequest,
     ) -> BoxFuture<'a, Result<(), ProviderError>> {
+        self.0.cancels.fetch_add(1, Ordering::SeqCst);
+        self.0.set_outcome(ProviderOutcome::Cancelled);
         Box::pin(async { Ok(()) })
     }
 
@@ -443,7 +458,7 @@ pub async fn a_late_payment_is_refunded_once(app: Application) {
 
 pub async fn expiry_waits_for_an_active_attempt(app: Application) {
     let checkout = app.resolve::<Checkout>().await;
-    start(&checkout, "paying").await;
+    authorized(&app, "paying").await;
     checkout.open("quoted", priced()).await.unwrap();
 
     app.travel(2.hours());
@@ -453,6 +468,8 @@ pub async fn expiry_waits_for_an_active_attempt(app: Application) {
         session(&checkout, "paying").await.stage,
         SessionStage::Paying
     );
+    let fake = app.resolve::<FakeState>().await;
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 0);
     assert_eq!(
         session(&checkout, "quoted").await.stage,
         SessionStage::Expired
@@ -583,4 +600,154 @@ pub async fn a_failed_refund_is_retried(app: Application) {
     assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
     let settled = checkout.retry_refund("checkout-17", "cancel-1").await;
     assert_eq!(settled.expect_err("nothing is left").status(), 409);
+}
+
+/// The id of the only operation of `kind`.
+async fn operation_id(kind: &str) -> String {
+    laravel::db::query!("SELECT id FROM orderable_operations WHERE kind = {kind}")
+        .select_one_as::<String>()
+        .await
+        .unwrap()
+        .expect("the operation exists")
+}
+
+pub async fn a_requeued_start_keeps_its_outbox_row(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.start_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::NotSent);
+    *fake.during_start.lock().unwrap() = Some(Box::pin(async {
+        let rival = RunEffects {
+            session_id: "checkout-17".into(),
+        };
+        rival.dispatch().await.unwrap();
+    }));
+
+    let payment = begin(&checkout, "checkout-17", AttemptMode::Immediate).await;
+
+    assert_eq!(fake.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(payment.provider_ref.as_deref(), Some("pay_checkout-17-1"));
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "payment", "state": "succeeded" }),
+    )
+    .await;
+    app.assert_database_missing("orderable_effects", json!({ "status": "pending" }))
+        .await;
+}
+
+pub async fn an_unknown_operation_is_resolved_by_an_operator(app: Application) {
+    paid(&app, "checkout-17").await;
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.refund_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ProviderError::Ambiguous));
+    let lines = BTreeMap::from([("tour".to_owned(), 1)]);
+    checkout
+        .cancel_lines("checkout-17", "cancel-1", lines)
+        .await
+        .unwrap();
+
+    app.travel(11.minutes());
+    app.job(Reconcile).await.assert_succeeded();
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "refund", "state": "unknown" }),
+    )
+    .await;
+
+    let refund = operation_id("refund").await;
+    checkout.resolve_operation(&refund, true).await.unwrap();
+
+    let SessionStage::Paid { cancellations } = session(&checkout, "checkout-17").await.stage else {
+        panic!("the session stays paid");
+    };
+    assert!(matches!(
+        cancellations["cancel-1"].state,
+        CancellationState::Settled { .. }
+    ));
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 1);
+    let again = checkout.resolve_operation(&refund, true).await;
+    assert_eq!(again.expect_err("it is resolved").status(), 409);
+    let missing = checkout.resolve_operation("missing", true).await;
+    assert_eq!(missing.expect_err("no such operation").status(), 404);
+}
+
+pub async fn a_stale_lookup_never_confirms_twice(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    start(&checkout, "checkout-17").await;
+    checkout.refresh("checkout-17").await.unwrap();
+    fake.confirm_errors
+        .lock()
+        .unwrap()
+        .push_back(ProviderError::Ambiguous);
+
+    for _ in 0..3 {
+        app.get("/orderable/return/fake?session=checkout-17")
+            .await
+            .assert_redirect_to("/checkout/checkout-17");
+    }
+
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
+    app.assert_database_count("orderable_operations", 2).await;
+    assert!(matches!(
+        session(&checkout, "checkout-17").await.attempts[0],
+        AttemptState::Unknown { .. }
+    ));
+}
+
+pub async fn an_abandoned_attempt_expires(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    let hooks = app.resolve::<Recorder>().await;
+    let provider_ref = start(&checkout, "checkout-17").await;
+
+    app.travel(2.hours());
+    app.job(ExpireSessions).await.assert_succeeded();
+
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), 1);
+    app.assert_database_has(
+        "orderable_operations",
+        json!({ "kind": "cancel_attempt", "state": "succeeded" }),
+    )
+    .await;
+    let expired = session(&checkout, "checkout-17").await;
+    assert_eq!(expired.stage, SessionStage::Expired);
+    assert!(matches!(
+        expired.attempts[0],
+        AttemptState::Cancelled { .. }
+    ));
+    assert_eq!(
+        hooks.count(|effect| matches!(effect, SessionEffect::ReleaseHolds { .. })),
+        1
+    );
+
+    fake.set_outcome(ProviderOutcome::Paid);
+    webhook(&app, &provider_ref).await.assert_ok();
+    webhook(&app, &provider_ref).await.assert_ok();
+
+    assert_eq!(fake.refunds.load(Ordering::SeqCst), 1);
+    app.assert_database_count("orderable_compensations", 1)
+        .await;
+    assert_eq!(hooks.count(finalized), 0);
+}
+
+pub async fn the_return_route_is_rate_limited(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    start(&checkout, "checkout-17").await;
+
+    for _ in 0..30 {
+        app.get("/orderable/return/fake?session=checkout-17")
+            .await
+            .assert_redirect_to("/checkout/checkout-17");
+    }
+    app.get("/orderable/return/fake?session=checkout-17")
+        .await
+        .assert_status(429);
 }

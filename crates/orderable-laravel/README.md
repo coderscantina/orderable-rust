@@ -32,7 +32,7 @@ Enable your database driver on your app's own `laravel-rust` dependency (`databa
 - four migrations: `orderable_sessions`, `orderable_operations`, `orderable_compensations` and `orderable_effects`;
 - the routes, outside the `web` and `api` groups;
 - the `Checkout` singleton;
-- the `Reconcile` and `ExpireSessions` jobs, every minute.
+- the `Reconcile` and `ExpireSessions` jobs, every minute. Each run takes a lock in the default cache store and skips while another run holds it. `ExpireSessions` cancels attempts the customer abandoned with their provider before it expires the session.
 
 ## Routes
 
@@ -40,7 +40,7 @@ Enable your database driver on your app's own `laravel-rust` dependency (`databa
 | --- | --- |
 | `POST /orderable/webhooks/{provider}` | Provider webhook: verify, look the payment up, apply the evidence |
 | `GET` or `POST /orderable/confirm/{provider}` | The same, for providers that confirm with a request to a URL (mPAY24) |
-| `GET /orderable/return/{provider}?session={id}` | The customer is back: look the payment up, confirm an approval, redirect to `ORDERABLE_RETURN_REDIRECT` |
+| `GET /orderable/return/{provider}?session={id}` | The customer is back: look the payment up, confirm an approval, redirect to `ORDERABLE_RETURN_REDIRECT`. Limited to 30 requests a minute per client address |
 
 Evidence only ever comes from a provider lookup, never from the request.
 
@@ -66,7 +66,7 @@ match checkout.start_payment("checkout-17", request).await? {
 # Ok(()) }
 ```
 
-The other methods are `accept_quote`, `cancel`, `cancel_lines`, `capture` and `void` (for `Authorize` payments), `retry_refund` (after a cancellation refund failed), `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
+The other methods are `accept_quote`, `cancel`, `cancel_lines`, `capture` and `void` (for `Authorize` payments), `retry_refund` (after a cancellation refund failed), `resolve_operation` (an operator settles a provider call the provider has no record of), `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
 
 ## Hooks
 

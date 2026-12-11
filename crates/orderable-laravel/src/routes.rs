@@ -1,6 +1,7 @@
 //! Provider webhook, confirmation and customer return routes.
 
 use laravel::container::Inject;
+use laravel::http::middleware::Throttle;
 use laravel::http::{IntoResponse, Method, Redirect, Request, Response};
 use laravel::routing::{Params, Router};
 use orderable::lifecycle::TransitionError;
@@ -8,6 +9,12 @@ use orderable_provider::{ProviderError, Webhook};
 
 use crate::Checkout;
 use crate::checkout::{CheckoutError, encode, provider_failed};
+
+/// Return route requests each client address may make a minute. Every one
+/// looks a payment up with its provider, so the limit keeps anyone who knows
+/// or guesses session ids from spending the provider's API quota. A customer
+/// returns once or twice; the headroom is for visitors behind one address.
+const RETURNS_PER_MINUTE: u32 = 30;
 
 /// Registers the routes outside the `web` and `api` groups: no session, no
 /// CSRF check, no prefix.
@@ -18,7 +25,9 @@ pub(crate) fn routes(route: &mut Router) {
         "/orderable/confirm/{provider}",
         webhook,
     );
-    route.get("/orderable/return/{provider}", customer_return);
+    route
+        .get("/orderable/return/{provider}", customer_return)
+        .middleware(Throttle::per_minute(RETURNS_PER_MINUTE).bucket("orderable-return"));
 }
 
 /// `POST /orderable/webhooks/{provider}` and `GET|POST
@@ -89,6 +98,12 @@ pub async fn webhook(
 /// `GET /orderable/return/{provider}?session={id}`: the customer came back
 /// from the provider. Looks the last attempt up, confirms an approval the
 /// provider still waits for, then redirects to `ORDERABLE_RETURN_REDIRECT`.
+///
+/// The route is public, so each client address may call it 30 times a
+/// minute, counted in the default cache store; more get a `429`. An unknown
+/// session is a `404` and a known one a redirect, which tells a caller
+/// whether an id exists. Session ids are the app's, so make them hard to
+/// guess.
 ///
 /// ```no_run
 /// # fn link() -> laravel::Result<String> {

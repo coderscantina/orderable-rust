@@ -1,27 +1,48 @@
 //! The outbox runner, provider calls through the `Operation` machine, and
 //! the reconciliation and expiry passes the jobs run.
 
-use laravel::db;
+use laravel::db::{self, AnyTransaction};
 use laravel::time::ToSpan;
 use orderable::Money;
 use orderable::lifecycle::{
-    AttemptEvent, OperationEvent, OperationState, TransitionError, transition_operation,
+    AttemptEvent, AttemptMode, AttemptState, OperationEvent, OperationKind, OperationState,
+    ProviderOutcome, TransitionError, transition_operation,
 };
-use orderable::session::SessionEvent;
+use orderable::session::{SessionEvent, SessionStage};
 use orderable_provider::{
-    CaptureRequest, ConfirmRequest, NextAction, OperationLookup, OperationOutcome, OperationResult,
-    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest,
+    CancelStartRequest, CaptureRequest, ConfirmRequest, NextAction, OperationLookup,
+    OperationOutcome, OperationResult, ProviderError, RefundRequest, StartRequest, Started,
+    VerifiedEvidence, VoidRequest,
 };
 
-use crate::checkout::{Checkout, CheckoutError, provider_failed, refused};
+use crate::checkout::{
+    Checkout, CheckoutError, attempt_number, confirming, evidence_event, provider_failed, refused,
+    resolve_operations,
+};
 use crate::hooks::AppEffect;
-use crate::store::{self, OperationRequest, OperationRow};
+use crate::store::{self, NewOperation, OperationRequest, OperationRow};
+
+/// The most rows each step of a reconciliation or expiry pass takes, oldest
+/// `updated_at` first. The rest wait for the next pass.
+const PASS_LIMIT: i64 = 100;
 
 /// What a provider answered to a send.
 enum Answer {
     Started(Result<Started, ProviderError>),
     Confirmed(Result<VerifiedEvidence, ProviderError>),
     Operation(Result<OperationResult, ProviderError>),
+    Cancelled(Result<(), ProviderError>),
+}
+
+/// What the dispatch step found.
+enum Dispatched {
+    /// This run owns the send.
+    Send(Box<OperationRow>),
+    /// Another run is sending the operation: leave its outbox row and stop,
+    /// so the effects after it keep their order.
+    InFlight,
+    /// The operation is past sending; its outbox row is done.
+    Settled,
 }
 
 /// What an answer means for the operation and the session.
@@ -40,18 +61,32 @@ enum Recording {
     Leave(ProviderError),
 }
 
+/// An operation's final answer, for [`Checkout::settle`].
+struct Settle<'a> {
+    next: OperationState,
+    provider_op_ref: Option<&'a str>,
+    redirect_url: Option<&'a str>,
+    follow_up: Option<SessionEvent>,
+}
+
 impl Checkout {
     /// Runs the session's pending outbox rows in order and stops at the first
     /// failure, which stays pending with its error.
+    /// A row whose operation another run is sending ends the run quietly;
+    /// that run continues with the rows after it.
     pub(crate) async fn run_effects(&self, session_id: &str) -> laravel::Result<()> {
         while let Some(next) = store::next_effect(session_id).await? {
             let result = match &next.operation_id {
                 Some(operation_id) => self.run_operation(next.id, operation_id).await,
-                None => self.run_hook(next.id, session_id).await,
+                None => self.run_hook(next.id, session_id).await.map(|()| true),
             };
-            if let Err(error) = result {
-                store::fail_effect(next.id, &error).await?;
-                return Err(error);
+            match result {
+                Ok(true) => {}
+                Ok(false) => return Ok(()),
+                Err(error) => {
+                    store::fail_effect(next.id, &error).await?;
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -78,32 +113,39 @@ impl Checkout {
     }
 
     /// Persists `Sending`, calls the provider, records the answer. An
-    /// operation past `Queued` is never sent again.
-    async fn run_operation(&self, effect_id: i64, operation_id: &str) -> laravel::Result<()> {
+    /// operation past `Queued` is never sent again. Returns `false` when
+    /// another run is sending it, so this run stops.
+    async fn run_operation(&self, effect_id: i64, operation_id: &str) -> laravel::Result<bool> {
         let dispatched = db::transaction(async |tx| {
             let row = store::lock_operation(tx, operation_id).await?;
             self.provider(&row.provider)?;
-            match transition_operation(&row.state()?, OperationEvent::Dispatch) {
+            let state = row.state()?;
+            match transition_operation(&state, OperationEvent::Dispatch) {
                 Ok((sending, _)) => {
                     store::update_operation(tx, operation_id, sending, None, None).await?;
-                    Ok(Some(row))
+                    Ok(Dispatched::Send(Box::new(row)))
+                }
+                Err(TransitionError::AlreadyDispatched) if state == OperationState::Sending => {
+                    Ok(Dispatched::InFlight)
                 }
                 Err(TransitionError::AlreadyDispatched) => {
                     store::claim_effect(tx, effect_id).await?;
-                    Ok(None)
+                    Ok(Dispatched::Settled)
                 }
                 Err(error) => Err(refused(error)),
             }
         })
         .await?;
-        let Some(row) = dispatched else {
-            return Ok(());
+        let row = match dispatched {
+            Dispatched::Send(row) => *row,
+            Dispatched::InFlight => return Ok(false),
+            Dispatched::Settled => return Ok(true),
         };
         let answer = self.send(&row).await?;
         let recording = recording(&row, answer);
         self.record(Some(effect_id), &row, OperationState::Sending, recording)
             .await
-            .map(drop)
+            .map(|_| true)
     }
 
     async fn send(&self, row: &OperationRow) -> laravel::Result<Answer> {
@@ -167,6 +209,13 @@ impl Checkout {
                 };
                 Answer::Operation(provider.void(&request).await)
             }
+            OperationRequest::CancelStart { provider_ref } => {
+                let request = CancelStartRequest {
+                    provider_ref: provider_ref.clone(),
+                    idempotency_key,
+                };
+                Answer::Cancelled(provider.cancel_start(&request).await)
+            }
         })
     }
 
@@ -193,6 +242,7 @@ impl Checkout {
                         let (queued, _) = transition_operation(&from, OperationEvent::NotSent)
                             .map_err(refused)?;
                         store::update_operation(tx, &row.id, queued, None, None).await?;
+                        store::requeue_effects(tx, &row.id).await?;
                     }
                     Ok(())
                 })
@@ -209,6 +259,7 @@ impl Checkout {
         };
         let (next, _) = transition_operation(&from, event).map_err(refused)?;
         self.transact(async |tx| {
+            store::lock_session(tx, &row.session_id).await?;
             let current = store::lock_operation(tx, &row.id).await?;
             if let Some(effect_id) = effect_id {
                 store::claim_effect(tx, effect_id).await?;
@@ -221,47 +272,125 @@ impl Checkout {
                 )));
                 return Ok(0);
             }
-            store::update_operation(
-                tx,
-                &row.id,
+            let answer = Settle {
                 next,
-                provider_op_ref.as_deref(),
-                redirect_url.as_deref(),
-            )
-            .await?;
-            let Some(event) = follow_up.clone() else {
-                return Ok(0);
+                provider_op_ref: provider_op_ref.as_deref(),
+                redirect_url: redirect_url.as_deref(),
+                follow_up: follow_up.clone(),
             };
-            let mut savepoint = tx.begin().await?;
-            match self
-                .apply_with(&mut savepoint, &row.session_id, |_| Some(event), None)
-                .await
-            {
-                Ok(applied) => {
-                    savepoint.commit().await?;
-                    Ok(applied.recorded)
-                }
-                Err(error) if error.downcast_ref::<TransitionError>().is_some() => {
-                    savepoint.rollback().await?;
-                    laravel::report(error.context(format!(
-                        "operation {} succeeded, but its session refused the follow-up",
-                        row.id
-                    )));
-                    Ok(0)
-                }
-                Err(error) => Err(error),
-            }
+            self.settle(tx, row, answer).await
         })
         .await
     }
 
+    /// Writes an operation's new state and feeds the follow-up to its
+    /// session in a savepoint. A refused follow-up is reported and rolled
+    /// back alone. The caller holds the session and operation locks, in that
+    /// order.
+    async fn settle(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        row: &OperationRow,
+        answer: Settle<'_>,
+    ) -> laravel::Result<usize> {
+        store::update_operation(
+            tx,
+            &row.id,
+            answer.next,
+            answer.provider_op_ref,
+            answer.redirect_url,
+        )
+        .await?;
+        let Some(event) = answer.follow_up else {
+            return Ok(0);
+        };
+        let mut savepoint = tx.begin().await?;
+        match self
+            .apply_with(&mut savepoint, &row.session_id, |_| Some(event), None)
+            .await
+        {
+            Ok(applied) => {
+                savepoint.commit().await?;
+                Ok(applied.recorded)
+            }
+            Err(error) if error.downcast_ref::<TransitionError>().is_some() => {
+                savepoint.rollback().await?;
+                laravel::report(error.context(format!(
+                    "operation {} settled, but its session refused the follow-up",
+                    row.id
+                )));
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Settles an operation stuck in `Unknown` by an audited operator
+    /// decision, after checking with the provider by hand. Reconciliation
+    /// reports every `Unknown` operation the provider has no record of once
+    /// it is older than `ORDERABLE_SENDING_TIMEOUT`; this is how they end.
+    ///
+    /// The operation becomes `Succeeded` or `Failed` through the core's
+    /// `OperatorResolved`, and its session gets the same follow-up a provider
+    /// answer would send: a resolved capture settles or releases its claim,
+    /// a resolved cancellation refund settles its obligation, a failed start
+    /// cancels its attempt. The operation is never sent again. An unknown id
+    /// is a `404` wrapping [`CheckoutError::OperationNotFound`], an operation
+    /// that is not `Unknown` a `409` wrapping `InvalidTransition`.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// // The provider's dashboard shows the refund went through.
+    /// checkout.resolve_operation("01JF3Q8Z5V6W7X8Y9Z0A1B2C3D", true).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn resolve_operation(
+        &self,
+        operation_id: &str,
+        succeeded: bool,
+    ) -> laravel::Result<()> {
+        let row = db::transaction(async |tx| store::find_operation(tx, operation_id).await)
+            .await?
+            .ok_or(CheckoutError::OperationNotFound)?;
+        let outcome = if succeeded {
+            OperationOutcome::Succeeded
+        } else {
+            OperationOutcome::Failed
+        };
+        let follow_up = final_follow_up(&row, outcome);
+        let recorded = self
+            .transact(async |tx| {
+                store::lock_session(tx, &row.session_id).await?;
+                let current = store::lock_operation(tx, operation_id).await?;
+                let (next, _) = transition_operation(
+                    &current.state()?,
+                    OperationEvent::OperatorResolved { succeeded },
+                )
+                .map_err(refused)?;
+                let answer = Settle {
+                    next,
+                    provider_op_ref: None,
+                    redirect_url: None,
+                    follow_up: follow_up.clone(),
+                };
+                self.settle(tx, &current, answer).await
+            })
+            .await?;
+        if recorded > 0 {
+            self.dispatch(&row.session_id).await;
+        }
+        Ok(())
+    }
+
     /// One reconciliation pass, as the `Reconcile` job runs it. Errors are
-    /// reported per item.
+    /// reported per item. Each step takes at most [`PASS_LIMIT`] rows, oldest
+    /// `updated_at` first; a row that changed nothing moves to the back.
     pub(crate) async fn reconcile(&self) -> laravel::Result<()> {
         let cutoff = laravel::now().checked_sub(*self.config.sending_timeout)?;
         let stale = db::query!(
             "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
-             FROM orderable_operations WHERE state = 'sending' AND updated_at < {cutoff}"
+             FROM orderable_operations WHERE state = 'sending' AND updated_at < {cutoff}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
         )
         .select_as::<OperationRow>()
         .await?;
@@ -282,31 +411,39 @@ impl Checkout {
             "SELECT id, session_id, attempt, cancellation_id, kind, provider, provider_op_ref, state, request, redirect_url
              FROM orderable_operations
              WHERE (state IN ('pending', 'unknown') AND kind IN ('capture', 'refund', 'void'))
-                OR (state = 'unknown' AND kind IN ('payment', 'authorization'))"
+                OR (state = 'unknown' AND kind IN ('payment', 'authorization'))
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
         )
         .select_as::<OperationRow>()
         .await?;
         for row in open {
             let recorded = match row.request {
                 OperationRequest::Start { .. } => self.restart(&row).await,
-                _ => self.reconcile_operation(&row).await,
+                _ => self.reconcile_operation(&row, &cutoff).await,
             };
             self.after_reconcile(&row.session_id, recorded).await;
         }
 
-        let paying = db::query!("SELECT id FROM orderable_sessions WHERE stage = 'paying'")
-            .select_as::<String>()
-            .await?;
+        let paying = db::query!(
+            "SELECT id FROM orderable_sessions WHERE stage = 'paying'
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<String>()
+        .await?;
         for session_id in paying {
             if let Err(error) = self.refresh_last(&session_id, false).await {
+                laravel::report(error);
+            }
+            if let Err(error) = store::touch_session(&session_id).await {
                 laravel::report(error);
             }
         }
 
         let quiet = laravel::now().checked_sub(1.minute())?;
         let waiting = db::query!(
-            "SELECT DISTINCT session_id FROM orderable_effects
-             WHERE status = 'pending' AND updated_at < {quiet}"
+            "SELECT session_id FROM orderable_effects
+             WHERE status = 'pending' AND updated_at < {quiet}
+             GROUP BY session_id ORDER BY MIN(updated_at) LIMIT {PASS_LIMIT}"
         )
         .select_as::<String>()
         .await?;
@@ -328,7 +465,10 @@ impl Checkout {
         };
         let recording = match answer {
             Ok(started) => started_recording(row, started, OperationEvent::ReconcileSucceeded),
-            Err(ProviderError::Ambiguous | ProviderError::NotSent) => return Ok(0),
+            Err(ProviderError::Ambiguous | ProviderError::NotSent) => {
+                store::touch_operation(&row.id).await?;
+                return Ok(0);
+            }
             Err(error) => match refusal(row, &error, OperationEvent::ReconcileFailed) {
                 Some(recording) => recording,
                 None => return Err(provider_failed(error)),
@@ -339,8 +479,14 @@ impl Checkout {
     }
 
     /// Looks a capture, refund or void up and records a final answer.
-    /// `Ok(None)` and a pending answer change nothing.
-    async fn reconcile_operation(&self, row: &OperationRow) -> laravel::Result<usize> {
+    /// A pending answer changes nothing. An `Unknown` operation the provider
+    /// has no record of is never sent again: once it is unchanged since
+    /// `cutoff`, every pass reports it for [`Checkout::resolve_operation`].
+    async fn reconcile_operation(
+        &self,
+        row: &OperationRow,
+        cutoff: &laravel::time::ZonedDateTime,
+    ) -> laravel::Result<usize> {
         let (provider_tx_id, currency) = match &row.request {
             OperationRequest::Capture {
                 provider_tx_id,
@@ -355,7 +501,9 @@ impl Checkout {
                 currency,
                 ..
             } => (provider_tx_id, *currency),
-            OperationRequest::Start { .. } | OperationRequest::Confirm { .. } => return Ok(0),
+            OperationRequest::Start { .. }
+            | OperationRequest::Confirm { .. }
+            | OperationRequest::CancelStart { .. } => return Ok(0),
         };
         let lookup = OperationLookup {
             kind: row.kind()?,
@@ -369,10 +517,21 @@ impl Checkout {
             .lookup_operation(&lookup)
             .await
             .map_err(provider_failed)?;
+        let state = row.state()?;
         let Some(result) = result else {
+            if state != OperationState::Unknown {
+                store::touch_operation(&row.id).await?;
+            } else if store::unchanged_since(&row.id, cutoff).await? {
+                laravel::report(laravel::Error::msg(format!(
+                    "operation {} ({} on {}) is unknown and the provider has no record of it; \
+                     check with the provider and settle it with Checkout::resolve_operation",
+                    row.id, row.kind, row.provider
+                )));
+            }
             return Ok(0);
         };
         let Some(event) = result.outcome.reconcile_event() else {
+            store::touch_operation(&row.id).await?;
             return Ok(0);
         };
         let recording = Recording::Apply {
@@ -381,7 +540,7 @@ impl Checkout {
             provider_op_ref: result.provider_op_ref,
             redirect_url: None,
         };
-        self.record(None, row, row.state()?, recording).await
+        self.record(None, row, state, recording).await
     }
 
     async fn after_reconcile(&self, session_id: &str, recorded: laravel::Result<usize>) {
@@ -392,13 +551,30 @@ impl Checkout {
         }
     }
 
-    /// One expiry pass, as the `ExpireSessions` job runs it. A session that
-    /// refuses is reported with its id.
+    /// One expiry pass, as the `ExpireSessions` job runs it. Abandoned
+    /// attempts end first, then every session past its lifetime gets
+    /// `Expire`. A session that refuses is reported with its id.
     pub(crate) async fn expire(&self) -> laravel::Result<()> {
         let cutoff = laravel::now().checked_sub(*self.config.session_ttl)?;
+        let paying = db::query!(
+            "SELECT id FROM orderable_sessions
+             WHERE stage = 'paying' AND created_at < {cutoff}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
+        )
+        .select_as::<String>()
+        .await?;
+        for session_id in paying {
+            if let Err(error) = self.end_abandoned(&session_id).await {
+                laravel::report(error.context(format!(
+                    "checkout session {session_id} could not end its abandoned attempt"
+                )));
+            }
+        }
+
         let sessions = db::query!(
             "SELECT id FROM orderable_sessions
-             WHERE stage IN ('quoted', 'paying') AND created_at < {cutoff}"
+             WHERE stage IN ('quoted', 'paying') AND created_at < {cutoff}
+             ORDER BY updated_at LIMIT {PASS_LIMIT}"
         )
         .select_as::<String>()
         .await?;
@@ -410,6 +586,144 @@ impl Checkout {
             }
         }
         Ok(())
+    }
+
+    /// Ends the last attempt of a session past its lifetime when the customer
+    /// left it `Pending` or `RequiresAction` with a provider: cancels the
+    /// provider payment through a `cancel_attempt` operation, persisted
+    /// `Sending` before the call, then looks the payment up. Final evidence
+    /// applies as usual; a cancel the provider accepted with the payment
+    /// still open is `VerifiedCancel`, since the provider then guarantees no
+    /// money moves, or the late payment is compensated. Attempts that are
+    /// `Unknown`, `Authorized` or have a confirm in flight are left alone.
+    async fn end_abandoned(&self, session_id: &str) -> laravel::Result<()> {
+        let Some((number, cancel)) = self
+            .transact(async |tx| self.queue_cancel(tx, session_id).await)
+            .await?
+        else {
+            return Ok(());
+        };
+        let answer = self.send(&cancel).await?;
+        let accepted = matches!(answer, Answer::Cancelled(Ok(())));
+        let recording = recording(&cancel, answer);
+        self.record(None, &cancel, OperationState::Sending, recording)
+            .await?;
+
+        let (_, found) = self.look_up(session_id, number, None).await?;
+        let applied = self
+            .transact(async |tx| {
+                store::lock_session(tx, session_id).await?;
+                let confirming = confirming(tx, session_id, number).await?;
+                let evidence = match found.clone() {
+                    Some((evidence, provider_ref)) => {
+                        let outcome = evidence.outcome;
+                        resolve_operations(tx, session_id, number, outcome, &provider_ref).await?;
+                        Some(evidence)
+                    }
+                    None => None,
+                };
+                let cancelled = accepted && !confirming;
+                self.apply_with(
+                    tx,
+                    session_id,
+                    |state| abandoned_event(state, number, evidence, cancelled, confirming),
+                    None,
+                )
+                .await
+            })
+            .await?;
+        if applied.recorded > 0 {
+            self.dispatch(session_id).await;
+        }
+        Ok(())
+    }
+
+    /// Under the session lock: the `cancel_attempt` operation to send for
+    /// the session's abandoned last attempt, already `Sending`, or `None`
+    /// when the attempt must not be cancelled now. A cancel left `Queued` by
+    /// an earlier pass is sent again; one in flight waits.
+    async fn queue_cancel(
+        &self,
+        tx: &mut AnyTransaction<'_>,
+        session_id: &str,
+    ) -> laravel::Result<Option<(u32, OperationRow)>> {
+        let state = store::lock_session(tx, session_id).await?.state;
+        if state.stage != SessionStage::Paying {
+            return Ok(None);
+        }
+        let number = attempt_number(state.attempts.len())?;
+        let (AttemptState::Pending { mode, .. } | AttemptState::RequiresAction { mode, .. }) =
+            state
+                .attempts
+                .last()
+                .ok_or_else(|| refused(TransitionError::InvalidTransition))?
+        else {
+            return Ok(None);
+        };
+        if !matches!(mode, AttemptMode::Immediate | AttemptMode::Authorize) {
+            return Ok(None);
+        }
+        let Some(payment) = store::payment_operation(tx, session_id, number).await? else {
+            return Ok(None);
+        };
+        let Some(provider_ref) = payment.provider_op_ref else {
+            return Ok(None);
+        };
+        if confirming(tx, session_id, number).await? {
+            return Ok(None);
+        }
+        let cancels =
+            store::open_operations(tx, session_id, number, OperationKind::CancelAttempt).await?;
+        let id = match cancels.first() {
+            Some(cancel) if cancel.state()? == OperationState::Queued => cancel.id.clone(),
+            Some(_) => return Ok(None),
+            None => {
+                let id = store::new_operation_id();
+                let operation = NewOperation {
+                    session_id,
+                    attempt: Some(number),
+                    cancellation_id: None,
+                    kind: OperationKind::CancelAttempt,
+                    provider: &payment.provider,
+                    provider_tx_id: None,
+                    request: OperationRequest::CancelStart { provider_ref },
+                };
+                store::insert_operation(tx, &id, operation).await?;
+                id
+            }
+        };
+        let row = store::lock_operation(tx, &id).await?;
+        self.provider(&row.provider)?;
+        let (sending, _) =
+            transition_operation(&row.state()?, OperationEvent::Dispatch).map_err(refused)?;
+        store::update_operation(tx, &id, sending, None, None).await?;
+        Ok(Some((number, row)))
+    }
+}
+
+/// What an abandoned attempt's lookup after a cancel means: final evidence
+/// applies as a lookup's would, and an open payment whose cancel the
+/// provider `accepted` is `VerifiedCancel`. Anything else waits.
+fn abandoned_event(
+    state: &orderable::session::SessionState,
+    number: u32,
+    evidence: Option<VerifiedEvidence>,
+    accepted: bool,
+    confirming: bool,
+) -> Option<SessionEvent> {
+    let open = evidence.as_ref().is_none_or(|evidence| {
+        matches!(
+            evidence.outcome,
+            ProviderOutcome::Pending | ProviderOutcome::RequiresAction
+        )
+    });
+    match evidence {
+        Some(evidence) if !open => evidence_event(state, number, evidence, false, confirming),
+        _ if accepted => Some(SessionEvent::Attempt {
+            number,
+            event: AttemptEvent::VerifiedCancel,
+        }),
+        _ => None,
     }
 }
 
@@ -435,9 +749,18 @@ fn recording(row: &OperationRow, answer: Answer) -> Recording {
                 redirect_url: None,
             };
         }
+        Answer::Cancelled(Ok(())) => {
+            return Recording::Apply {
+                event: OperationEvent::ProviderSucceeded,
+                provider_op_ref: None,
+                redirect_url: None,
+                follow_up: None,
+            };
+        }
         Answer::Started(Err(error))
         | Answer::Confirmed(Err(error))
-        | Answer::Operation(Err(error)) => error,
+        | Answer::Operation(Err(error))
+        | Answer::Cancelled(Err(error)) => error,
     };
     match error {
         ProviderError::NotSent => Recording::Requeue(error),
@@ -482,17 +805,28 @@ fn refusal(row: &OperationRow, error: &ProviderError, event: OperationEvent) -> 
         }
         _ => return None,
     }
-    let follow_up = match row.request {
-        OperationRequest::Start { .. } => attempt_event(row, AttemptEvent::VerifiedCancel),
-        OperationRequest::Confirm { .. } => None,
-        _ => operation_follow_up(row, OperationOutcome::Failed, None),
-    };
     Some(Recording::Apply {
         event,
         provider_op_ref: None,
         redirect_url: None,
-        follow_up,
+        follow_up: final_follow_up(row, OperationOutcome::Failed),
     })
+}
+
+/// The follow-up of an operation that ended without the provider's own
+/// answer (a refusal, an operator decision): a failed start cancels its
+/// attempt, since starting never moves money; a confirm or cancel waits for
+/// a lookup; captures, refunds and voids follow as a provider answer would.
+fn final_follow_up(row: &OperationRow, outcome: OperationOutcome) -> Option<SessionEvent> {
+    match row.request {
+        OperationRequest::Start { .. } if outcome == OperationOutcome::Failed => {
+            attempt_event(row, AttemptEvent::VerifiedCancel)
+        }
+        OperationRequest::Start { .. }
+        | OperationRequest::Confirm { .. }
+        | OperationRequest::CancelStart { .. } => None,
+        _ => operation_follow_up(row, outcome, None),
+    }
 }
 
 /// An ambiguous confirm makes its attempt `Unknown` until a lookup settles

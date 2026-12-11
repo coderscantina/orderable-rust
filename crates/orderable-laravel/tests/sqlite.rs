@@ -54,3 +54,28 @@ async fn an_authorization_is_voided(app: Application) {
 async fn a_failed_refund_is_retried(app: Application) {
     common::a_failed_refund_is_retried(app).await;
 }
+
+#[laravel::test(app = sqlite)]
+async fn a_requeued_start_keeps_its_outbox_row(app: Application) {
+    common::a_requeued_start_keeps_its_outbox_row(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_unknown_operation_is_resolved_by_an_operator(app: Application) {
+    common::an_unknown_operation_is_resolved_by_an_operator(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_stale_lookup_never_confirms_twice(app: Application) {
+    common::a_stale_lookup_never_confirms_twice(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn an_abandoned_attempt_expires(app: Application) {
+    common::an_abandoned_attempt_expires(app).await;
+}
+
+#[laravel::test(app = sqlite)]
+async fn the_return_route_is_rate_limited(app: Application) {
+    common::the_return_route_is_rate_limited(app).await;
+}

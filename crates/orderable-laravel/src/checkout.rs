@@ -53,6 +53,9 @@ pub enum CheckoutError {
     /// A provider payment named no registered provider. `422`.
     #[status(422)]
     UnknownProvider,
+    /// No operation has this id. `404`.
+    #[status(404)]
+    OperationNotFound,
 }
 
 impl fmt::Display for CheckoutError {
@@ -61,6 +64,7 @@ impl fmt::Display for CheckoutError {
             Self::SessionNotFound => "checkout session not found",
             Self::VersionConflict => "checkout session changed concurrently",
             Self::UnknownProvider => "no registered payment provider",
+            Self::OperationNotFound => "payment operation not found",
         })
     }
 }
@@ -731,6 +735,9 @@ impl Checkout {
                 (kind, start.provider.to_owned(), None, request)
             }
             AttemptEffect::StartConfirmOperation => {
+                if confirming(tx, session_id, number).await? {
+                    return Err(refused(TransitionError::InvalidTransition));
+                }
                 let payment = store::payment_operation(tx, session_id, number)
                     .await?
                     .ok_or_else(|| laravel::Error::msg("the attempt has no provider payment"))?;
@@ -837,46 +844,21 @@ impl Checkout {
         provider_ref: Option<&str>,
         confirm: bool,
     ) -> laravel::Result<SessionState> {
-        let (state, payment) = db::transaction(async |tx| {
-            let state = store::find_session(tx, session_id)
-                .await?
-                .ok_or(CheckoutError::SessionNotFound)?;
-            let payment = store::payment_operation(tx, session_id, number).await?;
-            Ok((state, payment))
-        })
-        .await?;
-        let Some(payment) = payment else {
+        let (state, found) = self.look_up(session_id, number, provider_ref).await?;
+        let Some((evidence, provider_ref)) = found else {
             return Ok(state);
         };
-        let Some(provider_ref) = provider_ref
-            .map(str::to_owned)
-            .or(payment.provider_op_ref.clone())
-        else {
-            return Ok(state);
-        };
-        let expected = mode_and_expected(attempt(&state, number)?).1.clone();
-        let lookup = LookupRequest {
-            expected,
-            provider_ref: provider_ref.clone(),
-        };
-        let evidence = self
-            .provider(&payment.provider)?
-            .lookup(&lookup)
-            .await
-            .map_err(provider_failed)?;
-        let Some(evidence) = evidence else {
-            return Ok(state);
-        };
-
         let applied = self
             .transact(async |tx| {
                 let outcome = evidence.outcome;
                 let evidence = evidence.clone();
+                store::lock_session(tx, session_id).await?;
+                let confirming = confirming(tx, session_id, number).await?;
                 let applied = self
                     .apply_with(
                         tx,
                         session_id,
-                        |state| evidence_event(state, number, evidence, confirm),
+                        |state| evidence_event(state, number, evidence, confirm, confirming),
                         None,
                     )
                     .await?;
@@ -888,6 +870,45 @@ impl Checkout {
             self.dispatch(session_id).await;
         }
         Ok(applied.state)
+    }
+
+    /// Looks attempt `number`'s provider payment up. Returns the session as
+    /// read before the call, and the evidence with the payment it is about,
+    /// or `None` when the attempt has no provider payment or the provider no
+    /// record of it.
+    pub(crate) async fn look_up(
+        &self,
+        session_id: &str,
+        number: u32,
+        provider_ref: Option<&str>,
+    ) -> laravel::Result<(SessionState, Option<(VerifiedEvidence, String)>)> {
+        let (state, payment) = db::transaction(async |tx| {
+            let state = store::find_session(tx, session_id)
+                .await?
+                .ok_or(CheckoutError::SessionNotFound)?;
+            let payment = store::payment_operation(tx, session_id, number).await?;
+            Ok((state, payment))
+        })
+        .await?;
+        let Some(payment) = payment else {
+            return Ok((state, None));
+        };
+        let Some(provider_ref) = provider_ref
+            .map(str::to_owned)
+            .or(payment.provider_op_ref.clone())
+        else {
+            return Ok((state, None));
+        };
+        let lookup = LookupRequest {
+            expected: mode_and_expected(attempt(&state, number)?).1.clone(),
+            provider_ref: provider_ref.clone(),
+        };
+        let evidence = self
+            .provider(&payment.provider)?
+            .lookup(&lookup)
+            .await
+            .map_err(provider_failed)?;
+        Ok((state, evidence.map(|evidence| (evidence, provider_ref))))
     }
 
     /// Finds the attempt a webhook's provider payment belongs to and
@@ -946,17 +967,30 @@ where
 }
 
 /// The attempt event provider evidence becomes, by the attempt's state.
-fn evidence_event(
+///
+/// While a confirm of the attempt is open (`confirming`), `Pending` and
+/// `RequiresAction` evidence is ignored: it predates the confirm, and
+/// applying it would move the attempt back to `RequiresAction` and let a
+/// second return confirm again.
+pub(crate) fn evidence_event(
     state: &SessionState,
     number: u32,
     evidence: VerifiedEvidence,
     confirm: bool,
+    confirming: bool,
 ) -> Option<SessionEvent> {
     let index = usize::try_from(number).ok()?.checked_sub(1)?;
     let charged = matches!(
         evidence.outcome,
         ProviderOutcome::Paid | ProviderOutcome::Authorized
     );
+    let waiting = matches!(
+        evidence.outcome,
+        ProviderOutcome::Pending | ProviderOutcome::RequiresAction
+    );
+    if confirming && waiting {
+        return None;
+    }
     let event = match state.attempts.get(index)? {
         AttemptState::RequiresAction { .. }
             if confirm && evidence.outcome == ProviderOutcome::RequiresAction =>
@@ -979,9 +1013,21 @@ fn evidence_event(
     Some(SessionEvent::Attempt { number, event })
 }
 
+/// Whether attempt `number` has a confirm that is not final. Call it with the
+/// session locked, since confirms are only created under that lock.
+pub(crate) async fn confirming(
+    tx: &mut AnyTransaction<'_>,
+    session_id: &str,
+    number: u32,
+) -> laravel::Result<bool> {
+    let open = store::open_operations(tx, session_id, number, OperationKind::Confirm).await?;
+    Ok(!open.is_empty())
+}
+
 /// Settles attempt `number`'s ambiguous operations with what a lookup found:
-/// the payment exists, and a confirm finished when the outcome is final.
-async fn resolve_operations(
+/// the payment exists, a confirm finished when the outcome is final, and a
+/// cancel took effect when the payment is cancelled.
+pub(crate) async fn resolve_operations(
     tx: &mut AnyTransaction<'_>,
     session_id: &str,
     number: u32,
@@ -998,6 +1044,13 @@ async fn resolve_operations(
                     (OperationEvent::ReconcileSucceeded, None)
                 }
                 ProviderOutcome::Failed | ProviderOutcome::Cancelled => {
+                    (OperationEvent::ReconcileFailed, None)
+                }
+                _ => continue,
+            },
+            OperationKind::CancelAttempt => match outcome {
+                ProviderOutcome::Cancelled => (OperationEvent::ReconcileSucceeded, None),
+                ProviderOutcome::Paid | ProviderOutcome::Authorized => {
                     (OperationEvent::ReconcileFailed, None)
                 }
                 _ => continue,
