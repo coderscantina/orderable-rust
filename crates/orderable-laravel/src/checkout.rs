@@ -867,17 +867,39 @@ impl Checkout {
         let applied = self
             .transact(async |tx| {
                 let outcome = evidence.outcome;
+                let reference = evidence.reference.clone();
                 let evidence = evidence.clone();
                 store::lock_session(tx, session_id).await?;
                 let confirming = confirming(tx, session_id, number).await?;
-                let applied = self
+                let mut applied = self
                     .apply_with(
                         tx,
                         session_id,
-                        |state| evidence_event(state, number, evidence, confirm, confirming),
+                        |state| evidence_event(state, number, evidence, confirming),
                         None,
                     )
                     .await?;
+                if confirm && !confirming && outcome == ProviderOutcome::RequiresAction {
+                    let confirmed = self
+                        .apply_with(
+                            tx,
+                            session_id,
+                            |state| {
+                                matches!(
+                                    attempt(state, number).ok(),
+                                    Some(AttemptState::RequiresAction { .. })
+                                )
+                                .then(|| SessionEvent::Attempt {
+                                    number,
+                                    event: AttemptEvent::ConfirmApproval { reference },
+                                })
+                            },
+                            None,
+                        )
+                        .await?;
+                    applied.state = confirmed.state;
+                    applied.recorded += confirmed.recorded;
+                }
                 resolve_operations(tx, session_id, number, outcome, &provider_ref).await?;
                 Ok(applied)
             })
@@ -992,7 +1014,6 @@ pub(crate) fn evidence_event(
     state: &SessionState,
     number: u32,
     evidence: VerifiedEvidence,
-    confirm: bool,
     confirming: bool,
 ) -> Option<SessionEvent> {
     let index = usize::try_from(number).ok()?.checked_sub(1)?;
@@ -1008,13 +1029,6 @@ pub(crate) fn evidence_event(
         return None;
     }
     let event = match state.attempts.get(index)? {
-        AttemptState::RequiresAction { .. }
-            if confirm && evidence.outcome == ProviderOutcome::RequiresAction =>
-        {
-            AttemptEvent::ConfirmApproval {
-                reference: evidence.reference,
-            }
-        }
         AttemptState::Pending { .. }
         | AttemptState::RequiresAction { .. }
         | AttemptState::Unknown { .. } => AttemptEvent::VerifiedOutcome(evidence),

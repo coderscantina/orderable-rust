@@ -153,3 +153,14 @@ async fn capture_refuses_invalid_or_excess_amounts_without_claiming(app: Applica
 async fn retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app: Application) {
     common::retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app).await;
 }
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
+async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence(
+    app: Application,
+) {
+    common::customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence(app).await;
+}

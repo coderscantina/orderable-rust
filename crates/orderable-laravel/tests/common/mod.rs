@@ -54,14 +54,18 @@ pub fn configure() -> ApplicationBuilder {
 pub struct FakeState {
     /// What a payment lookup finds; `None` is "not found yet".
     pub outcome: Mutex<Option<ProviderOutcome>>,
+    /// Overrides the amount returned by `lookup` when set.
+    pub lookup_amount: Mutex<Option<Money>>,
     /// Errors for the next starts; empty means the start answers.
     pub start_errors: Mutex<VecDeque<ProviderError>>,
     /// Answers for the next refunds; empty means `Succeeded`.
     pub refund_answers: Mutex<VecDeque<Result<OperationOutcome, ProviderError>>>,
     /// What an operation lookup finds.
     pub operation_lookup: Mutex<Option<OperationOutcome>>,
-    /// Errors for the next confirms; empty means `InvalidRequest`.
+    /// Errors for the next confirms; empty means `confirm_outcome` or `InvalidRequest`.
     pub confirm_errors: Mutex<VecDeque<ProviderError>>,
+    /// Outcome returned by `confirm` when `confirm_errors` is empty.
+    pub confirm_outcome: Mutex<Option<ProviderOutcome>>,
     /// Runs inside the next start, before it answers.
     pub during_start: Mutex<Option<BoxFuture<'static, ()>>>,
     pub starts: AtomicUsize,
@@ -114,11 +118,26 @@ impl Provider for Fake {
 
     fn confirm<'a>(
         &'a self,
-        _: &'a ConfirmRequest,
+        request: &'a ConfirmRequest,
     ) -> BoxFuture<'a, Result<VerifiedEvidence, ProviderError>> {
         self.0.confirms.fetch_add(1, Ordering::SeqCst);
         let error = self.0.confirm_errors.lock().unwrap().pop_front();
-        Box::pin(async { Err(error.unwrap_or(ProviderError::InvalidRequest)) })
+        let outcome = *self.0.confirm_outcome.lock().unwrap();
+        Box::pin(async move {
+            if let Some(error) = error {
+                return Err(error);
+            }
+            match outcome {
+                Some(outcome) => Ok(VerifiedEvidence {
+                    amount: request.expected.amount,
+                    account: request.expected.account.clone(),
+                    reference: request.expected.reference.clone(),
+                    provider_tx_id: request.provider_ref.clone(),
+                    outcome,
+                }),
+                None => Err(ProviderError::InvalidRequest),
+            }
+        })
     }
 
     fn capture<'a>(
@@ -157,9 +176,15 @@ impl Provider for Fake {
         request: &'a LookupRequest,
     ) -> BoxFuture<'a, Result<Option<VerifiedEvidence>, ProviderError>> {
         let outcome = *self.0.outcome.lock().unwrap();
+        let amount = self
+            .0
+            .lookup_amount
+            .lock()
+            .unwrap()
+            .unwrap_or(request.expected.amount);
         Box::pin(async move {
             Ok(outcome.map(|outcome| VerifiedEvidence {
-                amount: request.expected.amount,
+                amount,
                 account: request.expected.account.clone(),
                 reference: request.expected.reference.clone(),
                 provider_tx_id: request.provider_ref.clone(),
@@ -844,4 +869,34 @@ pub async fn retry_refund_refuses_when_a_succeeded_refund_is_uncounted(app: Appl
         Some(&orderable::lifecycle::TransitionError::InvalidTransition)
     );
     assert_eq!(fake.refunds.load(Ordering::SeqCst), 2);
+}
+
+pub async fn customer_return_confirms_a_pending_attempt_and_rejects_mismatched_evidence(
+    app: Application,
+) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    *fake.confirm_outcome.lock().unwrap() = Some(ProviderOutcome::Paid);
+
+    // A RequiresAction attempt must reject mismatched lookup evidence before confirming.
+    start(&checkout, "checkout-bad").await;
+    fake.set_outcome(ProviderOutcome::RequiresAction);
+    checkout.refresh("checkout-bad").await.unwrap();
+    *fake.lookup_amount.lock().unwrap() = Some(Money::new(100, Currency::new("EUR", 2).unwrap()));
+    app.get("/orderable/return/fake?session=checkout-bad")
+        .await
+        .assert_redirect_to("/checkout/checkout-bad");
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 0);
+
+    // A fresh Pending redirect attempt that returns RequiresAction confirms on return.
+    *fake.lookup_amount.lock().unwrap() = None;
+    start(&checkout, "checkout-ok").await;
+    app.get("/orderable/return/fake?session=checkout-ok")
+        .await
+        .assert_redirect_to("/checkout/checkout-ok");
+    assert_eq!(fake.confirms.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        session(&checkout, "checkout-ok").await.stage,
+        SessionStage::Paid { .. }
+    ));
 }

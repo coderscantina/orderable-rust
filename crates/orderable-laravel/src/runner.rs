@@ -718,7 +718,7 @@ fn abandoned_event(
         )
     });
     match evidence {
-        Some(evidence) if !open => evidence_event(state, number, evidence, false, confirming),
+        Some(evidence) if !open => evidence_event(state, number, evidence, confirming),
         _ if accepted => Some(SessionEvent::Attempt {
             number,
             event: AttemptEvent::VerifiedCancel,
