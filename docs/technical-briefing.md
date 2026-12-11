@@ -1,9 +1,20 @@
 # Technical briefing
 
-Revision 1, agreed with Mike on 2026-12-10.
-Nothing described here is built or measured yet.
+Revision 2, 2026-12-11. Revision 1 (2026-12-10) described the pure core only; [decision 0008](decisions/0008-headless-checkout-workspace.md) widened 0.1.0 to a headless checkout workspace and [decision 0009](decisions/0009-lifecycle-replay-and-claim-fixes.md) made lifecycle replays idempotent. Where this document and those decisions differ, the decisions win.
 
 ## Product contract
+
+### Workspace (revision 2)
+
+| Crate | Role | I/O |
+| --- | --- | --- |
+| `orderable` | Pure core: pricing, quotes, refunds, lifecycle machines and the checkout session (`orderable::session`). Zero runtime dependencies. | None |
+| `orderable-provider` | `Provider` trait, shared types and the `HttpClient` seam that separates `NotSent` from `Ambiguous`. | Optional `reqwest` |
+| `orderable-stripe`, `orderable-paypal`, `orderable-mpay24` | Provider adapters: PaymentIntents, Orders v2, mPAY24 cards over SOAP. Evidence only from provider API responses. | HTTPS |
+| `orderable-laravel` | Laravel Rust 0.2 integration: migrations, `Checkout` service, outbox runner, webhook and return routes, reconciliation and expiry jobs. | Database, queue |
+
+The rest of this document describes the core crate. The adapters' contracts are [providers.md](contracts/providers.md), [session.md](contracts/session.md) and [laravel.md](contracts/laravel.md).
+
 
 `orderable` is a small, framework-agnostic Rust crate published under the MIT license on crates.io. It solves two problems cleanly in pure, deterministic Rust: exact order pricing (money in integer minor units, tax policies, discounts, immutable quotes, quote diffing and refund allocation) and pure payment lifecycle state transitions (payment attempts, provider operations and cancellations).
 
@@ -22,7 +33,10 @@ Its first consumer is a tour ticketing platform built on Laravel Rust. It is als
 - Optional `serde` feature (off by default): schema-versioned (`schema_version = 1`), integer minor units, decimal string rates, no floats in JSON, invariant validation on deserialize.
 - Pure lifecycle state machines in `orderable::lifecycle`: `Attempt` (immediate, authorize/capture/void, offline invoice, free, verified evidence matching, `unknown` handling, late-payment compensation), `Operation` (queued, sending, pending, succeeded, failed, unknown), and `Cancellation` (recorded, applied, settled).
 
-### Explicitly out of scope for v0.1.0
+### Explicitly out of scope for the core crate in v0.1.0
+
+Revision 2 moves checkout sessions into the core and provider SDK work, webhook verification, persistence and HTTP routes into the adapter crates. The core itself still excludes everything below.
+
 
 - I/O, async, database access, migrations, transactions, locking or query builders.
 - HTTP routes, controllers, middleware, OpenAPI generation, checkout step engines or form engines.
