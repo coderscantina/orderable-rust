@@ -416,6 +416,36 @@ impl Checkout {
         self.apply(session_id, event).await
     }
 
+    /// Replaces the quote of a paid session or a pending invoice with
+    /// `quote`, the price of the whole order as it stands now, without the
+    /// lines cancelled earlier.
+    ///
+    /// On a paid session a lower total refunds the difference under
+    /// `requote_id`, against the paid attempt's provider or through the
+    /// hooks like a cancellation's refund, and
+    /// [`retry_refund`](Self::retry_refund) retries it. A higher total is
+    /// recorded as due (`SessionStage::Paid.due`) and collected by hand. On
+    /// a pending invoice the new total is what the invoice is due for. A
+    /// replay with the same id and quote changes nothing.
+    ///
+    /// ```no_run
+    /// # async fn example(checkout: &orderable_laravel::Checkout, repriced: orderable::Quote) -> laravel::Result<()> {
+    /// checkout.requote("checkout-17", "change-1", repriced).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn requote(
+        &self,
+        session_id: &str,
+        requote_id: &str,
+        quote: Quote,
+    ) -> laravel::Result<SessionState> {
+        let event = SessionEvent::Requote {
+            requote_id: requote_id.to_owned(),
+            quote,
+        };
+        self.apply(session_id, event).await
+    }
+
     /// Applies any session event, for staff actions such as an invoice
     /// settlement. Evidence events must carry evidence from a provider
     /// lookup, never from request fields. Provider attempts start only
@@ -493,8 +523,8 @@ impl Checkout {
         .await
     }
 
-    /// Queues a new refund for the unsettled rest of a cancellation whose
-    /// refund failed. Refused while one of its refunds is still open, when
+    /// Queues a new refund for the unsettled rest of a cancellation or
+    /// requote whose refund failed. Refused while one of its refunds is still open, when
     /// none failed, or when the cancellation is settled.
     ///
     /// ```no_run

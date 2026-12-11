@@ -59,7 +59,7 @@ One row per outbound provider call.
 | `id` | string(26), primary key | a ULID, also the idempotency key sent to the provider |
 | `session_id` | string, indexed | |
 | `attempt` | integer, nullable | the attempt the operation belongs to; for a cancellation refund, the paid attempt it refunds. Always set: every operation the adapter writes belongs to an attempt |
-| `cancellation_id` | string, nullable | set on a refund for `QueueObligationOperations` |
+| `cancellation_id` | string, nullable | set on a refund for `QueueObligationOperations`: the cancellation id, or the requote id for a requote's refund |
 | `kind` | string(16) | `OperationKind` in snake case: `payment`, `authorization`, `confirm`, `capture`, `refund`, `void`, `cancel_attempt` |
 | `provider` | string(64) | the provider id |
 | `provider_tx_id` | string, nullable | the transaction a refund or void acts on |
@@ -128,7 +128,7 @@ Every `Checkout` call runs one database transaction:
 | `Attempt { n, StartCompensationVoid { provider_tx_id } }` | the same, as operation `void` |
 | `StartCancellationVoid { number, operation_id, provider_tx_id }` | operation `void` on attempt `number`'s provider with `claim: operation_id`, plus an outbox row pointing at it. The row gets a fresh ULID like every operation, see [cancellation voids](#cancellation-voids) |
 | `Attempt { n, ScheduleReconciliation }` | nothing: the reconciliation job finds the `Unknown` attempt and operation |
-| `Cancellation { id, QueueObligationOperations }` | operation `refund` of the cancellation's `obligations_total` against the paid attempt's `provider_tx_id`, when the paid attempt has a provider; otherwise (invoice, free) an outbox row for the hooks, which refund by hand and send `RefundSucceeded` through `apply` |
+| `Cancellation { id, QueueObligationOperations }` | operation `refund` of the cancellation's `obligations_total` against the paid attempt's `provider_tx_id`, when the paid attempt has a provider; otherwise (invoice, free) an outbox row for the hooks, which refund by hand and send `RefundSucceeded` through `apply`. The refund of a requote takes the same route: the session stores it as a cancellation under the requote id, so `id` and the operation's `cancellation_id` are the requote id |
 | everything else | an outbox row for the hooks |
 
 Attempt `n`'s provider is the provider of its `payment` or `authorization` operation. Invoice and free attempts have none.
@@ -156,7 +156,7 @@ pub trait CheckoutHooks: Send + Sync {
 }
 ```
 
-`AppEffect { id, session, effect }` carries the outbox row id, the session state at run time and the `SessionEffect`. The hooks get `AcquireHolds`, `ExtendHolds`, `ReleaseHolds`, `ConvertHolds`, `RequestQuoteAcceptance`, every attempt effect except the provider calls above (`FinalizeOrder`, `CreateUnpaidOrder`, `CreateProvisionalOrder`, `MarkOrderPaid`, `RecordManualRefund`, `ReleaseAttempt`, `UnwindProvisionalOrder`), and every cancellation effect except a provider refund (`ApplyOrderCancellation`, `MarkCancellationSettled`, and `QueueObligationOperations` for sessions without a provider).
+`AppEffect { id, session, effect }` carries the outbox row id, the session state at run time and the `SessionEffect`. The hooks get `AcquireHolds`, `ExtendHolds`, `ReleaseHolds`, `ConvertHolds`, `RequestQuoteAcceptance`, `ApplyRequote`, every attempt effect except the provider calls above (`FinalizeOrder`, `CreateUnpaidOrder`, `CreateProvisionalOrder`, `MarkOrderPaid`, `RecordManualRefund`, `ReleaseAttempt`, `UnwindProvisionalOrder`), and every cancellation effect except a provider refund (`ApplyOrderCancellation`, `MarkCancellationSettled`, and `QueueObligationOperations` for sessions without a provider).
 
 The runner claims the row with `UPDATE ... SET status = 'done' WHERE id = ? AND status = 'pending'` and runs the hook in the same transaction. Database writes a hook makes on the default connection join that transaction, so they commit exactly once with the claim, and a failing hook rolls both back. Work outside the database (mail, HTTP) must be idempotent by `effect.id`, since a crash after it and before the commit runs the hook again.
 
@@ -313,10 +313,11 @@ All methods return `laravel::Result`. Transition refusals are `409` errors wrapp
 | `accept_quote(id, revision)` | `AcceptQuote` |
 | `cancel(id)` | `Cancel`. On an `Authorized` last attempt the session takes the `Cancellation` claim and stays `Paying` until the [cancellation void](#cancellation-voids) settles, then ends `Cancelled` |
 | `cancel_lines(id, cancellation_id, lines)` | `CancelLines` |
+| `requote(id, requote_id, quote)` | `Requote`, on a paid session or a pending invoice, see [requotes](session.md#requotes). A lower total on a paid session queues a `refund` under `requote_id` like a cancellation's; a higher one is recorded in `SessionStage::Paid.due` and collected by hand. The hooks get `ApplyRequote { requote_id }` and make the order follow the session's quote |
 | `capture(id, amount)` | `AcquireClaim { kind: Capture }` on the authorized last attempt plus a `capture` operation, in one transaction; the provider's answer sends `CaptureSucceeded` or `ClaimedOperationFailed` |
 | `void(id)` | `AcquireClaim { kind: Void }` plus a claimed `void` operation; `VoidSucceeded` cancels the attempt and the session is quoted again. A void that fails on an authorization someone captured pays the session with `FoundCaptured`; staff refund it with `cancel_lines` |
 | `retry_cancel(id)` | no event: a new `void` under the session's `Cancellation` claim, when every earlier void of that claim `Failed`, see [cancellation voids](#cancellation-voids) |
-| `retry_refund(id, cancellation_id)` | no event: a new `refund` operation for `obligations_total - obligations_settled()` of an `Applied` cancellation, when every earlier refund of it is final and at least one `Failed` |
+| `retry_refund(id, cancellation_id)` | no event: a new `refund` operation for `obligations_total - obligations_settled()` of an `Applied` cancellation, when every earlier refund of it is final and at least one `Failed`. A requote's refund is retried with its requote id |
 | `resolve_operation(operation_id, succeeded)` | an audited operator decision on an `Unknown` operation: under the session and operation locks, `OperatorResolved { succeeded }`, then the follow-up a provider answer would send (capture and claimed void settle or release their claim, a cancellation refund settles its obligation, a failed start sends `VerifiedCancel`; confirm and cancel_attempt wait for a lookup). An unknown id is a `404` wrapping `CheckoutError::OperationNotFound`, any other state a `409` |
 | `apply(id, event)` | any `SessionEvent`, for staff actions such as `RecordSettlement`; evidence events must come from provider lookups |
 | `refresh(id)` | looks the last attempt up, as the return route does without the confirm |
