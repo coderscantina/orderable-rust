@@ -2,6 +2,13 @@
 
 All notable changes to this crate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-13
+
+### Added
+
+- `Money::allocate` splits an amount by non-negative weights by largest remainder, ties to the earlier weight, so callers can split a price by shares to the minor unit.
+- `RefundTaxTotal::base` returns the refunded base per tax id, stepped like the amount, so a credit note can print the net per rate.
+
 ## [0.1.0] - 2026-12-11
 
 First release.

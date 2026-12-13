@@ -1,6 +1,6 @@
 # 0015: Public allocation by weights, and the refunded base per tax id
 
-Status: Proposed on 2026-12-13. Follows Mike's choice in the ticketing thread of tax splits by share per product and credit notes for corrected invoices.
+Status: Adopted by Mike on 2026-12-13 (release approved in the ticketing thread). Follows Mike's choice in the ticketing thread of tax splits by share per product and credit notes for corrected invoices.
 
 ## Problem
 
