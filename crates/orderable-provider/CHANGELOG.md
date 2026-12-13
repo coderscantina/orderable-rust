@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-13
+
+### Added
+
+- `Provider::wallet_session` (default `Ok(None)`), with `Wallet` (`ApplePay`, `GooglePay`), `WalletRequest` and `WalletSession`: a provider that tokenizes Apple Pay or Google Pay itself answers the key the page initializes its wallet script with, and a token the attempt's `start` pays with.
+
 ## [0.1.0] - 2026-12-11
 
 First release.

@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "orderable-laravel"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "laravel-rust",
  "orderable",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "orderable-mpay24"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orderable",
  "orderable-provider",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "orderable-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "orderable",
  "reqwest",

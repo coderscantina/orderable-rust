@@ -2,6 +2,12 @@
 
 All notable changes to this crate are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-13
+
+### Added
+
+- `Checkout::wallet_session` creates a provider's Apple Pay or Google Pay session for the next attempt, keeps its token on the server like a card form's and answers the key for the page.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
