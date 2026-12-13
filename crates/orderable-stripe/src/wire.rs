@@ -75,6 +75,35 @@ pub(crate) struct RefundList {
     pub has_more: bool,
 }
 
+/// A page of payment method configurations.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PaymentMethodConfigurations {
+    pub data: Vec<PaymentMethodConfiguration>,
+}
+
+/// One payment method configuration: flags, then one object per payment
+/// method type with `available` and `display_preference.value`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PaymentMethodConfiguration {
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(flatten)]
+    pub methods: BTreeMap<String, serde_json::Value>,
+}
+
+impl PaymentMethodConfiguration {
+    /// The types that are available and displayed, in name order.
+    pub fn enabled_types(self) -> Vec<String> {
+        self.methods
+            .into_iter()
+            .filter(|(_, method)| {
+                method["available"] == true && method["display_preference"]["value"] == "on"
+            })
+            .map(|(kind, _)| kind)
+            .collect()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
     error: ErrorDetail,

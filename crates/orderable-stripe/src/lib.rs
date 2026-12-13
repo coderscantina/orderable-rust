@@ -53,8 +53,8 @@ use serde::de::DeserializeOwned;
 
 use crate::amount::{from_stripe, stripe_currency, to_stripe};
 use crate::wire::{
-    Form, IntentStatus, OPERATION_KEY, PaymentIntent, REFERENCE_KEY, Refund, RefundList,
-    RefundStatus, object_id, status_error,
+    Form, IntentStatus, OPERATION_KEY, PaymentIntent, PaymentMethodConfigurations, REFERENCE_KEY,
+    Refund, RefundList, RefundStatus, object_id, status_error,
 };
 
 /// The Stripe API version every request pins in `Stripe-Version`, so
@@ -129,6 +129,7 @@ pub struct Stripe<C> {
     config: StripeConfig,
     client: C,
     livemode: bool,
+    excluded: Vec<String>,
 }
 
 impl<C: HttpClient> Stripe<C> {
@@ -141,7 +142,83 @@ impl<C: HttpClient> Stripe<C> {
             config,
             client,
             livemode,
+            excluded: Vec::new(),
         }
+    }
+
+    /// Leaves these payment method types out of every PaymentIntent `start`
+    /// creates, sent as `excluded_payment_method_types[]`. The intent still
+    /// offers the account's other enabled methods, which the dashboard
+    /// manages; Stripe dropped `payment_method_types` in API version
+    /// `2026-09-30`. Stripe refuses to exclude the wallets `apple_pay`,
+    /// `google_pay` and `link`: they ride on `card`, so hide them in
+    /// Stripe.js (`wallets` on the Payment Element) or exclude `card`.
+    ///
+    /// ```
+    /// use orderable_provider::{BoxFuture, ProviderError};
+    /// use orderable_provider::http::{HttpClient, HttpRequest, HttpResponse};
+    /// use orderable_stripe::{Stripe, StripeConfig};
+    ///
+    /// struct Offline;
+    /// impl HttpClient for Offline {
+    ///     fn send<'a>(&'a self, _: HttpRequest) -> BoxFuture<'a, Result<HttpResponse, ProviderError>> {
+    ///         Box::pin(async { Err(ProviderError::NotSent) })
+    ///     }
+    /// }
+    ///
+    /// let config = StripeConfig { secret_key: "sk_test_1".into(), webhook_secret: "whsec_1".into(), account: "acct_1".into() };
+    /// let card_only = Stripe::new(config, Offline).excluding(["paypal", "klarna"]);
+    /// # let _ = card_only;
+    /// ```
+    #[must_use]
+    pub fn excluding<I, S>(mut self, types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.excluded = types.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The payment method types the account's default payment method
+    /// configuration turns on, such as `card`, `paypal` or `apple_pay`: what
+    /// a PaymentIntent offers before [`excluding`](Self::excluding). Use it
+    /// to exclude everything but the methods you offer.
+    ///
+    /// ```
+    /// use orderable_provider::ProviderError;
+    /// use orderable_provider::http::HttpClient;
+    /// use orderable_stripe::Stripe;
+    ///
+    /// async fn card_only<C: HttpClient>(stripe: Stripe<C>) -> Result<Stripe<C>, ProviderError> {
+    ///     let others: Vec<String> = stripe
+    ///         .enabled_payment_method_types()
+    ///         .await?
+    ///         .into_iter()
+    ///         .filter(|kind| !matches!(kind.as_str(), "card" | "apple_pay" | "google_pay" | "link"))
+    ///         .collect();
+    ///     Ok(stripe.excluding(others))
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Any [`ProviderError`] from the fetch; [`ProviderError::Ambiguous`]
+    /// when the account has no default configuration in the first page.
+    pub async fn enabled_payment_method_types(&self) -> Result<Vec<String>, ProviderError> {
+        let list: PaymentMethodConfigurations = self
+            .send(self.request(
+                Method::Get,
+                "/payment_method_configurations?limit=100",
+                None,
+            ))
+            .await?;
+        let default = list
+            .data
+            .into_iter()
+            .find(|configuration| configuration.is_default)
+            .ok_or(ProviderError::Ambiguous)?;
+        Ok(default.enabled_types())
     }
 
     /// Fetches the client secret of a PaymentIntent, for Stripe.js to
@@ -318,6 +395,9 @@ impl<C: HttpClient> Stripe<C> {
                 &format!("metadata[{REFERENCE_KEY}]"),
                 request.expected.reference.as_str(),
             );
+        for kind in &self.excluded {
+            form = form.field("excluded_payment_method_types[]", kind.as_str());
+        }
         if let Some(description) = &request.description {
             form = form.field("description", description.as_str());
         }

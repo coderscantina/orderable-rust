@@ -13,11 +13,24 @@ let stripe = Stripe::new(
 );
 ```
 
+To offer only some of the account's payment methods, exclude the rest. Stripe dropped `payment_method_types` in API version `2026-09-30`; exclusions are what is left:
+
+```rust,ignore
+let enabled = stripe.enabled_payment_method_types().await?; // the dashboard's default configuration
+let others: Vec<String> = enabled
+    .into_iter()
+    .filter(|kind| !matches!(kind.as_str(), "card" | "apple_pay" | "google_pay" | "link"))
+    .collect();
+let card_only = stripe.excluding(others); // `start` sends excluded_payment_method_types[]
+```
+
+Stripe refuses to exclude the wallets `apple_pay`, `google_pay` and `link`. They ride on `card`: hide them in Stripe.js (`wallets` on the Payment Element, `paymentMethods` on the Express Checkout Element), or exclude `card`.
+
 The default `reqwest` feature turns on `orderable_provider::http::ReqwestClient`. Without it, bring your own `HttpClient`.
 
 ## Flow
 
-1. `start` creates a PaymentIntent with `automatic_payment_methods[enabled]=true` and the order reference in `metadata[orderable_reference]`. `Immediate` sends `capture_method=automatic`, `Authorize` sends `capture_method=manual`. The request's idempotency key goes out as `Idempotency-Key`. `Started.provider_ref` is the PaymentIntent id. The intent is not confirmed, so `start` moves no money, and Stripe replays the first answer to a resend with the same key.
+1. `start` creates a PaymentIntent with `automatic_payment_methods[enabled]=true`, the types from `excluding` as `excluded_payment_method_types[]`, and the order reference in `metadata[orderable_reference]`. `Immediate` sends `capture_method=automatic`, `Authorize` sends `capture_method=manual`. The request's idempotency key goes out as `Idempotency-Key`. `Started.provider_ref` is the PaymentIntent id. The intent is not confirmed, so `start` moves no money, and Stripe replays the first answer to a resend with the same key.
 2. The payment page calls `Stripe::client_secret(provider_ref)` and hands the secret to Stripe.js (Payment Element, `stripe.confirmPayment`). Call it again whenever the page reloads; nothing else stores the secret. Your `return_url` goes into `stripe.confirmPayment` in the browser, because Stripe only accepts it on a confirming request. `StartRequest.return_url` and `cancel_url` are not sent. `ExpectedPayment.reference` should be unique per attempt (the session gives `{session_id}-{n}`).
 3. After the customer returns, or when a webhook names the PaymentIntent, call `lookup`. Evidence comes only from that GET.
 4. `confirm` fetches the PaymentIntent and returns its evidence, like `lookup`. It never confirms: Stripe requires a `return_url` on a confirming request when automatic payment methods are on, and Stripe.js sends it from the page. An intent still in `requires_confirmation` reads as `Pending`.
@@ -85,4 +98,4 @@ Every request pins `Stripe-Version: 2026-11-18.endive` (`STRIPE_VERSION`), the c
 STRIPE_SECRET_KEY=sk_test_... cargo test -p orderable-stripe --test live -- --ignored
 ```
 
-One test starts an `Authorize` PaymentIntent, reads its client secret, looks it up and voids it. The other pays it with Stripe's test card the way Stripe.js does, then confirms, captures part of it, refunds part of that and checks the capture and refund lookups.
+Last run on 2026-12-13 against an Austrian test account, all three passing. One test starts an `Authorize` PaymentIntent, reads its client secret, looks it up and voids it. The other pays it with Stripe's test card the way Stripe.js does, then confirms, captures part of it, refunds part of that and checks the capture and refund lookups. The third excludes every enabled type but `card` and checks that the intent offers only the card.

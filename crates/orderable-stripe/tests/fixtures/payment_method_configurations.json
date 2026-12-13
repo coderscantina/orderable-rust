@@ -1,0 +1,32 @@
+{
+  "object": "list",
+  "url": "/v1/payment_method_configurations",
+  "has_more": false,
+  "data": [
+    {
+      "id": "pmc_1Other",
+      "object": "payment_method_configuration",
+      "active": true,
+      "is_default": false,
+      "livemode": false,
+      "name": "Other",
+      "card": { "available": true, "display_preference": { "overridable": null, "preference": "on", "value": "on" } }
+    },
+    {
+      "id": "pmc_1Default",
+      "object": "payment_method_configuration",
+      "active": true,
+      "application": null,
+      "is_default": true,
+      "livemode": false,
+      "name": "Default",
+      "parent": null,
+      "apple_pay": { "available": true, "display_preference": { "overridable": null, "preference": "on", "value": "on" } },
+      "card": { "available": true, "display_preference": { "overridable": null, "preference": "on", "value": "on" } },
+      "eps": { "available": true, "display_preference": { "overridable": null, "preference": "on", "value": "on" } },
+      "ideal": { "available": true, "display_preference": { "overridable": null, "preference": "off", "value": "off" } },
+      "paypal": { "available": true, "display_preference": { "overridable": null, "preference": "on", "value": "on" } },
+      "sofort": { "available": false, "display_preference": { "overridable": null, "preference": "on", "value": "on" } }
+    }
+  ]
+}

@@ -212,6 +212,42 @@ fn start_creates_an_automatic_capture_intent() {
 }
 
 #[test]
+fn start_leaves_out_excluded_payment_method_types() {
+    let fake = Fake::default().answer(200, fixture("payment_intent"));
+    let stripe = stripe(&fake).excluding(["paypal", "eps"]);
+    ready(stripe.start(&start_request(AttemptMode::Immediate))).unwrap();
+    let sent = form(&fake.sent()[0]);
+    let excluded: Vec<&str> = sent
+        .iter()
+        .filter(|(name, _)| name == "excluded_payment_method_types[]")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(excluded, ["paypal", "eps"]);
+}
+
+#[test]
+fn enabled_payment_method_types_reads_the_default_configuration() {
+    let fake = Fake::default().answer(200, fixture("payment_method_configurations"));
+    let types = ready(stripe(&fake).enabled_payment_method_types()).unwrap();
+    assert_eq!(types, ["apple_pay", "card", "eps", "paypal"]);
+    assert_request(
+        &fake.sent()[0],
+        Method::Get,
+        "/payment_method_configurations?limit=100",
+        None,
+    );
+}
+
+#[test]
+fn enabled_payment_method_types_without_a_default_is_ambiguous() {
+    let fake = Fake::default().answer(200, r#"{"object":"list","data":[],"has_more":false}"#);
+    assert_eq!(
+        ready(stripe(&fake).enabled_payment_method_types()),
+        Err(ProviderError::Ambiguous)
+    );
+}
+
+#[test]
 fn start_in_authorize_mode_captures_manually() {
     let fake = Fake::default().answer(200, fixture("payment_intent"));
     ready(stripe(&fake).start(&start_request(AttemptMode::Authorize))).unwrap();

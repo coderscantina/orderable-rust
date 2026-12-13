@@ -223,3 +223,54 @@ async fn sandbox_confirm_capture_and_refund() {
     assert_eq!(refund.provider_op_ref, refunded.provider_op_ref);
     assert_eq!(refund.amount, refunded.amount);
 }
+
+#[tokio::test]
+#[ignore = "needs STRIPE_SECRET_KEY for a Stripe sandbox"]
+async fn sandbox_card_only_intent_excludes_the_other_methods() {
+    let sandbox = Sandbox::new();
+    let enabled = sandbox.stripe.enabled_payment_method_types().await.unwrap();
+    assert!(
+        enabled.iter().any(|kind| kind == "card"),
+        "card is on: {enabled:?}"
+    );
+    let others: Vec<String> = enabled
+        .into_iter()
+        .filter(|kind| !matches!(kind.as_str(), "card" | "apple_pay" | "google_pay" | "link"))
+        .collect();
+    let Sandbox {
+        stripe,
+        secret_key,
+        run,
+        expected,
+    } = sandbox;
+    let sandbox = Sandbox {
+        stripe: stripe.excluding(others),
+        secret_key,
+        run,
+        expected,
+    };
+    let started = sandbox.start(AttemptMode::Immediate).await;
+
+    let request = HttpRequest::new(
+        Method::Get,
+        format!(
+            "https://api.stripe.com/v1/payment_intents/{}",
+            started.provider_ref
+        ),
+    )
+    .header("Authorization", format!("Bearer {}", sandbox.secret_key));
+    let response = ReqwestClient::new(Duration::from_secs(30))
+        .unwrap()
+        .send(request)
+        .await
+        .unwrap();
+    let intent: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    let types: Vec<&str> = intent["payment_method_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|kind| *kind != "link")
+        .collect();
+    assert_eq!(types, ["card"]);
+}
