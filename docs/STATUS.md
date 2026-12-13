@@ -1,8 +1,10 @@
 # Status
 
-Updated 2026-12-13 (orderable-stripe 0.1.1). Read by agents at the start of a thread; rewrite it before handing back.
+Updated 2026-12-13 (wallet sessions). Read by agents at the start of a thread; rewrite it before handing back.
 
 ## Branches
+
+`orderable-provider` 0.1.1, `orderable-mpay24` 0.1.1 and `orderable-laravel` 0.1.2 (`Provider::wallet_session`, mPAY24's Apple Pay and Google Pay tokens, `Checkout::wallet_session`, [decision 0017](decisions/0017-provider-wallet-sessions.md)) are published on crates.io from `c2decee` on 2026-12-13, tagged `orderable-provider-v0.1.1`, `orderable-mpay24-v0.1.1` and `orderable-laravel-v0.1.2`. The mPAY24 wallet calls follow mPAY24's documentation and were tested against fixtures only, never against mPAY24. Ticketing pins all three (ticketing decision 0049).
 
 `orderable-stripe` 0.1.1 (`Stripe::excluding`, `Stripe::enabled_payment_method_types`, [decision 0016](decisions/0016-stripe-method-exclusions.md)) is published on crates.io from `f9a224f`, tagged `orderable-stripe-v0.1.1`, on 2026-12-13. Stripe dropped `payment_method_types` in API version `2026-09-30`; exclusions replace it. Its live tests ran for the first time against Mike's Stripe sandbox and pass (3 of 3). Ticketing pins it at `=0.1.1` for its Stripe checkout (ticketing decision 0048).
 
@@ -26,7 +28,7 @@ None.
 
 ## Waiting on Mike
 
-- mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path of decision 0012.
+- mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test, the tokenizer path of decision 0012 and the wallet tokens of decision 0017.
 
 ## Next
 
