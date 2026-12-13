@@ -87,7 +87,7 @@ A fractional base `b = share * paid / unit` (used by split-base taxes, see [Pre-
 
 ### Largest-remainder allocation
 
-Crate-internal `allocate<K: Ord>(total: i64, weights: &[(K, i64)]) -> Result<Vec<i64>, Error>`, returning one share per weight in input order (the engine passes `&str` keys):
+`Money::allocate(self, weights: &[i64]) -> Result<Vec<Money>, Error>` exposes it for callers that split a price by shares, with ties to the earlier weight ([decision 0015](../decisions/0015-public-allocation-and-refund-tax-bases.md)). Crate-internal `allocate<K: Ord>(total: i64, weights: &[(K, i64)]) -> Result<Vec<i64>, Error>`, returning one share per weight in input order (the engine passes `&str` keys):
 
 - Requires `total >= 0` and every `weight >= 0`.
 - Let `sum = sum(weights)` in `i128`.
@@ -263,7 +263,7 @@ Serde: `QuoteChange` is internally tagged by `"kind"` with snake_case variant na
 
 - Validation: for a line with quantity `q`, let `K` be the total quantity in `already_refunded` for that line and `k` the requested quantity. Unknown keys, duplicate keys in `request`, and `k == 0` return `Err(Error::InvalidRefund)`. `K + k > q` returns `Err(Error::OverRefund)`.
 - Math: for any frozen amount `a`, define `cum(a, n) = round_half_up(a * n, q)`. For each portion, the refunded gross is `cum(charged_gross, K + k) - cum(charged_gross, K)` (the portion's gross after discount, what was paid) and the refunded amount of each tax component is `cum(amount, K + k) - cum(amount, K)`. Refunded portion net is refunded gross minus refunded tax. Line and plan totals are sums. An even split refunds even amounts: one of three 100.00 seats refunds exactly 100.00 gross.
-- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<RefundTaxTotal { id, amount }>` sorted by id. Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[RefundTaxTotal]`. `RefundTaxTotal` has private fields with `id() -> &str` and `amount() -> Money`, and derives `Debug`, `Clone`, `PartialEq` and `Eq`. Every amount in the plan, on `RefundedLine` and on `RefundTaxTotal` is `Money` in the quote currency.
+- `AllocationPlan` holds `lines: Vec<RefundedLine { line_key, quantity, gross, net, tax_total }>`, the plan totals `gross`, `net` and `tax_total`, and `tax_totals: Vec<RefundTaxTotal { id, base, amount }>` sorted by id. Accessors: `lines() -> &[RefundedLine]`, `gross()`, `net()`, `tax_total()`, `tax_totals() -> &[RefundTaxTotal]`. `RefundTaxTotal` has private fields with `id() -> &str`, `base() -> Money` (the refunded base of the tax, stepped like the amount) and `amount() -> Money`, and derives `Debug`, `Clone`, `PartialEq` and `Eq`. Every amount in the plan, on `RefundedLine` and on `RefundTaxTotal` is `Money` in the quote currency.
 - Input handling:
   - Unknown keys in `already_refunded` also return `InvalidRefund`. Repeated entries there are summed as history, and zero-quantity history entries are allowed. History that already exceeds any line's quantity returns `OverRefund`, whether or not that line is requested.
   - An empty `request` returns a plan with no lines, zero totals and empty `tax_totals`.

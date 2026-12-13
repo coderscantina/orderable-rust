@@ -1,6 +1,6 @@
 # Status
 
-Updated 2026-12-11. Read by agents at the start of a thread; rewrite it before handing back.
+Updated 2026-12-13. Read by agents at the start of a thread; rewrite it before handing back.
 
 ## Branches
 
@@ -22,6 +22,7 @@ None.
 
 ## Waiting on Mike
 
+- Publish `orderable` 0.1.1 (`Money::allocate` and `RefundTaxTotal::base`, [decision 0015](decisions/0015-public-allocation-and-refund-tax-bases.md), proposed). The ticketing branch `integration/tax-splits` patches it to this checkout until then.
 - mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path of decision 0012.
 
 ## Next

@@ -196,6 +196,33 @@ impl Money {
         Ok(Self::new(minor, self.currency))
     }
 
+    /// Splits this amount across `weights` by largest remainder, one share per
+    /// weight in order. The shares add up to the amount exactly and are never
+    /// negative; leftover minor units go to the largest remainders first, and
+    /// on a tie to the earlier weight. Weights are any non-negative numbers,
+    /// such as basis points or the amounts of a reference split.
+    ///
+    /// Returns [`Error::InvalidAllocation`] for a negative amount or weight,
+    /// or a positive amount with no positive weight.
+    ///
+    /// ```
+    /// use orderable::{Currency, Error, Money};
+    ///
+    /// let eur = Currency::new("EUR", 2)?;
+    /// let shares = Money::new(8_500, eur).allocate(&[6_471, 3_529])?;
+    /// assert_eq!(shares, [Money::new(5_500, eur), Money::new(3_000, eur)]);
+    /// assert_eq!(Money::new(100, eur).allocate(&[1, 1, 1])?, [Money::new(34, eur), Money::new(33, eur), Money::new(33, eur)]);
+    /// assert_eq!(Money::new(100, eur).allocate(&[0, 0]), Err(Error::InvalidAllocation));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn allocate(self, weights: &[i64]) -> Result<Vec<Self>, Error> {
+        let keyed: Vec<(usize, i64)> = weights.iter().copied().enumerate().collect();
+        Ok(crate::math::allocate(self.minor, &keyed)?
+            .into_iter()
+            .map(|minor| Self::new(minor, self.currency))
+            .collect())
+    }
+
     /// Compares two amounts in the same currency.
     ///
     /// ```

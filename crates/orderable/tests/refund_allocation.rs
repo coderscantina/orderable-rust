@@ -356,3 +356,31 @@ proptest! {
         prop_assert_eq!(per_id, expected);
     }
 }
+
+#[test]
+fn bases_follow_the_refunded_portions_and_add_up_to_the_quote() {
+    let quote = tour();
+    let first = allocate_refund(&quote, &[], &[refund("tour", 1)]).unwrap();
+    let bases: Vec<(&str, Money)> = first
+        .tax_totals()
+        .iter()
+        .map(|t| (t.id(), t.base()))
+        .collect();
+    assert_eq!(bases, [("vat_10", money(6_000)), ("vat_20", money(6_000))]);
+
+    let rest = allocate_refund(
+        &quote,
+        &[refund("tour", 1)],
+        &[refund("tour", 1), refund("extra", 3)],
+    )
+    .unwrap();
+    for summary in quote.tax_totals() {
+        let refunded: i64 = [&first, &rest]
+            .iter()
+            .flat_map(|plan| plan.tax_totals())
+            .filter(|t| t.id() == summary.id())
+            .map(|t| t.base().minor())
+            .sum();
+        assert_eq!(refunded, summary.base().minor(), "{}", summary.id());
+    }
+}

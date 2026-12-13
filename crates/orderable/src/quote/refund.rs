@@ -148,6 +148,7 @@ impl RefundedLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefundTaxTotal {
     id: String,
+    base: Money,
     amount: Money,
 }
 
@@ -182,6 +183,24 @@ impl RefundTaxTotal {
     /// ```
     pub fn amount(&self) -> Money {
         self.amount
+    }
+
+    /// Returns the refunded base of this tax id: the gross the tax was
+    /// extracted from, or the net it was added to, by the same rounding
+    /// steps as the amount. A credit note prints it to show the net per rate.
+    ///
+    /// ```
+    /// # use orderable::*;
+    /// # let eur = Currency::new("EUR", 2)?;
+    /// # let vat = TaxRule { id: "vat_20".into(), rate: Rate::percent("20")?, method: TaxMethod::Extract, label: "20% VAT".into() };
+    /// # let line = Line { key: "tour".into(), quantity: 3, unit_gross: Money::new(1_000, eur), tax: TaxPolicy::Inclusive(vat), discount_base_cap: None };
+    /// # let order = quote(eur, Rounding::PerUnit, &[line], &[])?;
+    /// let plan = allocate_refund(&order, &[], &[RefundLine { line_key: "tour".into(), quantity: 2 }])?;
+    /// assert_eq!(plan.tax_totals()[0].base(), Money::new(2_000, eur));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn base(&self) -> Money {
+        self.base
     }
 }
 
@@ -361,7 +380,7 @@ pub fn allocate_refund(
 
     let currency = quote.currency;
     let mut lines = Vec::with_capacity(requested.len());
-    let mut tax_totals: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut tax_totals: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
     for line in &quote.lines {
         let Some(&quantity) = requested.get(line.key.as_str()) else {
             continue;
@@ -383,7 +402,8 @@ pub fn allocate_refund(
             for tax in &portion.taxes {
                 let amount = step(tax.amount)?;
                 tax_total = sum_minor([tax_total, amount])?;
-                let id_total = tax_totals.entry(&tax.id).or_default();
+                let (base, id_total) = tax_totals.entry(&tax.id).or_default();
+                *base = sum_minor([*base, step(tax.base)?])?;
                 *id_total = sum_minor([*id_total, amount])?;
             }
         }
@@ -404,8 +424,9 @@ pub fn allocate_refund(
         tax_total: Money::new(tax_total, currency),
         tax_totals: tax_totals
             .into_iter()
-            .map(|(id, amount)| RefundTaxTotal {
+            .map(|(id, (base, amount))| RefundTaxTotal {
                 id: id.to_owned(),
+                base: Money::new(base, currency),
                 amount: Money::new(amount, currency),
             })
             .collect(),
