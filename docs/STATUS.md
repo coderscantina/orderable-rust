@@ -4,6 +4,8 @@ Updated 2026-12-13. Read by agents at the start of a thread; rewrite it before h
 
 ## Branches
 
+`orderable` 0.1.1 (`Money::allocate`, `RefundTaxTotal::base`, [decision 0015](decisions/0015-public-allocation-and-refund-tax-bases.md)) is published on crates.io from `8e44593`, tagged `orderable-v0.1.1`, on 2026-12-13. Ticketing pins it at `=0.1.1`.
+
 `main` is the branch of record, pushed to https://github.com/coderscantina/orderable-rust. Milestones 01 to 14 are complete and decisions 0001 to 0014 adopted. All six crates (`orderable`, `orderable-provider`, `orderable-stripe`, `orderable-paypal`, `orderable-mpay24`, `orderable-laravel`) are published on crates.io as 0.1.0 from `4658a02`, tagged `v0.1.0` ([milestone 14 evidence](evidence/m14-finish-and-release.md)). `orderable-laravel` 0.1.1 (webhook confirm and `cancel_attempt`, [decision 0014](decisions/0014-webhook-confirm-and-cancel-attempt.md)) is published from `9d040b7`, tagged `orderable-laravel-v0.1.1`. GitHub Actions runs the check set, `cargo-semver-checks`, MSRV 1.99 and the MySQL suite on MySQL 8.4 and MariaDB 11 on every push. Release tags publish through `.github/workflows/release.yml` with crates.io trusted publishing, after Mike approves the run in the `release` environment; all six crates trust that workflow and environment on crates.io ([release process](development-workflow.md#release-process-for-cratesio)). No other branches or worktrees.
 
 Mike lets agents merge checked work into `main` without asking. Pushing, tagging and publishing still need his go.
@@ -22,7 +24,6 @@ None.
 
 ## Waiting on Mike
 
-- Publish `orderable` 0.1.1 (`Money::allocate` and `RefundTaxTotal::base`, [decision 0015](decisions/0015-public-allocation-and-refund-tax-bases.md), proposed). The ticketing branch `integration/tax-splits` patches it to this checkout until then.
 - mPAY24 test credentials (`MPAY24_MERCHANT_ID`, `MPAY24_SOAP_PASSWORD`) for its live test and the tokenizer path of decision 0012.
 
 ## Next
