@@ -1,8 +1,10 @@
 # Status
 
-Updated 2026-12-13. Read by agents at the start of a thread; rewrite it before handing back.
+Updated 2026-12-13 (orderable-stripe 0.1.1). Read by agents at the start of a thread; rewrite it before handing back.
 
 ## Branches
+
+`orderable-stripe` 0.1.1 (`Stripe::excluding`, `Stripe::enabled_payment_method_types`, [decision 0016](decisions/0016-stripe-method-exclusions.md)) is published on crates.io from `f9a224f`, tagged `orderable-stripe-v0.1.1`, on 2026-12-13. Stripe dropped `payment_method_types` in API version `2026-09-30`; exclusions replace it. Its live tests ran for the first time against Mike's Stripe sandbox and pass (3 of 3). Ticketing pins it at `=0.1.1` for its Stripe checkout (ticketing decision 0048).
 
 `orderable` 0.1.1 (`Money::allocate`, `RefundTaxTotal::base`, [decision 0015](decisions/0015-public-allocation-and-refund-tax-bases.md)) is published on crates.io from `8e44593`, tagged `orderable-v0.1.1`, on 2026-12-13. Ticketing pins it at `=0.1.1`.
 
