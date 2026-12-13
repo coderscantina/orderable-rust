@@ -79,6 +79,37 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Opens a wallet payment (Apple Pay, Google Pay) the page runs with the
+    /// provider's own script, for providers whose wallets work like a card
+    /// form: the page initializes the script with
+    /// [`WalletSession::client_key`], the customer authorizes in the wallet,
+    /// and [`start`](Provider::start) pays with
+    /// [`WalletSession::token`] in [`StartRequest::payment_token`]. Defaults
+    /// to `Ok(None)`: the provider has no such wallet step.
+    ///
+    /// ```
+    /// use orderable_provider::{BoxFuture, PaymentToken, ProviderError, WalletRequest, WalletSession};
+    ///
+    /// // Inside `impl Provider for WalletProvider`:
+    /// fn wallet_session<'a>(
+    ///     request: &'a WalletRequest,
+    /// ) -> BoxFuture<'a, Result<Option<WalletSession>, ProviderError>> {
+    ///     Box::pin(async move {
+    ///         Ok(Some(WalletSession {
+    ///             client_key: format!("key-{}", request.reference),
+    ///             token: PaymentToken("tok_1".into()),
+    ///         }))
+    ///     })
+    /// }
+    /// ```
+    fn wallet_session<'a>(
+        &'a self,
+        request: &'a WalletRequest,
+    ) -> BoxFuture<'a, Result<Option<WalletSession>, ProviderError>> {
+        let _ = request;
+        Box::pin(async { Ok(None) })
+    }
+
     /// Creates the provider payment for an attempt.
     fn start<'a>(
         &'a self,
@@ -240,6 +271,72 @@ impl fmt::Debug for PaymentToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PaymentToken(<redacted>)")
     }
+}
+
+/// A wallet a page shows as its own button.
+///
+/// ```
+/// use orderable_provider::Wallet;
+///
+/// assert_ne!(Wallet::ApplePay, Wallet::GooglePay);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Wallet {
+    /// Apple Pay.
+    ApplePay,
+    /// Google Pay.
+    GooglePay,
+}
+
+/// Asks for a wallet payment for the next attempt.
+///
+/// ```
+/// use orderable_provider::{Currency, Money, Wallet, WalletRequest};
+///
+/// let request = WalletRequest {
+///     wallet: Wallet::ApplePay,
+///     reference: "checkout-17-1".into(),
+///     amount: Money::new(4_500, Currency::new("EUR", 2)?),
+///     domain: Some("https://shop.example".into()),
+///     language: Some("de".into()),
+/// };
+/// assert_eq!(request.wallet, Wallet::ApplePay);
+/// # Ok::<(), orderable::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletRequest {
+    /// Which wallet.
+    pub wallet: Wallet,
+    /// The reference the attempt will expect, `{session_id}-{n}`.
+    pub reference: String,
+    /// What the wallet sheet shows and the attempt must collect.
+    pub amount: Money,
+    /// The shop's web origin, such as `https://shop.example`, for wallets
+    /// that validate the merchant per domain (Apple Pay). `None` leaves it
+    /// to the provider.
+    pub domain: Option<String>,
+    /// The wallet's language as an ISO 639-1 code. `None` leaves it to the
+    /// provider.
+    pub language: Option<String>,
+}
+
+/// A wallet payment the page runs. `Debug` hides the token.
+///
+/// ```
+/// use orderable_provider::{PaymentToken, WalletSession};
+///
+/// let session = WalletSession { client_key: "key_1".into(), token: PaymentToken("tok_1".into()) };
+/// assert!(!format!("{session:?}").contains("tok_1"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletSession {
+    /// What the page initializes the provider's wallet script with. It is
+    /// tied to this payment and safe to hand to the browser.
+    pub client_key: String,
+    /// What [`Provider::start`] pays with once the customer authorized in
+    /// the wallet. Keep it on the server.
+    pub token: PaymentToken,
 }
 
 /// The provider payment a start created.

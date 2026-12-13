@@ -61,8 +61,8 @@ use orderable_provider::{
     AttemptMode, BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, Currency,
     ExpectedPayment, LookupRequest, Money, NextAction, OperationKind, OperationLookup,
     OperationOutcome, OperationResult, PaymentForm, PaymentFormRequest, PaymentToken, Provider,
-    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest, Webhook,
-    WebhookRef,
+    ProviderError, RefundRequest, StartRequest, Started, VerifiedEvidence, VoidRequest, Wallet,
+    WalletRequest, WalletSession, Webhook, WebhookRef,
 };
 
 use crate::soap::element;
@@ -101,6 +101,69 @@ impl Environment {
         }
     }
 
+    /// mPAY24's script for `wallet`, which the payment page loads and
+    /// initializes with [`WalletSession::client_key`](orderable_provider::WalletSession):
+    /// `applepay.js` (class `ApplePayAPI`) or `googlepay.js` (class
+    /// `GooglePayAPI`). `None` for a wallet mPAY24 doesn't offer.
+    ///
+    /// ```
+    /// use orderable_mpay24::Environment;
+    /// use orderable_provider::Wallet;
+    ///
+    /// assert_eq!(
+    ///     Environment::Live.wallet_script(Wallet::ApplePay),
+    ///     Some("https://www.mpay24.com/app/tokenizer/default/js/applepay.js"),
+    /// );
+    /// ```
+    pub fn wallet_script(self, wallet: Wallet) -> Option<&'static str> {
+        Some(match (self, wallet) {
+            (Self::Test, Wallet::ApplePay) => {
+                "https://test.mpay24.com/app/tokenizer/default/js/applepay.js"
+            }
+            (Self::Test, Wallet::GooglePay) => {
+                "https://test.mpay24.com/app/tokenizer/default/js/googlepay.js"
+            }
+            (Self::Live, Wallet::ApplePay) => {
+                "https://www.mpay24.com/app/tokenizer/default/js/applepay.js"
+            }
+            (Self::Live, Wallet::GooglePay) => {
+                "https://www.mpay24.com/app/tokenizer/default/js/googlepay.js"
+            }
+            _ => return None,
+        })
+    }
+
+    /// mPAY24's tokenizer API for `wallet`, which the scripts and native
+    /// apps call with the `Api-Key` header. Apple Pay's `ApplePayAPI` takes
+    /// it as its second argument. `None` for a wallet mPAY24 doesn't offer.
+    ///
+    /// ```
+    /// use orderable_mpay24::Environment;
+    /// use orderable_provider::Wallet;
+    ///
+    /// assert_eq!(
+    ///     Environment::Test.wallet_api(Wallet::ApplePay),
+    ///     Some("https://test.mpay24.com/app/bin/tokenizer/api/v1/applepay"),
+    /// );
+    /// ```
+    pub fn wallet_api(self, wallet: Wallet) -> Option<&'static str> {
+        Some(match (self, wallet) {
+            (Self::Test, Wallet::ApplePay) => {
+                "https://test.mpay24.com/app/bin/tokenizer/api/v1/applepay"
+            }
+            (Self::Test, Wallet::GooglePay) => {
+                "https://test.mpay24.com/app/bin/tokenizer/api/v1/googlepay"
+            }
+            (Self::Live, Wallet::ApplePay) => {
+                "https://www.mpay24.com/app/bin/tokenizer/api/v1/applepay"
+            }
+            (Self::Live, Wallet::GooglePay) => {
+                "https://www.mpay24.com/app/bin/tokenizer/api/v1/googlepay"
+            }
+            _ => return None,
+        })
+    }
+
     /// Whether `ip` is an address mPAY24 publishes for its confirmation
     /// calls: `37.221.72.0/24` on live, `18.192.138.119` on test.
     ///
@@ -126,6 +189,15 @@ impl Environment {
         }
     }
 }
+
+/// mPAY24's Apple Pay merchant identity on the test system. Live payments
+/// use mPAY24's identity with a domain mPAY24 validated, or the merchant's
+/// own identity and certificates registered with mPAY24.
+pub const APPLE_PAY_TEST_MERCHANT: &str = "merchant.com.unzer.austria.test";
+
+/// The `gateway` of Google Pay's `tokenizationSpecification` for mPAY24.
+/// Its `gatewayMerchantId` is the 5 digit merchant id.
+pub const GOOGLE_PAY_GATEWAY: &str = "unzeraustria";
 
 /// Credentials and system for one mPAY24 merchant. `Debug` hides the
 /// password.
@@ -500,14 +572,11 @@ impl<C: HttpClient> Provider for Mpay24<C> {
         request: &'a PaymentFormRequest,
     ) -> BoxFuture<'a, Result<Option<PaymentForm>, ProviderError>> {
         Box::pin(async move {
-            let language = match request.language.as_deref() {
-                None => String::new(),
-                Some(code) if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => {
-                    element("language", &code.to_ascii_uppercase())
-                }
-                Some(_) => return Err(ProviderError::InvalidRequest),
-            };
-            let children = format!("{}{language}", element("pType", "CC"));
+            let children = format!(
+                "{}{}",
+                element("pType", "CC"),
+                language(request.language.as_deref())?
+            );
             let answer = self.call("CreatePaymentToken", &children).await?;
             if !answer.ok {
                 return Err(refused(answer.return_code));
@@ -521,6 +590,54 @@ impl<C: HttpClient> Provider for Mpay24<C> {
             Ok(Some(PaymentForm {
                 url: https_location(&answer)?,
                 token: PaymentToken(token),
+            }))
+        })
+    }
+
+    /// Creates an Apple Pay (`CreateApplePayToken`, with `domain`) or
+    /// Google Pay (`CreateGooglePayToken`) token for the amount. The page
+    /// initializes mPAY24's wallet script ([`Environment::wallet_script`])
+    /// with `client_key`, the `apiKey`; once the customer authorized,
+    /// `start` pays with the token through `AcceptPayment` like a card
+    /// token. The amount and currency must not change in between.
+    fn wallet_session<'a>(
+        &'a self,
+        request: &'a WalletRequest,
+    ) -> BoxFuture<'a, Result<Option<WalletSession>, ProviderError>> {
+        Box::pin(async move {
+            let operation = match request.wallet {
+                Wallet::ApplePay => "CreateApplePayToken",
+                Wallet::GooglePay => "CreateGooglePayToken",
+                _ => return Ok(None),
+            };
+            let domain = match (&request.domain, request.wallet) {
+                (Some(domain), Wallet::ApplePay) if is_url(domain) && is_text(domain, 255) => {
+                    element("domain", domain)
+                }
+                (Some(_), Wallet::ApplePay) => return Err(ProviderError::InvalidRequest),
+                _ => String::new(),
+            };
+            let children = format!(
+                "{}{}{domain}{}",
+                element("amount", &cents(request.amount)?.to_string()),
+                element("currency", request.amount.currency().code()),
+                language(request.language.as_deref())?,
+            );
+            let answer = self.call(operation, &children).await?;
+            if !answer.ok {
+                return Err(refused(answer.return_code));
+            }
+            let field = |name: &str| {
+                answer
+                    .body
+                    .child_text(name)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .ok_or(ProviderError::Ambiguous)
+            };
+            Ok(Some(WalletSession {
+                client_key: field("apiKey")?,
+                token: PaymentToken(field("token")?),
             }))
         })
     }
@@ -765,6 +882,17 @@ impl Params {
 /// as `SUSPENDED` or a chargeback, stay `Pending`. `ERROR` is `Pending` too:
 /// the customer can retry on the same payment page under the same `Tid`, and
 /// a `Failed` attempt would hide a later `BILLED` one.
+/// The `language` element: two letters, sent upper case.
+fn language(code: Option<&str>) -> Result<String, ProviderError> {
+    match code {
+        None => Ok(String::new()),
+        Some(code) if code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) => {
+            Ok(element("language", &code.to_ascii_uppercase()))
+        }
+        Some(_) => Err(ProviderError::InvalidRequest),
+    }
+}
+
 fn payment_outcome(status: &str) -> ProviderOutcome {
     match status {
         "RESERVED" => ProviderOutcome::Authorized,

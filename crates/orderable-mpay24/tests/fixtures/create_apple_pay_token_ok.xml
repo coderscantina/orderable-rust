@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://schemas.xmlsoap.org/soap/envelope/" xmlns:SOAP-ENC="http://schemas.xmlsoap.org/soap/encoding/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:etp="https://www.mpay24.com/soap/etp/1.5/ETP.wsdl">
+  <SOAP-ENV:Body>
+    <etp:CreateApplePayTokenResponse>
+      <status>OK</status>
+      <returnCode>OK</returnCode>
+      <token>w4Lt9kQ2pX7mN3vB</token>
+      <apiKey>f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3</apiKey>
+    </etp:CreateApplePayTokenResponse>
+  </SOAP-ENV:Body>
+</SOAP-ENV:Envelope>

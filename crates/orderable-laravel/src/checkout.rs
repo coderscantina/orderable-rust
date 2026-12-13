@@ -16,7 +16,9 @@ use orderable::session::{
     SessionEffect, SessionEvent, SessionStage, SessionState, transition_session,
 };
 use orderable::{Currency, Money, Quote};
-use orderable_provider::{LookupRequest, PaymentFormRequest, Provider, ProviderError};
+use orderable_provider::{
+    LookupRequest, PaymentFormRequest, Provider, ProviderError, Wallet, WalletRequest,
+};
 
 use crate::OrderableConfig;
 use crate::hooks::{CheckoutHooks, Providers};
@@ -405,16 +407,83 @@ impl Checkout {
         else {
             return Ok(None);
         };
-        let token = form.token.0;
+        self.keep_token(session_id, number, provider, &form.token.0)
+            .await?;
+        Ok(Some(form.url))
+    }
+
+    /// Creates `provider`'s Apple Pay or Google Pay session for the
+    /// session's next attempt and returns the key the page initializes the
+    /// provider's wallet script with, or `None` when the provider has no
+    /// wallet session of its own. `domain` is the shop's web origin, which
+    /// Apple Pay validates; `language` is an ISO 639-1 code.
+    ///
+    /// The amount is the total of the session's quote. Like a card form's,
+    /// the wallet's token stays on the server and
+    /// [`start_payment`](Self::start_payment) on the same provider pays with
+    /// it. A re-quote that changes the total needs a new wallet session,
+    /// since the provider refuses a token for another amount. Refused like
+    /// [`payment_form`](Self::payment_form).
+    ///
+    /// ```no_run
+    /// use orderable_provider::Wallet;
+    ///
+    /// # async fn example(checkout: &orderable_laravel::Checkout) -> laravel::Result<()> {
+    /// let key = checkout
+    ///     .wallet_session("checkout-17", "mpay24", Wallet::ApplePay, Some("https://shop.example"), Some("de"))
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn wallet_session(
+        &self,
+        session_id: &str,
+        provider: &str,
+        wallet: Wallet,
+        domain: Option<&str>,
+        language: Option<&str>,
+    ) -> laravel::Result<Option<String>> {
+        let provider_impl = self.provider(provider)?;
+        let state = self
+            .session(session_id)
+            .await?
+            .ok_or(CheckoutError::SessionNotFound)?;
+        let number = next_attempt(&state)?;
+        let request = WalletRequest {
+            wallet,
+            reference: format!("{session_id}-{number}"),
+            amount: state.quote.total(),
+            domain: domain.map(str::to_owned),
+            language: language.map(str::to_owned),
+        };
+        let Some(session) = provider_impl
+            .wallet_session(&request)
+            .await
+            .map_err(provider_failed)?
+        else {
+            return Ok(None);
+        };
+        self.keep_token(session_id, number, provider, &session.token.0)
+            .await?;
+        Ok(Some(session.client_key))
+    }
+
+    /// Stores a form's or wallet's token for attempt `number`, unless
+    /// another attempt started meanwhile.
+    async fn keep_token(
+        &self,
+        session_id: &str,
+        number: u32,
+        provider: &str,
+        token: &str,
+    ) -> laravel::Result<()> {
         self.transact(async |tx| {
             let state = store::lock_session(tx, session_id).await?.state;
             if next_attempt(&state)? != number {
                 return Err(refused(TransitionError::InvalidTransition));
             }
-            store::put_payment_form(tx, session_id, number, provider, &token).await
+            store::put_payment_form(tx, session_id, number, provider, token).await
         })
-        .await?;
-        Ok(Some(form.url))
+        .await
     }
 
     /// Accepts the offered re-quote with this revision.

@@ -336,6 +336,74 @@ async fn payment_form_creates_a_card_tokenizer() {
     assert!(fake.requests().is_empty());
 }
 
+fn wallet_request(wallet: Wallet, domain: Option<&str>) -> WalletRequest {
+    WalletRequest {
+        wallet,
+        reference: "order-17-1".into(),
+        amount: eur(4_250),
+        domain: domain.map(str::to_owned),
+        language: Some("de".into()),
+    }
+}
+
+#[tokio::test]
+async fn wallet_session_creates_an_apple_pay_token_for_the_domain() {
+    let fake = Fake::default().reply(ok(fixture("create_apple_pay_token_ok.xml")));
+    let request = wallet_request(Wallet::ApplePay, Some("https://shop.test"));
+    let session = adapter(&fake).wallet_session(&request).await.unwrap();
+    assert_eq!(
+        session,
+        Some(WalletSession {
+            client_key: "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3".into(),
+            token: PaymentToken("w4Lt9kQ2pX7mN3vB".into()),
+        })
+    );
+    assert!(fake.sent().contains(
+        "<etp:CreateApplePayToken><merchantID>91234</merchantID><amount>4250</amount><currency>EUR</currency><domain>https://shop.test</domain><language>DE</language></etp:CreateApplePayToken>"
+    ));
+
+    let fake = Fake::default();
+    let request = wallet_request(Wallet::ApplePay, Some("shop.test"));
+    assert_eq!(
+        adapter(&fake).wallet_session(&request).await,
+        Err(ProviderError::InvalidRequest)
+    );
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn wallet_session_creates_a_google_pay_token_without_a_domain() {
+    let fake = Fake::default().reply(ok(fixture("create_google_pay_token_ok.xml")));
+    let request = wallet_request(Wallet::GooglePay, Some("https://shop.test"));
+    let session = adapter(&fake)
+        .wallet_session(&request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.client_key, "f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3");
+    assert!(fake.sent().contains(
+        "<etp:CreateGooglePayToken><merchantID>91234</merchantID><amount>4250</amount><currency>EUR</currency><language>DE</language></etp:CreateGooglePayToken>"
+    ));
+}
+
+#[tokio::test]
+async fn wallet_session_refuses_an_error_answer() {
+    let error = fixture("create_google_pay_token_ok.xml")
+        .replace("<status>OK</status>", "<status>ERROR</status>")
+        .replace(
+            "<returnCode>OK</returnCode>",
+            "<returnCode>NOT_ENABLED</returnCode>",
+        );
+    let fake = Fake::default().reply(ok(error));
+    let request = wallet_request(Wallet::GooglePay, None);
+    assert_eq!(
+        adapter(&fake).wallet_session(&request).await,
+        Err(ProviderError::Declined {
+            code: "NOT_ENABLED".into()
+        })
+    );
+}
+
 fn token_request(mode: AttemptMode) -> StartRequest {
     StartRequest {
         payment_token: Some(PaymentToken("y6Pz0aJ4W1qL8sKc".into())),

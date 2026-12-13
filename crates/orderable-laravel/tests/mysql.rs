@@ -343,6 +343,15 @@ async fn a_payment_form_needs_a_quoted_session(app: Application) {
     not(orderable_database_url),
     ignore = "set DATABASE_URL to a MySQL database"
 )]
+async fn a_wallet_session_token_pays_the_next_attempt(app: Application) {
+    common::a_wallet_session_token_pays_the_next_attempt(app).await;
+}
+
+#[laravel::test(app = mysql)]
+#[cfg_attr(
+    not(orderable_database_url),
+    ignore = "set DATABASE_URL to a MySQL database"
+)]
 async fn a_webhook_confirms_an_approval_the_payer_never_returned_from(app: Application) {
     common::a_webhook_confirms_an_approval_the_payer_never_returned_from(app).await;
 }

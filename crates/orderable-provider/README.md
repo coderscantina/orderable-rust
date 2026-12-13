@@ -2,7 +2,7 @@
 
 The payment provider trait for [orderable](https://crates.io/crates/orderable) adapters.
 
-An adapter implements `Provider` and turns provider API answers into orderable's pure lifecycle events: `start`, `confirm`, `capture`, `void`, `refund`, `cancel_start`, `lookup`, `lookup_operation`, `verify_webhook`, and an optional `payment_form` step for embedded card forms. Methods return boxed futures, so `dyn Provider` works.
+An adapter implements `Provider` and turns provider API answers into orderable's pure lifecycle events: `start`, `confirm`, `capture`, `void`, `refund`, `cancel_start`, `lookup`, `lookup_operation`, `verify_webhook`, an optional `payment_form` step for embedded card forms and an optional `wallet_session` step for providers that tokenize Apple Pay and Google Pay themselves. Methods return boxed futures, so `dyn Provider` works.
 
 Two rules matter most:
 

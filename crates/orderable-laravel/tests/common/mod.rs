@@ -23,7 +23,7 @@ use orderable_provider::{
     BoxFuture, CancelStartRequest, CaptureRequest, ConfirmRequest, LookupRequest, NextAction,
     OperationLookup, OperationOutcome, OperationResult, PaymentForm, PaymentFormRequest,
     PaymentToken, Provider, ProviderError, RefundRequest, StartRequest, Started, VoidRequest,
-    Webhook, WebhookRef,
+    Wallet, WalletRequest, WalletSession, Webhook, WebhookRef,
 };
 
 /// The test application on top of the database `DATABASE_URL` names. The
@@ -60,6 +60,8 @@ pub fn configure() -> ApplicationBuilder {
 /// What the fake provider answers, and what it was asked.
 #[derive(Default)]
 pub struct FakeState {
+    /// Amount of every wallet session asked for.
+    pub wallet_amounts: Mutex<Vec<Money>>,
     /// What a payment lookup finds; `None` is "not found yet".
     pub outcome: Mutex<Option<ProviderOutcome>>,
     /// Overrides the amount returned by `lookup` when set.
@@ -125,6 +127,20 @@ impl Provider for Fake {
             Ok(Some(PaymentForm {
                 url: format!("https://pay.test/form/{}", request.reference),
                 token: PaymentToken(format!("tok_{n}")),
+            }))
+        })
+    }
+
+    fn wallet_session<'a>(
+        &'a self,
+        request: &'a WalletRequest,
+    ) -> BoxFuture<'a, Result<Option<WalletSession>, ProviderError>> {
+        let n = self.0.forms.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.wallet_amounts.lock().unwrap().push(request.amount);
+        Box::pin(async move {
+            Ok(Some(WalletSession {
+                client_key: format!("key_{}", request.reference),
+                token: PaymentToken(format!("wallet_tok_{n}")),
             }))
         })
     }
@@ -1673,6 +1689,40 @@ pub async fn a_payment_form_token_pays_the_next_attempt(app: Application) {
     // Without a form, the start carries no token.
     begin(&checkout, "checkout-18", AttemptMode::Immediate).await;
     assert_eq!(fake.start_tokens.lock().unwrap()[1], None);
+}
+
+pub async fn a_wallet_session_token_pays_the_next_attempt(app: Application) {
+    let checkout = app.resolve::<Checkout>().await;
+    let fake = app.resolve::<FakeState>().await;
+    checkout.open("checkout-17", priced()).await.unwrap();
+
+    let key = checkout
+        .wallet_session("checkout-17", "fake", Wallet::GooglePay, None, Some("de"))
+        .await
+        .unwrap();
+    assert_eq!(key.as_deref(), Some("key_checkout-17-1"));
+    assert_eq!(*fake.wallet_amounts.lock().unwrap(), [priced().total()]);
+
+    let request = PaymentRequest {
+        mode: AttemptMode::Immediate,
+        provider: Some("fake".into()),
+        account: "acct_1".into(),
+        quote: priced(),
+        description: None,
+    };
+    checkout
+        .start_payment("checkout-17", request)
+        .await
+        .unwrap();
+    assert_eq!(
+        *fake.start_tokens.lock().unwrap(),
+        [Some("wallet_tok_1".to_owned())]
+    );
+
+    let paying = checkout
+        .wallet_session("checkout-17", "fake", Wallet::GooglePay, None, None)
+        .await;
+    assert_eq!(paying.expect_err("an attempt is running").status(), 409);
 }
 
 pub async fn a_payment_form_needs_a_quoted_session(app: Application) {

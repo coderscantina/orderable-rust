@@ -66,7 +66,7 @@ match checkout.start_payment("checkout-17", request).await? {
 # Ok(()) }
 ```
 
-For a provider with an embedded card form (mPAY24), call `payment_form(id, provider, language)` before `start_payment` and show the returned URL in an iframe. The form's token stays on the server and `start_payment` on that provider pays with it.
+For a provider with an embedded card form (mPAY24), call `payment_form(id, provider, language)` before `start_payment` and show the returned URL in an iframe. The form's token stays on the server and `start_payment` on that provider pays with it. For Apple Pay and Google Pay through a provider that tokenizes them itself (mPAY24), `wallet_session(id, provider, wallet, domain, language)` works the same way and answers the key for the provider's wallet script.
 
 The other methods are `accept_quote`, `cancel`, `cancel_attempt` (end an open payment attempt so the customer can pay another way), `cancel_lines`, `requote` (a new price for a paid order or a pending invoice: a lower total is refunded, a higher one is recorded as due), `capture` and `void` (for `Authorize` payments), `retry_refund` (after a cancellation or requote refund failed), `resolve_operation` (an operator settles a provider call the provider has no record of), `apply` (staff actions such as an invoice settlement), `refresh`, `session` and `payment`.
 

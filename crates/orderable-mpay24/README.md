@@ -1,6 +1,6 @@
 # orderable-mpay24
 
-mPAY24 card payments for [`orderable`](https://docs.rs/orderable), over the SOAP ETP interface v1.5. `Mpay24` implements `orderable_provider::Provider` on any `orderable_provider::http::HttpClient`.
+mPAY24 card, Apple Pay and Google Pay payments for [`orderable`](https://docs.rs/orderable), over the SOAP ETP interface v1.5. `Mpay24` implements `orderable_provider::Provider` on any `orderable_provider::http::HttpClient`.
 
 ```rust,no_run
 use std::time::Duration;
@@ -32,6 +32,7 @@ let mpay24 = Mpay24::new(
 | Trait method | mPAY24 call | Notes |
 | --- | --- | --- |
 | `payment_form` | `CreatePaymentToken` | `pType` `CC`, `language` upper case when given. Returns the tokenizer `location` as `url` and the `token`. See [card form](#card-form). |
+| `wallet_session` | `CreateApplePayToken` or `CreateGooglePayToken` | `amount` in cents, `currency`, `language` upper case when given, and for Apple Pay the shop's `domain` (an `http(s)` origin). Returns the `apiKey` as `client_key` and the `token`. See [wallets](#wallets). |
 | `start` with `payment_token` | `TransactionStatus` by `tid`, then `AcceptPayment` | `tid` = order reference, `pType` `TOKEN`, `payment` of type `PaymentTOKEN` with `amount` in cents, `currency`, `manualClearing` and the `token`, `successURL` and `errorURL` = `return_url`, `confirmationURL` = config. `REDIRECT` is the 3-D Secure step: `NextAction::Redirect` to `location`. `OK` is decided, and the evidence comes from a `TransactionStatus` by `tid`. `provider_ref` = `Tid`. `description` and `cancel_url` are not sent. |
 | `start` | `SelectPayment` | MDXI `Order`: `Tid` = order reference, `PaymentTypes Enable="true"` with `Payment Type="CC"` (every card brand the merchant contract enables), `ShoppingCart/Description` from `description` (control characters become spaces, cut to 255 characters), `ManualClearing`, `Price` as an exact two-decimal string from `Money`, `Currency`, `URL/Success` and `URL/Error` = `return_url`, `URL/Confirmation` = config, `URL/Cancel` = `cancel_url`. Returns `provider_ref` = `Tid` and `NextAction::Redirect` to the returned `location`. |
 | `lookup` | `TransactionStatus` by `tid` | Evidence from the returned parameters only. |
@@ -57,6 +58,16 @@ The iframe talks to the page with `message` events. Check that `event.origin` is
 - `valid` with `response`, which carries the `brand`, the masked card number as `identifier` and the `expiry`. Enable the pay button only while `valid` is `true`.
 
 The exact value formats come from mPAY24 and are not checked by this crate.
+
+### Wallets
+
+Apple Pay and Google Pay run like the card form, with mPAY24's wallet scripts in place of the iframe. This follows mPAY24's documentation and has not run against mPAY24 yet.
+
+1. `wallet_session` sends `CreateApplePayToken` or `CreateGooglePayToken` for the amount and answers the `apiKey` and a token. The token stays on the server, the page gets the `apiKey`. The amount and currency must match the payment.
+2. The page loads `Environment::wallet_script(wallet)`.
+   - Apple Pay: `new ApplePayAPI(merchantIdentifier, Environment::wallet_api(Wallet::ApplePay))`, then `isAvailable()`, `init(apiKey)` and `authorisePayment()` from the button's click. On the test system the merchant identifier is `APPLE_PAY_TEST_MERCHANT`; live, mPAY24 validates the domain or registers the merchant's own identity.
+   - Google Pay: Google's `PaymentsClient` with the `tokenizationSpecification` gateway `GOOGLE_PAY_GATEWAY` and `gatewayMerchantId` the mPAY24 merchant id, then `new GooglePayAPI(apiKey).processPayment(paymentData)` with Google's answer.
+3. Once the script reports success, `start` with the token sends `AcceptPayment` with `pType` `TOKEN`, exactly as for a card token.
 
 ```js
 window.addEventListener('message', ({ origin, data }) => {
